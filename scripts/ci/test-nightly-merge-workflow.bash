@@ -69,6 +69,7 @@ chmod +x "$fake_bin/curl"
 printf '%s\n' \
   '#!/usr/bin/env bash' \
   'set -euo pipefail' \
+  'if [[ "${FAIL_ANY_GIT:-}" == "true" ]]; then exit 2; fi' \
   'if [[ "${FAIL_REV_LIST:-}" == "true" && "$1" == "rev-list" ]]; then' \
   '  exit 2' \
   'fi' \
@@ -114,9 +115,11 @@ run_plan() {
     PATH="$fake_bin:$PATH" \
       CURL_LOG="$case_root/curl-log" \
       CURL_RESPONSE_DIR="$response_dir" \
+      FAIL_ANY_GIT="${FAIL_ANY_GIT:-}" \
       FAIL_REV_LIST="${FAIL_REV_LIST:-}" \
       GITHUB_OUTPUT="$case_root/github-output" \
-      NIGHTLY_TOKEN=test-token \
+      GITHUB_REPOSITORY="${PLAN_REPOSITORY-nautechsystems/nautilus_trader}" \
+      NIGHTLY_TOKEN="${PLAN_TOKEN-test-token}" \
       REAL_GIT="$real_git" \
       bash "$plan_script"
   ) > "$case_root/stdout" 2> "$case_root/stderr"
@@ -144,6 +147,16 @@ expect_output() {
     exit 1
   fi
 }
+
+for non_upstream_repo in example/nautilus_trader ""; do
+  PLAN_REPOSITORY="$non_upstream_repo" PLAN_TOKEN="" FAIL_ANY_GIT=true run_plan
+  expect_status 0
+  expect_output $'sha=\nhas_changes=false'
+  if [[ -s "$case_root/curl-log" ]]; then
+    echo "Planner queried GitHub outside the upstream repository" >&2
+    exit 1
+  fi
+done
 
 write_response "$current_sha" in_progress null 30
 write_response "$latest_sha" completed '"success"' 29

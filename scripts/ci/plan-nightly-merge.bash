@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-token=${NIGHTLY_TOKEN:?NIGHTLY_TOKEN is required}
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
-workflow_runs=$(mktemp)
-trap 'rm -f "$workflow_runs"' EXIT
 
 write_outputs() {
   printf 'sha=%s\nhas_changes=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
 }
+
+# Scheduled workflows also run on a fork's default branch when enabled
+if [[ "${GITHUB_REPOSITORY:-}" != "nautechsystems/nautilus_trader" ]]; then
+  echo "Skipping nightly promotion outside the upstream repository"
+  write_outputs "" false
+  exit 0
+fi
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+token=${NIGHTLY_TOKEN:?NIGHTLY_TOKEN is required}
+workflow_runs=$(mktemp)
+trap 'rm -f "$workflow_runs"' EXIT
 
 is_ancestor() {
   local ancestor="$1"
