@@ -9,7 +9,8 @@ fi
 event_name=$1
 ref_name=$2
 
-if [[ "$event_name" != "push" ]]; then
+# The publishing job targets the upstream package index, not a fork's index
+if [[ "$event_name" != "push" || "${GITHUB_REPOSITORY:-}" != "nautechsystems/nautilus_trader" ]]; then
   echo "none"
   exit 0
 fi

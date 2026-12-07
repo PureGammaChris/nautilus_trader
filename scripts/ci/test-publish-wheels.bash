@@ -29,6 +29,15 @@ assert_line() {
   fi
 }
 
+assert_no_publication() {
+  local output=$1
+  assert_line "$output" "publish_r2=false"
+  assert_line "$output" "publish_development=false"
+  assert_line "$output" "publish_environment="
+  assert_line "$output" "wheel_matrix=none"
+  assert_line "$output" "wheel_version="
+}
+
 run_expect_failure() {
   local output=$1
   shift
@@ -61,6 +70,8 @@ run_expect_success() {
 test_policy_and_version() {
   local case_dir="${work_dir}/policy"
   local output="${case_dir}/output"
+  local upstream_repo=nautechsystems/nautilus_trader
+  local policy="$script_dir/publish-wheels-policy.bash"
   local base_version
   local version
 
@@ -69,12 +80,18 @@ test_policy_and_version() {
   version="${base_version}.dev20260803+451"
 
   mkdir -p "$case_dir"
-  [[ "$(bash "${repo_root}/scripts/ci/publish-wheels-policy.bash" pull_request test-ci)" == "none" ]] ||
+  [[ "$(GITHUB_REPOSITORY="$upstream_repo" bash "$policy" pull_request develop)" == "none" ]] ||
     fail "Pull requests must not publish"
-  [[ "$(bash "${repo_root}/scripts/ci/publish-wheels-policy.bash" push develop)" == "development" ]] ||
+  [[ "$(GITHUB_REPOSITORY="$upstream_repo" bash "$policy" push develop)" == "development" ]] ||
     fail "Develop push must use development publication"
-  [[ "$(bash "${repo_root}/scripts/ci/publish-wheels-policy.bash" push test-ci)" == "none" ]] ||
+  [[ "$(GITHUB_REPOSITORY="$upstream_repo" bash "$policy" push nightly)" == "nightly" ]] ||
+    fail "Upstream nightly push must use nightly publication"
+  [[ "$(GITHUB_REPOSITORY="$upstream_repo" bash "$policy" push test-ci)" == "none" ]] ||
     fail "Test-ci push must not publish"
+  [[ "$(GITHUB_REPOSITORY=example/nautilus_trader bash "$policy" push nightly)" == "none" ]] ||
+    fail "Fork nightly push must not use upstream publication"
+  [[ "$(unset GITHUB_REPOSITORY && bash "$policy" push develop)" == "none" ]] ||
+    fail "Unknown repository must not use upstream publication"
   [[ "$(bash "${repo_root}/scripts/ci/release-version-policy.bash" 2.0.0)" == "release" ]] ||
     fail "Final version must use release policy"
   [[ "$(bash "${repo_root}/scripts/ci/release-version-policy.bash" 2.0.0rc3)" == "prerelease" ]] ||
@@ -90,22 +107,33 @@ test_policy_and_version() {
     cd "$repo_root"
     EVENT_NAME=push \
       REF_NAME=test-ci \
+      GITHUB_REPOSITORY="$upstream_repo" \
       GITHUB_RUN_NUMBER=451 \
       PUBLISH_DATE=20260803 \
       GITHUB_OUTPUT="$output" \
       bash scripts/ci/plan-wheel-publication.bash
   )
-  assert_line "$output" "publish_r2=false"
-  assert_line "$output" "publish_development=false"
-  assert_line "$output" "publish_environment="
-  assert_line "$output" "wheel_matrix=none"
-  assert_line "$output" "wheel_version="
+  assert_no_publication "$output"
+
+  : > "$output"
+  (
+    cd "$repo_root"
+    unset GITHUB_RUN_NUMBER
+    EVENT_NAME=push \
+      REF_NAME=develop \
+      GITHUB_REPOSITORY=example/nautilus_trader \
+      PUBLISH_DATE=20260803 \
+      GITHUB_OUTPUT="$output" \
+      bash scripts/ci/plan-wheel-publication.bash
+  )
+  assert_no_publication "$output"
 
   : > "$output"
   (
     cd "$repo_root"
     EVENT_NAME=push \
       REF_NAME=develop \
+      GITHUB_REPOSITORY="$upstream_repo" \
       GITHUB_RUN_NUMBER=451 \
       PUBLISH_DATE=20260803 \
       GITHUB_OUTPUT="$output" \
