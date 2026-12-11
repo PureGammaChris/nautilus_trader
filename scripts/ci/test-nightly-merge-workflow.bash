@@ -73,6 +73,10 @@ printf '%s\n' \
   'if [[ "${FAIL_REV_LIST:-}" == "true" && "$1" == "rev-list" ]]; then' \
   '  exit 2' \
   'fi' \
+  'if [[ "$1" == "push" && -n "${NIGHTLY_PUSH_LOG:-}" ]]; then' \
+  '  printf "%s\n" "$*" >> "$NIGHTLY_PUSH_LOG"' \
+  '  exit 0' \
+  'fi' \
   'exec "$REAL_GIT" "$@"' \
   > "$fake_bin/git"
 chmod +x "$fake_bin/git"
@@ -201,6 +205,24 @@ fi
 
 if (cd "$runner" && bash "$merge_script" invalid) > /dev/null 2>&1; then
   echo "Expected an invalid develop SHA to fail" >&2
+  exit 1
+fi
+
+git -C "$runner" switch -q develop
+: > "$case_root/push-log"
+if (
+  cd "$runner"
+  PATH="$fake_bin:$PATH" \
+    NIGHTLY_PUSH_LOG="$case_root/push-log" \
+    REAL_GIT="$real_git" \
+    bash "$merge_script" "$older_sha"
+) > "$case_root/stdout" 2> "$case_root/stderr"; then
+  echo "Expected a stale nightly promotion to fail" >&2
+  exit 1
+fi
+grep -Fq 'Nightly HEAD does not match expected develop commit' "$case_root/stderr"
+if [[ -s "$case_root/push-log" ]]; then
+  echo "A stale nightly promotion reached git push" >&2
   exit 1
 fi
 

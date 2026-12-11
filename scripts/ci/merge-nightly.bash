@@ -22,13 +22,14 @@ if ! git merge --ff-only "$develop_sha"; then
   exit 1
 fi
 
-echo "Successfully merged $develop_sha into nightly"
-git push origin nightly
-echo "Changes pushed to nightly"
-
+# A fast-forward-only merge can succeed with nightly already ahead
 nightly_sha=$(git rev-parse HEAD)
 if [[ "$nightly_sha" != "$develop_sha" ]]; then
   echo "ERROR: Nightly HEAD does not match expected develop commit" >&2
   exit 1
 fi
+
+echo "Successfully merged $develop_sha into nightly"
+git push origin nightly
+echo "Changes pushed to nightly"
 echo "Nightly is now at develop commit $develop_sha"
