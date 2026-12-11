@@ -15,7 +15,6 @@
 
 //! Python bindings for the Binance adapter.
 
-pub mod arrow;
 pub mod config;
 pub mod enums;
 pub mod factories;
@@ -24,10 +23,15 @@ pub mod types;
 mod data;
 mod instruments;
 
+#[cfg(feature = "arrow")]
+pub mod arrow;
+
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
-use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
 use nautilus_model::data::ensure_rust_extractor_registered;
-use nautilus_serialization::ensure_custom_data_registered;
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -108,12 +112,12 @@ fn extract_binance_exec_config(
 /// Decodes a Binance Spot encoded `clientOrderId` back to the original value.
 ///
 /// Binance Spot orders placed through the Rust execution client have their
-/// `ClientOrderId` encoded with a broker ID prefix for Link and Trade
+/// `ClientOrderId` encoded with an integration prefix for Link and Trade
 /// attribution. This function reverses that encoding.
 ///
-/// Strings without the broker prefix are returned unchanged.
-#[pyfunction]
+/// Strings without the integration prefix are returned unchanged.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.binance")]
+#[pyfunction]
 #[pyo3(name = "decode_binance_spot_client_order_id")]
 fn py_decode_binance_spot_client_order_id(encoded: &str) -> String {
     decode_broker_id(encoded, BINANCE_NAUTILUS_SPOT_BROKER_ID)
@@ -122,12 +126,12 @@ fn py_decode_binance_spot_client_order_id(encoded: &str) -> String {
 /// Decodes a Binance Futures encoded `clientOrderId` back to the original value.
 ///
 /// Binance Futures orders placed through the Rust execution client have their
-/// `ClientOrderId` encoded with a broker ID prefix for Link and Trade
+/// `ClientOrderId` encoded with an integration prefix for Link and Trade
 /// attribution. This function reverses that encoding.
 ///
-/// Strings without the broker prefix are returned unchanged.
-#[pyfunction]
+/// Strings without the integration prefix are returned unchanged.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.binance")]
+#[pyfunction]
 #[pyo3(name = "decode_binance_futures_client_order_id")]
 fn py_decode_binance_futures_client_order_id(encoded: &str) -> String {
     decode_broker_id(encoded, BINANCE_NAUTILUS_FUTURES_BROKER_ID)
@@ -142,9 +146,13 @@ fn py_decode_binance_futures_client_order_id(encoded: &str) -> String {
 /// Returns an error if module initialization fails.
 #[pymodule]
 pub fn binance(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(BINANCE), BINANCE)?;
-    m.add(stringify!(BINANCE_CLIENT_ID), *BINANCE_CLIENT_ID)?;
-    m.add(stringify!(BINANCE_VENUE), *BINANCE_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.binance",
+        m,
+        BINANCE,
+        BINANCE_CLIENT_ID = *BINANCE_CLIENT_ID,
+        BINANCE_VENUE = *BINANCE_VENUE,
+    );
     m.add_class::<BinanceProductType>()?;
     m.add_class::<BinanceEnvironment>()?;
     m.add_class::<BinanceMarginType>()?;
@@ -157,15 +165,20 @@ pub fn binance(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BinanceFuturesOpenInterest>()?;
     m.add_class::<BinanceFuturesOpenInterestHistPoint>()?;
     m.add_class::<BinanceFuturesOpenInterestHist>()?;
-    m.add_function(wrap_pyfunction!(arrow::get_binance_arrow_schema_map, m)?)?;
-    m.add_function(wrap_pyfunction!(
-        arrow::py_binance_bar_to_arrow_record_batch_bytes,
-        m
-    )?)?;
-    m.add_function(wrap_pyfunction!(
-        arrow::py_binance_bar_from_arrow_record_batch_bytes,
-        m
-    )?)?;
+
+    #[cfg(feature = "arrow")]
+    {
+        m.add_function(wrap_pyfunction!(arrow::get_binance_arrow_schema_map, m)?)?;
+        m.add_function(wrap_pyfunction!(
+            arrow::py_binance_bar_to_arrow_record_batch_bytes,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            arrow::py_binance_bar_from_arrow_record_batch_bytes,
+            m
+        )?)?;
+    }
+
     m.add_class::<BinanceDataClientConfig>()?;
     m.add_class::<BinanceDataClientFactory>()?;
     m.add_class::<BinanceExecutionClientConfig>()?;
@@ -186,10 +199,8 @@ pub fn binance(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
 
-    // Register BinanceBar for Arrow/JSON serialization and Python extraction
-    ensure_custom_data_registered::<BinanceBar>();
-    let _result = ensure_rust_extractor_registered::<BinanceBar>();
     register_binance_custom_data();
+    let _result = ensure_rust_extractor_registered::<BinanceBar>();
     let _result = ensure_rust_extractor_registered::<BinanceFuturesLiquidation>();
     let _result = ensure_rust_extractor_registered::<BinanceFuturesTicker>();
     let _result = ensure_rust_extractor_registered::<BinanceSpotTicker>();

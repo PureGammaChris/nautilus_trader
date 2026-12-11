@@ -27,8 +27,8 @@ use crate::{
     types::Money,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PositionAdjusted {
     /// Represents an adjustment to a position's quantity or realized PnL.
     ///
@@ -157,7 +157,7 @@ impl PositionAdjusted {
     ///
     /// # Errors
     ///
-    /// Returns a `PyErr` if deserialization from the Python dict fails.
+    /// Returns an error if deserialization from the Python dict fails.
     #[staticmethod]
     #[pyo3(name = "from_dict")]
     fn py_from_dict(py: Python<'_>, values: Py<PyDict>) -> PyResult<Self> {
@@ -168,7 +168,7 @@ impl PositionAdjusted {
     ///
     /// # Errors
     ///
-    /// Returns a `PyErr` if serialization into a Python dict fails.
+    /// Returns an error if serialization into a Python dict fails.
     #[pyo3(name = "to_dict")]
     pub fn py_to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = PyDict::new(py);
@@ -196,6 +196,7 @@ impl PositionAdjusted {
             Some(reason) => dict.set_item("reason", reason.to_string())?,
             None => dict.set_item("reason", py.None())?,
         }
+
         dict.set_item("event_id", self.event_id.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;

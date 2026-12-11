@@ -29,18 +29,20 @@ use rust_decimal_macros::dec;
 
 use crate::{
     data::{
-        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick, depth::OrderBookDepth10,
-        order::BookOrder, stubs::*,
+        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
+        depth::OrderBookDepth,
+        order::{BookOrder, NULL_ORDER},
+        stubs::*,
     },
     enums::{
         AggressorSide, BookAction, BookType, OrderSide, OrderStatus, OrderType, RecordFlag,
-        TimeInForce,
+        TimeInForce, TriggerType,
     },
     identifiers::{ClientOrderId, InstrumentId, TradeId, TraderId, VenueOrderId},
     orderbook::{
         BookIntegrityError, BookLevel, BookPrice, BookViewError, InvalidBookOperation, OrderBook,
         OwnBookError, OwnBookOrder,
-        analysis::book_check_integrity,
+        analysis::{book_check_integrity, get_levels_for_price},
         own::{OwnBookLadder, OwnBookLevel, OwnOrderBook, should_handle_own_book_order},
     },
     orders::builder::OrderTestBuilder,
@@ -48,6 +50,7 @@ use crate::{
     types::{
         Price, Quantity,
         fixed::FIXED_PRECISION,
+        price::ERROR_PRICE,
         quantity::{QUANTITY_RAW_MAX, QuantityRaw},
     },
 };
@@ -125,6 +128,7 @@ fn test_book_integrity_quantity_sizes(#[case] quantity: i64) {
         Quantity::from(quantity),
         1,
     );
+
     book.add(bid, 0, 1, 1.into());
 
     assert!(book_check_integrity(&book).is_ok());
@@ -165,7 +169,6 @@ fn test_book_integrity_l2_rejects_multiple_orders_at_level(#[case] side: OrderSi
     let second = BookOrder::new(side, Price::from("100.00"), Quantity::from(20), 2);
     let mut level = BookLevel::from_order(first);
     level.add(second);
-
     match side {
         OrderSide::Buy => book.bids.levels.insert(level.price, level),
         OrderSide::Sell => book.asks.levels.insert(level.price, level),
@@ -188,6 +191,21 @@ fn test_book_display() {
 }
 
 #[rstest]
+fn test_book_equality_uses_instrument_and_book_type() {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    let bid = BookOrder::new(OrderSide::Buy, Price::from("100.00"), Quantity::from(10), 1);
+    book.add(bid, 0, 1, 1.into());
+
+    assert_eq!(book, OrderBook::new(instrument_id, BookType::L2_MBP));
+    assert_ne!(book, OrderBook::new(instrument_id, BookType::L3_MBO));
+    assert_ne!(
+        book,
+        OrderBook::new(InstrumentId::from("MSFT.XNAS"), BookType::L2_MBP)
+    );
+}
+
+#[rstest]
 fn test_book_empty_state() {
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
     let book = OrderBook::new(instrument_id, BookType::L2_MBP);
@@ -204,12 +222,14 @@ fn test_book_empty_state() {
 fn test_book_single_bid_state() {
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
     let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+
     let order1 = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.000"),
         Quantity::from("1.0"),
         1,
     );
+
     book.add(order1, 0, 1, 100.into());
 
     assert_eq!(book.best_bid_price(), Some(Price::from("1.000")));
@@ -221,12 +241,14 @@ fn test_book_single_bid_state() {
 fn test_book_single_ask_state() {
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
     let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+
     let order = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.000"),
         Quantity::from("2.0"),
         2,
     );
+
     book.add(order, 0, 2, 200.into());
 
     assert_eq!(book.best_ask_price(), Some(Price::from("2.000")));
@@ -245,18 +267,21 @@ fn test_book_empty_book_spread() {
 fn test_book_spread_with_orders() {
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
     let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+
     let bid1 = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.000"),
         Quantity::from("1.0"),
         1,
     );
+
     let ask1 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.000"),
         Quantity::from("2.0"),
         2,
     );
+
     book.add(bid1, 0, 1, 100.into());
     book.add(ask1, 0, 2, 200.into());
 
@@ -281,12 +306,14 @@ fn test_book_midpoint_with_orders() {
         Quantity::from("1.0"),
         1,
     );
+
     let ask1 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.000"),
         Quantity::from("2.0"),
         2,
     );
+
     book.add(bid1, 0, 1, 100.into());
     book.add(ask1, 0, 2, 200.into());
 
@@ -326,24 +353,28 @@ fn test_book_get_avg_px_for_quantity() {
         Quantity::from("2.0"),
         0, // order_id not applicable
     );
+
     let ask1 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.000"),
         Quantity::from("1.0"),
         0, // order_id not applicable
     );
+
     let bid1 = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.000"),
         Quantity::from("1.0"),
         0, // order_id not applicable
     );
+
     let bid2 = BookOrder::new(
         OrderSide::Buy,
         Price::from("0.990"),
         Quantity::from("2.0"),
         0, // order_id not applicable
     );
+
     book.add(bid1, 0, 1, 2.into());
     book.add(bid2, 0, 1, 2.into());
     book.add(ask1, 0, 1, 2.into());
@@ -366,18 +397,21 @@ fn test_book_get_avg_px_for_quantity_exact_accumulation() {
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
     let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
     let size = Quantity::from_raw(1, FIXED_PRECISION);
+
     let ask1 = BookOrder::new(
         OrderSide::Sell,
         Price::from("9007199253.999000000"),
         size,
         1,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("9007199253.999000001"),
         size,
         2,
     );
+
     book.add(ask1, 0, 1, 1.into());
     book.add(ask2, 0, 2, 2.into());
 
@@ -412,36 +446,42 @@ fn test_book_get_quantity_for_price() {
         Quantity::from("3.0"),
         0, // order_id not applicable
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.010"),
         Quantity::from("2.0"),
         0, // order_id not applicable
     );
+
     let ask1 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.000"),
         Quantity::from("1.0"),
         0, // order_id not applicable
     );
+
     let bid1 = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.000"),
         Quantity::from("1.0"),
         0, // order_id not applicable
     );
+
     let bid2 = BookOrder::new(
         OrderSide::Buy,
         Price::from("0.990"),
         Quantity::from("2.0"),
         0, // order_id not applicable
     );
+
     let bid3 = BookOrder::new(
         OrderSide::Buy,
         Price::from("0.989"),
         Quantity::from("3.0"),
         0, // order_id not applicable
     );
+
     book.add(bid1, 0, 0, 1.into());
     book.add(bid2, 0, 1, 2.into());
     book.add(bid3, 0, 2, 3.into());
@@ -487,12 +527,14 @@ fn test_book_get_quantity_at_level_single_level() {
         Quantity::from("100.0"),
         1,
     );
+
     let bid = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.000"),
         Quantity::from("50.0"),
         2,
     );
+
     book.add(ask, 0, 1, 1.into());
     book.add(bid, 0, 2, 2.into());
 
@@ -517,30 +559,35 @@ fn test_book_get_quantity_at_level_multiple_levels() {
         Quantity::from("100.0"),
         1,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.010"),
         Quantity::from("200.0"),
         2,
     );
+
     let ask3 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.020"),
         Quantity::from("300.0"),
         3,
     );
+
     let bid1 = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.000"),
         Quantity::from("50.0"),
         4,
     );
+
     let bid2 = BookOrder::new(
         OrderSide::Buy,
         Price::from("0.990"),
         Quantity::from("75.0"),
         5,
     );
+
     let bid3 = BookOrder::new(
         OrderSide::Buy,
         Price::from("0.980"),
@@ -593,12 +640,14 @@ fn test_book_get_quantity_at_level_nonexistent_price() {
         Quantity::from("100.0"),
         1,
     );
+
     let bid = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.000"),
         Quantity::from("50.0"),
         2,
     );
+
     book.add(ask, 0, 1, 1.into());
     book.add(bid, 0, 2, 2.into());
 
@@ -623,18 +672,21 @@ fn test_book_get_quantity_at_level_vs_cumulative() {
         Quantity::from("100.0"),
         1,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.010"),
         Quantity::from("200.0"),
         2,
     );
+
     let ask3 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.020"),
         Quantity::from("300.0"),
         3,
     );
+
     book.add(ask1, 0, 1, 1.into());
     book.add(ask2, 0, 2, 2.into());
     book.add(ask3, 0, 3, 3.into());
@@ -662,6 +714,7 @@ fn test_book_get_quantity_at_level_after_update() {
         Quantity::from("100.0"),
         1,
     );
+
     book.add(ask, 0, 1, 1.into());
 
     assert_eq!(
@@ -675,6 +728,7 @@ fn test_book_get_quantity_at_level_after_update() {
         Quantity::from("150.0"),
         1,
     );
+
     book.update(ask_updated, 0, 2, 2.into());
 
     assert_eq!(
@@ -694,6 +748,7 @@ fn test_book_get_quantity_at_level_after_delete() {
         Quantity::from("100.0"),
         1,
     );
+
     book.add(ask, 0, 1, 1.into());
 
     assert_eq!(
@@ -707,6 +762,7 @@ fn test_book_get_quantity_at_level_after_delete() {
         Quantity::from("0.0"),
         1,
     );
+
     book.delete(ask_delete, 0, 2, 2.into());
 
     assert_eq!(
@@ -726,18 +782,21 @@ fn test_book_get_orders_at_level_fifo_and_side_convention() {
         Quantity::from("100.0"),
         1,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.000"),
         Quantity::from("200.0"),
         2,
     );
+
     let bid = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.000"),
         Quantity::from("50.0"),
         3,
     );
+
     book.add(ask1, 0, 1, 1.into());
     book.add(ask2, 0, 2, 2.into());
     book.add(bid, 0, 3, 3.into());
@@ -771,51 +830,8 @@ fn test_book_get_price_for_exposure_no_market() {
     );
 }
 
-#[cfg(feature = "defi")]
 #[rstest]
-fn test_book_worst_price_preserves_mixed_scale_traversal() {
-    let mut book = OrderBook::new(InstrumentId::from("AAPL.XNAS"), BookType::L2_MBP);
-    let price = Price::from("1.00");
-    book.add(
-        BookOrder::new(OrderSide::Sell, price, Quantity::from_raw(1, 18), 1),
-        0,
-        0,
-        0.into(),
-    );
-    assert_eq!(
-        book.get_worst_px_for_quantity(Quantity::from(2), OrderSide::Buy),
-        Some(price)
-    );
-}
-
-#[cfg(feature = "defi")]
-#[rstest]
-fn test_book_exposure_accepts_native_scale_quantities() {
-    let mut book = OrderBook::new(InstrumentId::from("AAPL.XNAS"), BookType::L2_MBP);
-    let target = Quantity::from_raw(1_000_000_000_000_000_000, 18);
-    assert_eq!(
-        book.get_avg_px_qty_for_exposure(target, OrderSide::Buy),
-        (0.0, 0.0, 0.0)
-    );
-    book.add(
-        BookOrder::new(
-            OrderSide::Sell,
-            Price::from("1.00"),
-            Quantity::from_raw(2_000_000_000_000_000_000, 18),
-            1,
-        ),
-        0,
-        0,
-        0.into(),
-    );
-    assert_eq!(
-        book.get_avg_px_qty_for_exposure(target, OrderSide::Buy),
-        (1.0, 100.0, 1.0)
-    );
-}
-
-#[rstest]
-fn test_book_get_price_for_exposure(stub_depth10: OrderBookDepth10) {
+fn test_book_get_price_for_exposure(stub_depth10: OrderBookDepth) {
     let depth = stub_depth10;
     let instrument_id = InstrumentId::from("AAPL.XNAS"); // Must match stub_depth10's instrument_id
     let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
@@ -835,6 +851,39 @@ fn test_book_get_price_for_exposure(stub_depth10: OrderBookDepth10) {
     assert_eq!(
         book.get_avg_px_qty_for_exposure(qty, OrderSide::Sell),
         expected_sell
+    );
+}
+
+#[rstest]
+fn test_book_get_avg_px_qty_for_exposure_spans_levels() {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    let ask1 = BookOrder::new(OrderSide::Sell, Price::from("100.00"), Quantity::from(1), 1);
+    let ask2 = BookOrder::new(OrderSide::Sell, Price::from("200.00"), Quantity::from(1), 2);
+    book.add(ask1, 0, 1, 1.into());
+    book.add(ask2, 0, 2, 2.into());
+
+    // 100 of exposure fills the first level, the remaining 100 buys 0.5 at 200
+    let result = book.get_avg_px_qty_for_exposure(Quantity::from(200), OrderSide::Buy);
+
+    assert_eq!(result, (200.0 / 1.5, 1.5, 200.0));
+}
+
+#[rstest]
+fn test_get_levels_for_price_returns_crossed_levels() {
+    let book = create_book_with_levels(
+        &[],
+        &[("100.00", 10, 1), ("101.00", 20, 2), ("102.00", 30, 3)],
+    );
+
+    let levels = get_levels_for_price(Price::from("101.00"), OrderSide::Buy, &book.asks.levels, 0);
+
+    assert_eq!(
+        levels,
+        vec![
+            (Price::from("100.00"), Quantity::from(10)),
+            (Price::from("101.00"), Quantity::from(20)),
+        ]
     );
 }
 
@@ -859,6 +908,7 @@ fn test_book_simulate_fills_routes_to_opposite_ladder(
 ) {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+
     let resting = [
         (OrderSide::Buy, "99.00", "4", 1),
         (OrderSide::Buy, "98.00", "5", 2),
@@ -873,6 +923,7 @@ fn test_book_simulate_fills_routes_to_opposite_ladder(
             Quantity::from(size),
             order_id,
         );
+
         book.add(order, 0, order_id, order_id.into());
     }
 
@@ -887,7 +938,39 @@ fn test_book_simulate_fills_routes_to_opposite_ladder(
 }
 
 #[rstest]
-fn test_book_apply_depth(stub_depth10: OrderBookDepth10) {
+#[case::buy(OrderSide::Buy, OrderSide::Sell, "101.00", "102.00")]
+#[case::sell(OrderSide::Sell, OrderSide::Buy, "99.00", "98.00")]
+fn test_book_simulate_fills_caps_large_liquidity_to_remainder(
+    #[case] order_side: OrderSide,
+    #[case] resting_side: OrderSide,
+    #[case] first_price: &str,
+    #[case] second_price: &str,
+) {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+    let maximum = Quantity::from_raw_checked(QUANTITY_RAW_MAX, 0).unwrap();
+
+    let resting = [
+        BookOrder::new(resting_side, Price::from(first_price), Quantity::from(1), 1),
+        BookOrder::new(resting_side, Price::from(second_price), maximum, 2),
+    ];
+
+    for order in resting {
+        book.add(order, 0, order.order_id, order.order_id.into());
+    }
+
+    let order = BookOrder::new(order_side, Price::from(second_price), Quantity::from(2), 3);
+    let fills = book.simulate_fills(&order);
+    let expected = vec![
+        (Price::from(first_price), Quantity::from(1)),
+        (Price::from(second_price), Quantity::from(1)),
+    ];
+
+    assert_eq!(fills, expected);
+}
+
+#[rstest]
+fn test_book_apply_depth(stub_depth10: OrderBookDepth) {
     let depth = stub_depth10;
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
@@ -917,6 +1000,7 @@ fn test_l1_book_apply_depth_keeps_best_of_descending_levels() {
     for (i, price) in ["100.00", "99.00", "98.00"].iter().enumerate() {
         bids[i] = BookOrder::new(OrderSide::Buy, Price::from(*price), Quantity::from("10"), 0);
     }
+
     asks[0] = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
@@ -924,7 +1008,7 @@ fn test_l1_book_apply_depth_keeps_best_of_descending_levels() {
         0,
     );
 
-    let depth = OrderBookDepth10::new(
+    let depth = OrderBookDepth::new(
         instrument_id,
         bids,
         asks,
@@ -935,11 +1019,80 @@ fn test_l1_book_apply_depth_keeps_best_of_descending_levels() {
         0.into(),
         0.into(),
     );
+
     book.apply_depth(&depth).unwrap();
 
     assert_eq!(book.best_bid_price().unwrap(), Price::from("100.00"));
     assert_eq!(book.bids(None).count(), 1);
     assert_eq!(book.best_ask_price().unwrap(), Price::from("101.00"));
+}
+
+#[rstest]
+fn test_l1_book_apply_depth_skips_padding_levels() {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L1_MBP);
+
+    let mut depth = OrderBookDepth::new(
+        instrument_id,
+        [BookOrder::new(
+            OrderSide::Buy,
+            Price::from("100.00"),
+            Quantity::from("10"),
+            0,
+        )],
+        [BookOrder::new(
+            OrderSide::Sell,
+            Price::from("101.00"),
+            Quantity::from("10"),
+            0,
+        )],
+        [1],
+        [1],
+        RecordFlag::F_SNAPSHOT as u8,
+        1,
+        0.into(),
+        0.into(),
+    );
+
+    // `OrderBookDepth::new` drops padding, so append it afterwards to reach the book's own guard
+    depth.bids.push(BookOrder::new(
+        OrderSide::Buy,
+        Price::from("99.00"),
+        Quantity::zero(2),
+        0,
+    ));
+    depth.asks.push(BookOrder::new(
+        OrderSide::Sell,
+        Price::from("102.00"),
+        Quantity::zero(2),
+        0,
+    ));
+
+    book.apply_depth(&depth).unwrap();
+
+    assert_eq!(book.best_bid_price(), Some(Price::from("100.00")));
+    assert_eq!(book.best_bid_size(), Some(Quantity::from("10")));
+    assert_eq!(book.best_ask_price(), Some(Price::from("101.00")));
+    assert_eq!(book.best_ask_size(), Some(Quantity::from("10")));
+}
+
+#[rstest]
+#[case::l2_mbp(BookType::L2_MBP)]
+#[case::l3_mbo(BookType::L3_MBO)]
+fn test_book_add_zero_size_order_leaves_no_empty_level(#[case] book_type: BookType) {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, book_type);
+    let bid = BookOrder::new(OrderSide::Buy, Price::from("100.00"), Quantity::from(10), 1);
+    let zero_bid = BookOrder::new(OrderSide::Buy, Price::from("101.00"), Quantity::zero(0), 2);
+
+    book.add(bid, 0, 1, 1.into());
+    book.add(zero_bid, 0, 2, 2.into());
+
+    assert_eq!(book.best_bid_price(), Some(Price::from("100.00")));
+    assert_eq!(book.best_bid_size(), Some(Quantity::from(10)));
+    assert_eq!(book.bids(None).count(), 1);
+    assert_eq!(book.bids.cache.len(), 1);
+    assert_eq!(book.update_count, 2);
 }
 
 #[rstest]
@@ -980,6 +1133,7 @@ fn test_l3_zero_order_id_deltas_keep_all_levels(#[case] flags: u8) {
             0.into(),
         ));
     }
+
     book.apply_deltas(&OrderBookDeltas::new(instrument_id, deltas))
         .unwrap();
 
@@ -1024,7 +1178,7 @@ fn test_l3_book_apply_depth_keeps_all_levels() {
         );
     }
 
-    let depth = OrderBookDepth10::new(
+    let depth = OrderBookDepth::new(
         instrument_id,
         bids,
         asks,
@@ -1035,6 +1189,7 @@ fn test_l3_book_apply_depth_keeps_all_levels() {
         0.into(),
         0.into(),
     );
+
     book.apply_depth(&depth).unwrap();
 
     assert_eq!(
@@ -1052,7 +1207,7 @@ fn test_l3_book_apply_depth_keeps_all_levels() {
 }
 
 #[rstest]
-fn test_book_apply_depth_all_levels(stub_depth10: OrderBookDepth10) {
+fn test_book_apply_depth_all_levels(stub_depth10: OrderBookDepth) {
     let depth = stub_depth10;
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
@@ -1140,7 +1295,8 @@ fn test_book_apply_depth_empty_snapshot() {
 
     // Create empty depth with all padding entries (no side, zero size)
     let empty_order = BookOrder::new(None, Price::from("0.0"), Quantity::from("0"), 0);
-    let depth = OrderBookDepth10::new(
+
+    let depth = OrderBookDepth::new(
         instrument_id,
         [empty_order; DEPTH10_LEN],
         [empty_order; DEPTH10_LEN],
@@ -1195,12 +1351,14 @@ fn test_book_apply_depth_partial_snapshot() {
         Quantity::from("100"),
         1,
     );
+
     bids[1] = BookOrder::new(
         OrderSide::Buy,
         Price::from("98.0"),
         Quantity::from("200"),
         2,
     );
+
     bids[2] = BookOrder::new(
         OrderSide::Buy,
         Price::from("97.0"),
@@ -1215,12 +1373,14 @@ fn test_book_apply_depth_partial_snapshot() {
         Quantity::from("100"),
         11,
     );
+
     asks[1] = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.0"),
         Quantity::from("200"),
         12,
     );
+
     asks[2] = BookOrder::new(
         OrderSide::Sell,
         Price::from("102.0"),
@@ -1228,7 +1388,7 @@ fn test_book_apply_depth_partial_snapshot() {
         13,
     );
 
-    let depth = OrderBookDepth10::new(
+    let depth = OrderBookDepth::new(
         instrument_id,
         bids,
         asks,
@@ -1272,7 +1432,7 @@ fn test_book_apply_depth_partial_snapshot() {
 }
 
 #[rstest]
-fn test_book_apply_depth_updates_metadata_once(stub_depth10: OrderBookDepth10) {
+fn test_book_apply_depth_updates_metadata_once(stub_depth10: OrderBookDepth) {
     let depth = stub_depth10;
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
@@ -1289,7 +1449,7 @@ fn test_book_apply_depth_updates_metadata_once(stub_depth10: OrderBookDepth10) {
 }
 
 #[rstest]
-fn test_book_apply_depth_instrument_mismatch(stub_depth10: OrderBookDepth10) {
+fn test_book_apply_depth_instrument_mismatch(stub_depth10: OrderBookDepth) {
     let depth = stub_depth10; // Uses AAPL.XNAS
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE"); // Different instrument
     let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
@@ -1335,6 +1495,7 @@ fn test_book_apply_deltas_rejects_instrument_mismatch() {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let other_id = InstrumentId::from("MSFT.XNAS");
     let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+
     let deltas = OrderBookDeltas::new(
         other_id,
         vec![OrderBookDelta::clear(other_id, 7, 8.into(), 9.into())],
@@ -1371,12 +1532,14 @@ fn test_book_orderbook_reset() {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OrderBook::new(instrument_id, BookType::L1_MBP);
     let bid = BookOrder::new(OrderSide::Buy, Price::from("100.00"), Quantity::from(10), 1);
+
     let ask = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
         Quantity::from(20),
         2,
     );
+
     book.add(bid, 0, 1, 10.into());
     book.add(ask, 0, 2, 20.into());
 
@@ -1397,6 +1560,7 @@ fn test_book_orderbook_reset() {
 fn test_book_update_quote_tick_l1() {
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
     let mut book = OrderBook::new(instrument_id, BookType::L1_MBP);
+
     let quote = QuoteTick::new(
         InstrumentId::from("ETHUSDT-PERP.BINANCE"),
         Price::from("5000.000"),
@@ -1442,6 +1606,7 @@ fn test_book_update_quote_tick_replaces_and_resets_incomplete_l1_batch() {
         UnixNanos::from(3),
         UnixNanos::from(4),
     );
+
     book.update_quote_tick(&quote).unwrap();
 
     assert_eq!(book.bids(None).count(), 1);
@@ -1491,6 +1656,7 @@ fn test_book_update_quote_tick_zero_size_clears_l1_sides() {
         UnixNanos::from(1),
         UnixNanos::from(1),
     );
+
     book.update_quote_tick(&quote).unwrap();
 
     assert_eq!(book.best_bid_price().unwrap(), quote.bid_price);
@@ -1507,6 +1673,7 @@ fn test_book_update_quote_tick_zero_size_clears_l1_sides() {
         UnixNanos::from(2),
         UnixNanos::from(2),
     );
+
     book.update_quote_tick(&zero_bid).unwrap();
 
     assert_eq!(book.best_bid_price(), None);
@@ -1523,6 +1690,7 @@ fn test_book_update_quote_tick_zero_size_clears_l1_sides() {
         UnixNanos::from(3),
         UnixNanos::from(3),
     );
+
     book.update_quote_tick(&zero_ask).unwrap();
 
     assert_eq!(book.best_bid_price().unwrap(), zero_ask.bid_price);
@@ -1538,6 +1706,7 @@ fn test_book_update_quote_tick_zero_size_clears_l1_sides() {
 fn test_book_update_quote_tick_preserves_l1_delete() {
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
     let mut book = OrderBook::new(instrument_id, BookType::L1_MBP);
+
     let quote = QuoteTick::new(
         instrument_id,
         Price::from("100.000"),
@@ -1547,6 +1716,7 @@ fn test_book_update_quote_tick_preserves_l1_delete() {
         UnixNanos::from(1),
         UnixNanos::from(1),
     );
+
     book.update_quote_tick(&quote).unwrap();
 
     let replacement = QuoteTick::new(
@@ -1558,6 +1728,7 @@ fn test_book_update_quote_tick_preserves_l1_delete() {
         UnixNanos::from(2),
         UnixNanos::from(2),
     );
+
     book.update_quote_tick(&replacement).unwrap();
 
     book.delete(
@@ -1588,6 +1759,7 @@ fn test_book_update_trade_tick_l1() {
 
     let price = Price::from("15000.000");
     let size = Quantity::from("10.00000000");
+
     let trade = TradeTick::new(
         instrument_id,
         price,
@@ -1607,11 +1779,44 @@ fn test_book_update_trade_tick_l1() {
 }
 
 #[rstest]
+#[case::zero_size(
+    Price::from("11.000"),
+    Quantity::zero(3),
+    "invalid `Quantity` for 'size' not positive, was 0.000"
+)]
+#[case::sentinel_price(ERROR_PRICE, Quantity::from("2.000"), "trade price must be valid")]
+fn test_book_update_trade_rejects_invalid_input(
+    #[case] price: Price,
+    #[case] size: Quantity,
+    #[case] expected_error: &str,
+) {
+    let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
+    let mut book = OrderBook::new(instrument_id, BookType::L1_MBP);
+    let initial_price = Price::from("10.000");
+    let initial_size = Quantity::from("1.000");
+    let initial_ts = UnixNanos::from(9);
+    book.update_trade(initial_price, initial_size, initial_ts)
+        .unwrap();
+
+    let result = book.update_trade(price, size, 10.into());
+
+    assert_eq!(result.unwrap_err().to_string(), expected_error);
+    assert_eq!(book.best_bid_price(), Some(initial_price));
+    assert_eq!(book.best_ask_price(), Some(initial_price));
+    assert_eq!(book.best_bid_size(), Some(initial_size));
+    assert_eq!(book.best_ask_size(), Some(initial_size));
+    assert_eq!(book.ts_last, initial_ts);
+    assert_eq!(book.sequence, 1);
+    assert_eq!(book.update_count, 1);
+}
+
+#[rstest]
 #[case::l2_mbp(BookType::L2_MBP)]
 #[case::l3_mbo(BookType::L3_MBO)]
 fn test_book_update_ticks_reject_non_l1_book(#[case] book_type: BookType) {
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
     let mut book = OrderBook::new(instrument_id, book_type);
+
     let quote = QuoteTick::new(
         instrument_id,
         Price::from("5000.000"),
@@ -1621,6 +1826,7 @@ fn test_book_update_ticks_reject_non_l1_book(#[case] book_type: BookType) {
         1.into(),
         2.into(),
     );
+
     let trade = TradeTick::new(
         instrument_id,
         Price::from("5050.000"),
@@ -1638,6 +1844,14 @@ fn test_book_update_ticks_reject_non_l1_book(#[case] book_type: BookType) {
     assert_eq!(
         book.update_trade_tick(&trade),
         Err(InvalidBookOperation::Update(book_type))
+    );
+    assert_eq!(
+        book.update_trade(trade.price, trade.size, trade.ts_event),
+        Err(CorrectnessError::PredicateViolation {
+            message: format!(
+                "Invalid book operation: cannot update with tick for {book_type} book"
+            ),
+        })
     );
     assert_eq!(book.sequence, 0);
     assert_eq!(book.ts_last, 0);
@@ -1758,6 +1972,7 @@ fn test_book_update_stale_trade_tick_does_not_mutate_l1() {
         UnixNanos::from(2),
         UnixNanos::from(2),
     );
+
     book.update_quote_tick(&quote).unwrap();
 
     assert_eq!(book.ts_last, UnixNanos::from(2));
@@ -1774,6 +1989,7 @@ fn test_book_update_stale_trade_tick_does_not_mutate_l1() {
         UnixNanos::from(1),
         UnixNanos::from(1),
     );
+
     book.update_trade_tick(&stale_trade).unwrap();
 
     assert_eq!(book.ts_last, UnixNanos::from(2));
@@ -1795,6 +2011,7 @@ fn test_book_update_stale_quote_tick_does_not_mutate_l1() {
         UnixNanos::from(2),
         UnixNanos::from(2),
     );
+
     book.update_trade_tick(&trade).unwrap();
 
     assert_eq!(book.ts_last, UnixNanos::from(2));
@@ -1811,6 +2028,7 @@ fn test_book_update_stale_quote_tick_does_not_mutate_l1() {
         UnixNanos::from(1),
         UnixNanos::from(1),
     );
+
     book.update_quote_tick(&stale_quote).unwrap();
 
     assert_eq!(book.ts_last, UnixNanos::from(2));
@@ -1818,8 +2036,102 @@ fn test_book_update_stale_quote_tick_does_not_mutate_l1() {
     assert_eq!(book.best_ask_price().unwrap(), Price::from("10.000"));
 }
 
+#[rstest]
+#[case::zero(0, 2000, 2000)]
+#[case::nonzero(5, 2000, 2000)]
+#[case::earlier_timestamp(5, 500, 1000)]
+fn test_apply_delta_non_snapshot_clear_resets_sequence_high_water(
+    #[case] sequence: u64,
+    #[case] ts_event: u64,
+    #[case] expected_ts_last: u64,
+) {
+    let instrument_id = InstrumentId::from("ES.GLBX");
+    let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+    book.add(
+        BookOrder::new(OrderSide::Buy, Price::from("99.00"), Quantity::from(100), 1),
+        0,
+        50,
+        UnixNanos::from(1000),
+    );
+
+    book.apply_delta(&OrderBookDelta::new(
+        instrument_id,
+        BookAction::Clear,
+        NULL_ORDER,
+        0,
+        sequence,
+        UnixNanos::from(ts_event),
+        UnixNanos::from(2000),
+    ))
+    .unwrap();
+
+    assert_eq!(book.sequence, sequence);
+    assert_eq!(book.ts_last, UnixNanos::from(expected_ts_last));
+    assert_eq!(book.update_count, 2);
+    assert_eq!(book.bids(None).count(), 0);
+    assert_eq!(book.asks(None).count(), 0);
+
+    book.add(
+        BookOrder::new(
+            OrderSide::Sell,
+            Price::from("101.00"),
+            Quantity::from(50),
+            2,
+        ),
+        0,
+        sequence + 1,
+        UnixNanos::from(3000),
+    );
+
+    assert_eq!(book.sequence, sequence + 1);
+    assert_eq!(book.ts_last, UnixNanos::from(3000));
+    assert_eq!(book.update_count, 3);
+    assert_eq!(book.bids(None).count(), 0);
+    assert_eq!(book.asks(None).count(), 1);
+    assert_eq!(book.best_ask_price(), Some(Price::from("101.00")));
+    assert_eq!(book.best_ask_size(), Some(Quantity::from(50)));
+}
+
+#[rstest]
+#[case::zero(0, 50)]
+#[case::earlier(20, 50)]
+#[case::equal(50, 50)]
+#[case::later(60, 60)]
+fn test_apply_delta_incremental_preserves_metadata_high_water(
+    #[case] sequence: u64,
+    #[case] expected_sequence: u64,
+) {
+    let instrument_id = InstrumentId::from("ES.GLBX");
+    let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+    book.add(
+        BookOrder::new(OrderSide::Buy, Price::from("99.00"), Quantity::from(100), 1),
+        0,
+        50,
+        UnixNanos::from(1000),
+    );
+
+    book.apply_delta(&OrderBookDelta::new(
+        instrument_id,
+        BookAction::Update,
+        BookOrder::new(OrderSide::Buy, Price::from("98.00"), Quantity::from(75), 1),
+        0,
+        sequence,
+        UnixNanos::from(500),
+        UnixNanos::from(2000),
+    ))
+    .unwrap();
+
+    assert_eq!(book.sequence, expected_sequence);
+    assert_eq!(book.ts_last, UnixNanos::from(1000));
+    assert_eq!(book.update_count, 2);
+    assert_eq!(book.bids(None).count(), 1);
+    assert_eq!(book.asks(None).count(), 0);
+    assert_eq!(book.best_bid_price(), Some(Price::from("98.00")));
+    assert_eq!(book.best_bid_size(), Some(Quantity::from(75)));
+}
+
 struct BookWarnCapture {
-    messages: Mutex<Vec<String>>,
+    records: Mutex<Vec<(Level, String)>>,
 }
 
 impl BookWarnCapture {
@@ -1827,23 +2139,40 @@ impl BookWarnCapture {
     // one process, so drain only the messages naming this test's instrument
     fn take_for(&self, instrument_id: InstrumentId) -> Vec<String> {
         let marker = format!("instrument_id={instrument_id})");
-        let mut messages = self.messages.lock();
-        let (mine, rest) = messages
+        self.take_matching(|message| message.ends_with(&marker))
+    }
+
+    fn take_matching(&self, predicate: impl Fn(&str) -> bool) -> Vec<String> {
+        self.take_records_matching(predicate)
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect()
+    }
+
+    fn take_records_matching(&self, predicate: impl Fn(&str) -> bool) -> Vec<(Level, String)> {
+        let mut records = self.records.lock();
+        let (mine, rest) = records
             .drain(..)
-            .partition(|message| message.ends_with(&marker));
-        *messages = rest;
+            .partition(|(_, message)| predicate(message));
+        *records = rest;
         mine
     }
 }
 
 impl Log for BookWarnCapture {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.level() == Level::Warn && metadata.target() == "nautilus_model::orderbook::book"
+        metadata.level() <= Level::Warn
+            && matches!(
+                metadata.target(),
+                "nautilus_model::orderbook::book" | "nautilus_model::orderbook::own"
+            )
     }
 
     fn log(&self, record: &Record<'_>) {
         if self.enabled(record.metadata()) {
-            self.messages.lock().push(record.args().to_string());
+            self.records
+                .lock()
+                .push((record.level(), record.args().to_string()));
         }
     }
 
@@ -1851,7 +2180,7 @@ impl Log for BookWarnCapture {
 }
 
 static BOOK_WARN_CAPTURE: BookWarnCapture = BookWarnCapture {
-    messages: Mutex::new(Vec::new()),
+    records: Mutex::new(Vec::new()),
 };
 static BOOK_WARN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1866,6 +2195,7 @@ fn start_book_warn_capture() -> MutexGuard<'static, ()> {
 // under test arrive at ts_event 1000, so every regression these tests assert reads `1000 < 2000`.
 fn seed_book_with_bid(instrument_id: InstrumentId) -> OrderBook {
     let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+
     let delta = OrderBookDelta::new(
         instrument_id,
         BookAction::Add,
@@ -1880,8 +2210,137 @@ fn seed_book_with_bid(instrument_id: InstrumentId) -> OrderBook {
         UnixNanos::from(2000),
         UnixNanos::from(2000),
     );
+
     book.apply_delta(&delta).unwrap();
     book
+}
+
+fn bid_add_delta(
+    instrument_id: InstrumentId,
+    price: &str,
+    sequence: u64,
+    ts: u64,
+) -> OrderBookDelta {
+    OrderBookDelta::new(
+        instrument_id,
+        BookAction::Add,
+        BookOrder::new(OrderSide::Buy, Price::from(price), Quantity::from("10"), 0),
+        0,
+        sequence,
+        UnixNanos::from(ts),
+        UnixNanos::from(ts),
+    )
+}
+
+#[rstest]
+#[case::stale_sequence(3, 2000, vec!["Out-of-order update: sequence 3 < 5 (instrument_id=INCRSEQ.TEST)"])]
+#[case::unsequenced(0, 2000, vec![])]
+#[case::equal_sequence(5, 2000, vec![])]
+#[case::advancing(6, 3000, vec![])]
+fn test_apply_delta_incremental_out_of_order_warning_boundaries(
+    #[case] sequence: u64,
+    #[case] ts_event: u64,
+    #[case] expected: Vec<&str>,
+) {
+    let _guard = start_book_warn_capture();
+
+    let instrument_id = InstrumentId::from("INCRSEQ.TEST");
+    let mut book = seed_book_with_bid(instrument_id);
+    book.apply_delta(&bid_add_delta(instrument_id, "98.00", 5, 2000))
+        .unwrap();
+    BOOK_WARN_CAPTURE.take_for(instrument_id);
+
+    book.apply_delta(&bid_add_delta(instrument_id, "97.00", sequence, ts_event))
+        .unwrap();
+
+    assert_eq!(BOOK_WARN_CAPTURE.take_for(instrument_id), expected);
+    assert_eq!(book.sequence, sequence.max(5));
+    assert_eq!(book.ts_last, UnixNanos::from(ts_event.max(2000)));
+}
+
+#[rstest]
+#[case::equal_metadata(5, 2000)]
+#[case::unsequenced(0, 2000)]
+#[case::advancing(6, 3000)]
+fn test_apply_deltas_in_order_snapshot_does_not_warn(#[case] sequence: u64, #[case] ts_event: u64) {
+    let _guard = start_book_warn_capture();
+
+    let instrument_id = InstrumentId::from("SNAPSEQ.TEST");
+    let mut book = seed_book_with_bid(instrument_id);
+    book.apply_delta(&bid_add_delta(instrument_id, "98.00", 5, 2000))
+        .unwrap();
+    BOOK_WARN_CAPTURE.take_for(instrument_id);
+
+    let snapshot = OrderBookDeltas::new(
+        instrument_id,
+        vec![
+            OrderBookDelta::clear(
+                instrument_id,
+                sequence,
+                UnixNanos::from(ts_event),
+                UnixNanos::from(ts_event),
+            ),
+            OrderBookDelta::new(
+                instrument_id,
+                BookAction::Add,
+                BookOrder::new(
+                    OrderSide::Buy,
+                    Price::from("96.00"),
+                    Quantity::from("50"),
+                    0,
+                ),
+                RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+                sequence,
+                UnixNanos::from(ts_event),
+                UnixNanos::from(ts_event),
+            ),
+        ],
+    );
+
+    book.apply_deltas(&snapshot).unwrap();
+
+    assert_eq!(
+        BOOK_WARN_CAPTURE.take_for(instrument_id),
+        Vec::<String>::new()
+    );
+    assert_eq!(book.best_bid_price(), Some(Price::from("96.00")));
+    assert_eq!(book.bids(None).count(), 1);
+}
+
+// The crossed-quote warning fires only with debug assertions
+#[cfg(debug_assertions)]
+#[rstest]
+#[case::crossed("101.00", "100.00", vec!["Quote has crossed prices: bid=101.00, ask=100.00 for CROSSQ.TEST"])]
+#[case::locked("100.00", "100.00", vec![])]
+#[case::normal("99.00", "100.00", vec![])]
+fn test_update_quote_tick_warns_only_when_crossed(
+    #[case] bid: &str,
+    #[case] ask: &str,
+    #[case] expected: Vec<&str>,
+) {
+    let _guard = start_book_warn_capture();
+
+    let instrument_id = InstrumentId::from("CROSSQ.TEST");
+    let mut book = OrderBook::new(instrument_id, BookType::L1_MBP);
+
+    let quote = QuoteTick::new(
+        instrument_id,
+        Price::from(bid),
+        Price::from(ask),
+        Quantity::from(10),
+        Quantity::from(20),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    );
+
+    book.update_quote_tick(&quote).unwrap();
+
+    assert_eq!(
+        BOOK_WARN_CAPTURE.take_matching(|message| message.contains("CROSSQ.TEST")),
+        expected
+    );
+    assert_eq!(book.best_bid_price(), Some(Price::from(bid)));
+    assert_eq!(book.best_ask_price(), Some(Price::from(ask)));
 }
 
 #[rstest]
@@ -1895,6 +2354,7 @@ fn test_apply_deltas_snapshot_rebuild_with_earlier_ts_event_warns_once() {
     // Venue snapshot stamped behind the last applied update, as Polymarket emits when its
     // book and price-change producers skew by a millisecond
     let snapshot_flag = RecordFlag::F_SNAPSHOT as u8;
+
     let snapshot = OrderBookDeltas::new(
         instrument_id,
         vec![
@@ -1984,6 +2444,7 @@ fn test_apply_deltas_snapshot_rebuild_with_earlier_sequence_warns_once() {
     // Venues such as Betfair stamp the snapshot CLEAR with a real sequence, so a snapshot
     // batch can regress on sequence while its timestamp advances
     let snapshot_flag = RecordFlag::F_SNAPSHOT as u8;
+
     let snapshot = OrderBookDeltas::new(
         instrument_id,
         vec![
@@ -2102,14 +2563,14 @@ fn test_apply_delta_skipped_snapshot_delta_still_reports() {
 }
 
 #[rstest]
-fn test_apply_depth_with_earlier_ts_event_warns_once(stub_depth10: OrderBookDepth10) {
+fn test_apply_depth_with_earlier_ts_event_warns_once(stub_depth10: OrderBookDepth) {
     let _guard = start_book_warn_capture();
 
     let instrument_id = InstrumentId::from("SNAPDEPTH.TEST");
     let mut book = seed_book_with_bid(instrument_id);
     BOOK_WARN_CAPTURE.take_for(instrument_id);
 
-    // Adapters such as Hyperliquid stamp depth10 with F_SNAPSHOT. Depth increments once per
+    // Adapters such as Hyperliquid stamp depth snapshots with F_SNAPSHOT. Depth increments once per
     // snapshot, so it must keep its single warning rather than fall under batch suppression.
     let mut depth = stub_depth10;
     depth.instrument_id = instrument_id;
@@ -2199,30 +2660,35 @@ fn test_book_pprint() {
         Quantity::from("1.0"),
         1,
     );
+
     let order2 = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.500"),
         Quantity::from("2.0"),
         2,
     );
+
     let order3 = BookOrder::new(
         OrderSide::Buy,
         Price::from("2.000"),
         Quantity::from("3.0"),
         3,
     );
+
     let order4 = BookOrder::new(
         OrderSide::Sell,
         Price::from("3.000"),
         Quantity::from("3.0"),
         4,
     );
+
     let order5 = BookOrder::new(
         OrderSide::Sell,
         Price::from("4.000"),
         Quantity::from("4.0"),
         5,
     );
+
     let order6 = BookOrder::new(
         OrderSide::Sell,
         Price::from("5.000"),
@@ -2412,12 +2878,14 @@ fn test_book_filtered_book_empty_own_book() {
         Quantity::from(100),
         1,
     );
+
     let ask_order = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
         Quantity::from(100),
         2,
     );
+
     book.add(bid_order, 0, 1, 1.into());
     book.add(ask_order, 0, 2, 2.into());
 
@@ -2445,13 +2913,16 @@ fn test_book_filtered_book_with_own_orders() {
         Quantity::from(100),
         1,
     );
+
     let bid_order2 = BookOrder::new(OrderSide::Buy, Price::from("99.00"), Quantity::from(200), 2);
+
     let ask_order1 = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
         Quantity::from(100),
         3,
     );
+
     let ask_order2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("102.00"),
@@ -2524,6 +2995,7 @@ fn test_book_filtered_with_own_orders_exact_size() {
         Quantity::from(100),
         1,
     );
+
     let ask_order = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
@@ -2592,6 +3064,7 @@ fn test_book_filtered_with_own_orders_larger_size() {
         Quantity::from(100),
         1,
     );
+
     let ask_order = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
@@ -2658,24 +3131,28 @@ fn test_book_get_worst_price_for_quantity() {
         Quantity::from("2.0"),
         1,
     );
+
     let ask1 = BookOrder::new(
         OrderSide::Sell,
         Price::from("2.000"),
         Quantity::from("1.0"),
         2,
     );
+
     let bid1 = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.000"),
         Quantity::from("1.0"),
         3,
     );
+
     let bid2 = BookOrder::new(
         OrderSide::Buy,
         Price::from("0.990"),
         Quantity::from("2.0"),
         4,
     );
+
     book.add(bid1, 0, 1, 2.into());
     book.add(bid2, 0, 1, 2.into());
     book.add(ask1, 0, 1, 2.into());
@@ -2717,6 +3194,7 @@ fn test_book_filtered_with_own_orders_different_level() {
         Quantity::from(100),
         1,
     );
+
     let ask_order = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
@@ -2785,6 +3263,7 @@ fn test_book_filtered_with_synthetic_orders() {
 
     book.add(bid_order, 0, 1, 1.into());
     book.add(ask_order, 0, 2, 2.into());
+
     let synthetic_ask_order = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("SYN-ASK-1"),
@@ -3069,6 +3548,45 @@ fn test_order_book_filtered_view_optional_books() {
 }
 
 #[rstest]
+fn test_order_book_filtered_view_keeps_all_l3_levels() {
+    let instrument_id = InstrumentId::from("YES.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+
+    let orders = [
+        (OrderSide::Buy, "0.40", 100),
+        (OrderSide::Buy, "0.40", 50),
+        (OrderSide::Buy, "0.39", 30),
+        (OrderSide::Sell, "0.60", 200),
+        (OrderSide::Sell, "0.61", 20),
+        (OrderSide::Sell, "0.61", 10),
+        (OrderSide::Sell, "0.62", 40),
+        (OrderSide::Sell, "0.63", 15),
+    ];
+
+    for (order_id, (side, price, size)) in (1..).zip(orders) {
+        let order = BookOrder::new(side, Price::from(price), Quantity::from(size), order_id);
+        book.add(order, 0, order_id, order_id.into());
+    }
+
+    let filtered = book.filtered_view(None, None, None, None, None);
+
+    assert_eq!(filtered.book_type, BookType::L3_MBO);
+    assert_eq!(
+        filtered.bids_as_map(None).into_iter().collect::<Vec<_>>(),
+        vec![(dec!(0.40), dec!(150)), (dec!(0.39), dec!(30))],
+    );
+    assert_eq!(
+        filtered.asks_as_map(None).into_iter().collect::<Vec<_>>(),
+        vec![
+            (dec!(0.60), dec!(200)),
+            (dec!(0.61), dec!(30)),
+            (dec!(0.62), dec!(40)),
+            (dec!(0.63), dec!(15)),
+        ],
+    );
+}
+
+#[rstest]
 fn test_order_book_filtered_view_preserves_metadata_when_empty() {
     let instrument_id = InstrumentId::from("YES.XNAS");
     let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
@@ -3114,6 +3632,7 @@ fn test_book_filtered_with_status_filter() {
         Quantity::from(100),
         1,
     );
+
     let ask_order = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
@@ -3334,6 +3853,7 @@ fn test_book_filtered_with_accepted_buffer() {
         Quantity::from(100),
         1,
     );
+
     let ask_order = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
@@ -3511,6 +4031,7 @@ fn test_book_filtered_with_accepted_buffer_mixed_statuses() {
         Quantity::from(100),
         1,
     );
+
     book.add(bid_order, 0, 1, 1.into());
 
     // Current time is 1000 ns
@@ -3631,6 +4152,7 @@ fn test_book_group_bids_filtered_empty_own_book() {
         Quantity::from(100),
         1,
     );
+
     let bid_order2 = BookOrder::new(OrderSide::Buy, Price::from("99.50"), Quantity::from(200), 2);
     let bid_order3 = BookOrder::new(OrderSide::Buy, Price::from("99.00"), Quantity::from(300), 3);
 
@@ -3659,12 +4181,14 @@ fn test_book_group_asks_filtered_empty_own_book() {
         Quantity::from(100),
         1,
     );
+
     let ask_order2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.50"),
         Quantity::from(200),
         2,
     );
+
     let ask_order3 = BookOrder::new(
         OrderSide::Sell,
         Price::from("102.00"),
@@ -3698,6 +4222,7 @@ fn test_book_group_bids_filtered_with_own_book() {
         Quantity::from(100),
         1,
     );
+
     let bid_order2 = BookOrder::new(OrderSide::Buy, Price::from("99.00"), Quantity::from(200), 2);
 
     book.add(bid_order1, 0, 1, 1.into());
@@ -3761,6 +4286,7 @@ fn test_book_group_asks_filtered_with_own_book() {
         Quantity::from(100),
         1,
     );
+
     let ask_order2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("102.00"),
@@ -3814,6 +4340,55 @@ fn test_book_group_asks_filtered_with_own_book() {
     assert_eq!(grouped_asks.len(), 2);
     assert_eq!(grouped_asks.get(&dec!(101.0)), Some(&dec!(60))); // 100 - 40 = 60
     assert_eq!(grouped_asks.get(&dec!(102.0)), Some(&dec!(150))); // 200 - 50 = 150
+}
+
+#[rstest]
+fn test_book_group_filtered_with_depth_subtracts_own_orders_within_depth() {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    let mut own_book = OwnOrderBook::new(instrument_id);
+
+    for (order_id, side, price) in [
+        (1, OrderSide::Buy, "100.00"),
+        (2, OrderSide::Buy, "99.00"),
+        (3, OrderSide::Sell, "103.00"),
+        (4, OrderSide::Sell, "104.00"),
+    ] {
+        let order = BookOrder::new(side, Price::from(price), Quantity::from(10), order_id);
+        book.add(order, 0, order_id, order_id.into());
+    }
+
+    // Better-priced own orders not yet in the public book sit beside resting ones
+    for (client_order_id, side, price, size) in [
+        ("BID-NEW", OrderSide::Buy, "101.00", 1),
+        ("BID-REST", OrderSide::Buy, "100.00", 5),
+        ("ASK-NEW", OrderSide::Sell, "102.00", 1),
+        ("ASK-REST", OrderSide::Sell, "103.00", 4),
+    ] {
+        own_book.add(OwnBookOrder::new(
+            TraderId::test_default(),
+            ClientOrderId::from(client_order_id),
+            None,
+            side,
+            Price::from(price),
+            Quantity::from(size),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        ));
+    }
+
+    let grouped_bids =
+        book.group_bids_filtered(dec!(1.0), Some(1), Some(&own_book), None, None, None);
+    let grouped_asks =
+        book.group_asks_filtered(dec!(1.0), Some(1), Some(&own_book), None, None, None);
+
+    assert_eq!(grouped_bids, IndexMap::from([(dec!(100), dec!(5))]));
+    assert_eq!(grouped_asks, IndexMap::from([(dec!(103), dec!(6))]));
 }
 
 #[rstest]
@@ -3902,18 +4477,21 @@ fn test_book_clear_stale_levels_not_crossed(#[case] side: Option<OrderSide>) {
         Quantity::from("10.0"),
         1,
     );
+
     let bid2 = BookOrder::new(
         OrderSide::Buy,
         Price::from("98.00"),
         Quantity::from("20.0"),
         2,
     );
+
     let ask1 = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
         Quantity::from("10.0"),
         3,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("102.00"),
@@ -3950,18 +4528,21 @@ fn test_book_clear_stale_levels_simple_crossed(#[case] side: Option<OrderSide>) 
         Quantity::from("10.0"),
         1,
     );
+
     let bid2 = BookOrder::new(
         OrderSide::Buy,
         Price::from("100.00"),
         Quantity::from("20.0"),
         2,
     );
+
     let ask1 = BookOrder::new(
         OrderSide::Sell,
         Price::from("95.00"),
         Quantity::from("10.0"),
         3,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("110.00"),
@@ -4008,18 +4589,21 @@ fn test_book_clear_stale_levels_multiple_overlapping() {
         Quantity::from("10.0"),
         1,
     );
+
     let bid2 = BookOrder::new(
         OrderSide::Buy,
         Price::from("108.00"),
         Quantity::from("20.0"),
         2,
     );
+
     let bid3 = BookOrder::new(
         OrderSide::Buy,
         Price::from("105.00"),
         Quantity::from("30.0"),
         3,
     );
+
     let bid4 = BookOrder::new(
         OrderSide::Buy,
         Price::from("90.00"),
@@ -4034,18 +4618,21 @@ fn test_book_clear_stale_levels_multiple_overlapping() {
         Quantity::from("10.0"),
         5,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("100.00"),
         Quantity::from("20.0"),
         6,
     );
+
     let ask3 = BookOrder::new(
         OrderSide::Sell,
         Price::from("103.00"),
         Quantity::from("30.0"),
         7,
     );
+
     let ask4 = BookOrder::new(
         OrderSide::Sell,
         Price::from("115.00"),
@@ -4088,6 +4675,7 @@ fn test_book_clear_stale_levels_with_multiple_orders_per_level() {
         Quantity::from("30.0"),
         1,
     );
+
     let bid2 = BookOrder::new(
         OrderSide::Buy,
         Price::from("90.00"),
@@ -4101,6 +4689,7 @@ fn test_book_clear_stale_levels_with_multiple_orders_per_level() {
         Quantity::from("25.0"),
         3,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("110.00"),
@@ -4621,25 +5210,42 @@ fn test_book_clear_stale_levels_l1_mbp() {
 }
 
 #[rstest]
-#[case::priced_gtc_limit(OrderType::Limit, TimeInForce::Gtc, Some("100.00"), true)]
-#[case::market_without_price(OrderType::Market, TimeInForce::Gtc, None, false)]
-#[case::priced_ioc_limit(OrderType::Limit, TimeInForce::Ioc, Some("100.00"), false)]
-#[case::priced_fok_limit(OrderType::Limit, TimeInForce::Fok, Some("100.00"), false)]
+#[case::priced_gtc_limit(OrderType::Limit, TimeInForce::Gtc, Some("100.00"), None, false, true)]
+#[case::market_without_price(OrderType::Market, TimeInForce::Gtc, None, None, false, false)]
+#[case::priced_ioc_limit(OrderType::Limit, TimeInForce::Ioc, Some("100.00"), None, false, false)]
+#[case::priced_fok_limit(OrderType::Limit, TimeInForce::Fok, Some("100.00"), None, false, false)]
+#[case::emulated_limit(
+    OrderType::Limit,
+    TimeInForce::Gtc,
+    Some("100.00"),
+    Some(TriggerType::BidAsk),
+    false,
+    false
+)]
+#[case::quote_quantity_limit(OrderType::Limit, TimeInForce::Gtc, Some("100.00"), None, true, false)]
 fn test_should_handle_own_book_order(
     #[case] order_type: OrderType,
     #[case] time_in_force: TimeInForce,
     #[case] price: Option<&str>,
+    #[case] emulation_trigger: Option<TriggerType>,
+    #[case] quote_quantity: bool,
     #[case] expected: bool,
 ) {
     let mut builder = OrderTestBuilder::new(order_type);
     builder
         .instrument_id(InstrumentId::from("AAPL.XNAS"))
         .quantity(Quantity::from(10))
-        .time_in_force(time_in_force);
+        .time_in_force(time_in_force)
+        .quote_quantity(quote_quantity);
 
     if let Some(price) = price {
         builder.price(Price::from(price));
     }
+
+    if let Some(trigger) = emulation_trigger {
+        builder.emulation_trigger(trigger);
+    }
+
     let order = builder.build();
 
     assert_eq!(should_handle_own_book_order(&order), expected);
@@ -4738,6 +5344,7 @@ fn test_own_order_exposure(own_order: OwnBookOrder) {
 #[rstest]
 fn test_own_order_signed_size(own_order: OwnBookOrder) {
     let own_order_buy = own_order;
+
     let own_order_sell = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-123456789"),
@@ -4895,6 +5502,7 @@ fn test_client_order_ids_after_operations() {
     let mut book = OwnOrderBook::new(instrument_id);
 
     let client_order_id = ClientOrderId::from("O-BID-1");
+
     let order = OwnBookOrder::new(
         TraderId::test_default(),
         client_order_id,
@@ -5003,6 +5611,16 @@ fn test_own_book_display() {
 }
 
 #[rstest]
+fn test_own_order_book_equality_uses_instrument(own_order: OwnBookOrder) {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OwnOrderBook::new(instrument_id);
+    book.add(own_order);
+
+    assert_eq!(book, OwnOrderBook::new(instrument_id));
+    assert_ne!(book, OwnOrderBook::new(InstrumentId::from("MSFT.XNAS")));
+}
+
+#[rstest]
 fn test_own_book_pprint() {
     let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
     let mut book = OwnOrderBook::new(instrument_id);
@@ -5022,6 +5640,7 @@ fn test_own_book_pprint() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let order2 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-2"),
@@ -5037,6 +5656,7 @@ fn test_own_book_pprint() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let order3 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-3"),
@@ -5052,6 +5672,7 @@ fn test_own_book_pprint() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let order4 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-4"),
@@ -5067,6 +5688,7 @@ fn test_own_book_pprint() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let order5 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-5"),
@@ -5082,6 +5704,7 @@ fn test_own_book_pprint() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let order6 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-6"),
@@ -5127,6 +5750,7 @@ ts_last: 0\n\
 #[rstest]
 fn test_own_book_level_size_and_exposure() {
     let mut level = OwnBookLevel::new(BookPrice::new(Price::from("100.00"), OrderSide::Buy));
+
     let order1 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-1"),
@@ -5142,6 +5766,7 @@ fn test_own_book_level_size_and_exposure() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let order2 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-2"),
@@ -5157,6 +5782,7 @@ fn test_own_book_level_size_and_exposure() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     level.add(order1);
     level.add(order2);
 
@@ -5168,6 +5794,7 @@ fn test_own_book_level_size_and_exposure() {
 #[rstest]
 fn test_own_book_level_add_update_delete() {
     let mut level = OwnBookLevel::new(BookPrice::new(Price::from("100.00"), OrderSide::Buy));
+
     let order = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-1"),
@@ -5183,6 +5810,7 @@ fn test_own_book_level_add_update_delete() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     level.add(order);
     assert_eq!(level.len(), 1);
 
@@ -5202,6 +5830,7 @@ fn test_own_book_level_add_update_delete() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     level.update(updated);
     let orders = level.get_orders();
     assert_eq!(orders[0].size, Quantity::from("15"));
@@ -5212,8 +5841,39 @@ fn test_own_book_level_add_update_delete() {
 }
 
 #[rstest]
+#[case::bid(OrderSide::Buy, std::cmp::Ordering::Greater)]
+#[case::ask(OrderSide::Sell, std::cmp::Ordering::Less)]
+fn test_own_book_level_comparisons(#[case] side: OrderSide, #[case] expected: std::cmp::Ordering) {
+    let level0 = OwnBookLevel::new(BookPrice::new(Price::from("1.00"), side));
+    let same = OwnBookLevel::new(BookPrice::new(Price::from("1.00"), side));
+    let level1 = OwnBookLevel::new(BookPrice::new(Price::from("1.01"), side));
+
+    assert_eq!(level0, same);
+    assert_ne!(level0, level1);
+    assert_eq!(level0.partial_cmp(&level1), Some(expected));
+}
+
+#[rstest]
+fn test_own_book_level_add_bulk_preserves_fifo(own_order: OwnBookOrder) {
+    let mut level = OwnBookLevel::new(own_order.to_book_price());
+    let mut second = own_order;
+    second.client_order_id = ClientOrderId::from("O-2");
+
+    level.add_bulk(&[own_order, second]);
+
+    assert_eq!(
+        level
+            .iter()
+            .map(|order| order.client_order_id)
+            .collect::<Vec<_>>(),
+        vec![own_order.client_order_id, second.client_order_id]
+    );
+}
+
+#[rstest]
 fn test_own_book_level_update_inserts_missing_order() {
     let mut level = OwnBookLevel::new(BookPrice::new(Price::from("100.00"), OrderSide::Buy));
+
     let order = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-1"),
@@ -5270,8 +5930,47 @@ fn test_own_book_level_delete_missing_order_errors() {
 }
 
 #[rstest]
+fn test_own_book_ladder_display_and_debug(own_order: OwnBookOrder) {
+    let empty = OwnBookLadder::new(OrderSide::Buy);
+    let mut ladder = OwnBookLadder::new(OrderSide::Buy);
+    ladder.add(own_order);
+
+    assert_eq!(
+        ladder.to_string(),
+        "OwnBookLadder(side=BUY)\n  100.00 -> 1 orders\n"
+    );
+    assert_eq!(
+        format!("{empty:?}"),
+        "OwnBookLadder { side: Buy, levels: {}, cache: {} }"
+    );
+}
+
+#[rstest]
+fn test_own_book_audit_open_orders_logs_removed_order(own_order: OwnBookOrder) {
+    let _guard = start_book_warn_capture();
+
+    let mut book = OwnOrderBook::new(InstrumentId::from("AAPL.XNAS"));
+    let mut stale = own_order;
+    stale.client_order_id = ClientOrderId::from("O-AUDIT-STALE");
+    book.add(own_order);
+    book.add(stale);
+
+    book.audit_open_orders(&AHashSet::from([own_order.client_order_id]));
+
+    assert_eq!(
+        BOOK_WARN_CAPTURE.take_records_matching(|message| message.contains("O-AUDIT-STALE")),
+        vec![(
+            Level::Warn,
+            "Audit removing O-AUDIT-STALE from own book, absent from valid order IDs".to_string()
+        )]
+    );
+    assert_eq!(book.bid_client_order_ids(), vec![own_order.client_order_id]);
+}
+
+#[rstest]
 fn test_own_book_ladder_add_update_delete() {
     let mut ladder = OwnBookLadder::new(OrderSide::Buy);
+
     let order1 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-1"),
@@ -5287,6 +5986,7 @@ fn test_own_book_ladder_add_update_delete() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let order2 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-2"),
@@ -5302,6 +6002,7 @@ fn test_own_book_ladder_add_update_delete() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     ladder.add(order1);
     ladder.add(order2);
     assert_eq!(ladder.len(), 1);
@@ -5323,6 +6024,7 @@ fn test_own_book_ladder_add_update_delete() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     ladder.update(order2_updated).unwrap();
     assert_eq!(ladder.sizes(), 35.0);
 
@@ -5334,6 +6036,7 @@ fn test_own_book_ladder_add_update_delete() {
 #[rstest]
 fn test_own_book_ladder_update_cached_level_missing_errors() {
     let mut ladder = OwnBookLadder::new(OrderSide::Buy);
+
     let order = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-1"),
@@ -5349,6 +6052,7 @@ fn test_own_book_ladder_update_cached_level_missing_errors() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let price = order.to_book_price();
     ladder.add(order);
     ladder.levels.clear();
@@ -5372,6 +6076,7 @@ fn test_own_book_ladder_update_cached_level_missing_errors() {
 fn test_own_book_ladder_remove_cached_level_missing_errors() {
     let mut ladder = OwnBookLadder::new(OrderSide::Buy);
     let client_order_id = ClientOrderId::from("O-1");
+
     let order = OwnBookOrder::new(
         TraderId::test_default(),
         client_order_id,
@@ -5387,6 +6092,7 @@ fn test_own_book_ladder_remove_cached_level_missing_errors() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let price = order.to_book_price();
     ladder.add(order);
     ladder.levels.clear();
@@ -5410,6 +6116,7 @@ fn test_own_book_ladder_remove_cached_level_missing_errors() {
 fn test_own_order_book_add_update_delete_clear() {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OwnOrderBook::new(instrument_id);
+
     let order_buy = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-1"),
@@ -5425,6 +6132,7 @@ fn test_own_order_book_add_update_delete_clear() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let order_sell = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-2"),
@@ -5463,6 +6171,7 @@ fn test_own_order_book_add_update_delete_clear() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     book.update(order_buy_updated).unwrap();
     book.delete(order_sell).unwrap();
 
@@ -5500,12 +6209,18 @@ fn test_own_order_book_reset_clears_orders_and_metadata(own_order: OwnBookOrder)
 }
 
 #[rstest]
-fn test_own_order_book_zero_size_update_removes_order(own_order: OwnBookOrder) {
+#[case::same_price("100.00")]
+#[case::new_price("101.00")]
+fn test_own_order_book_zero_size_update_removes_order(
+    own_order: OwnBookOrder,
+    #[case] price: &str,
+) {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OwnOrderBook::new(instrument_id);
     book.add(own_order);
 
     let mut update = own_order;
+    update.price = Price::from(price);
     update.size = Quantity::zero(own_order.size.precision);
     update.ts_last = 10.into();
     book.update(update).unwrap();
@@ -5518,9 +6233,54 @@ fn test_own_order_book_zero_size_update_removes_order(own_order: OwnBookOrder) {
 }
 
 #[rstest]
+fn test_own_order_book_add_existing_order_at_new_price_moves_order(own_order: OwnBookOrder) {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OwnOrderBook::new(instrument_id);
+    let mut other = own_order;
+    other.client_order_id = ClientOrderId::from("O-OTHER");
+    let mut moved = own_order;
+    moved.price = Price::from("101.00");
+
+    book.add(own_order);
+    book.add(other);
+    book.add(moved);
+
+    let levels = book
+        .bids()
+        .map(|level| {
+            let orders = level
+                .iter()
+                .map(|order| (order.client_order_id, order.price))
+                .collect::<Vec<_>>();
+            (level.price.value, orders)
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        levels,
+        vec![
+            (
+                Price::from("101.00"),
+                vec![(own_order.client_order_id, Price::from("101.00"))],
+            ),
+            (
+                Price::from("100.00"),
+                vec![(other.client_order_id, Price::from("100.00"))],
+            ),
+        ],
+    );
+    assert_eq!(
+        book.bid_client_order_ids(),
+        vec![other.client_order_id, own_order.client_order_id],
+    );
+    assert_eq!(book.update_count, 3);
+}
+
+#[rstest]
 fn test_own_order_book_bids_and_asks_as_map() {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OwnOrderBook::new(instrument_id);
+
     let order1 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-1"),
@@ -5536,6 +6296,7 @@ fn test_own_order_book_bids_and_asks_as_map() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let order2 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-2"),
@@ -5551,6 +6312,7 @@ fn test_own_order_book_bids_and_asks_as_map() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     book.add(order1);
     book.add(order2);
     let bids_map = book.bids_as_map(None, None, None);
@@ -5573,6 +6335,7 @@ fn test_own_order_book_bids_and_asks_as_map() {
 fn test_own_order_book_missing_ts_now_skips_acceptance_filter() {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OwnOrderBook::new(instrument_id);
+
     let order = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-1"),
@@ -5588,6 +6351,7 @@ fn test_own_order_book_missing_ts_now_skips_acceptance_filter() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     book.add(order);
 
     // `ts_accepted` is deliberately `UnixNanos::max()` rather than a value derived from
@@ -5603,6 +6367,7 @@ fn test_own_order_book_missing_ts_now_skips_acceptance_filter() {
 fn test_own_order_book_acceptance_buffer_overflow_excludes_order() {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OwnOrderBook::new(instrument_id);
+
     let order = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-1"),
@@ -5618,6 +6383,7 @@ fn test_own_order_book_acceptance_buffer_overflow_excludes_order() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     book.add(order);
 
     // `ts_accepted + accepted_buffer_ns` overflows, so the order can never become
@@ -5637,9 +6403,52 @@ fn test_own_order_book_positive_accepted_buffer_without_ts_now_panics() {
 }
 
 #[rstest]
+fn test_own_order_book_zero_accepted_buffer_without_ts_now_skips_acceptance_filter(
+    own_order: OwnBookOrder,
+) {
+    let mut book = OwnOrderBook::new(InstrumentId::from("AAPL.XNAS"));
+    book.add(own_order);
+
+    let quantities = book.bid_quantity(None, None, None, Some(0), None);
+
+    assert_eq!(
+        quantities.into_iter().collect::<Vec<_>>(),
+        vec![(dec!(100.00), dec!(10))],
+    );
+}
+
+#[rstest]
+#[case::bids(OrderSide::Buy)]
+#[case::asks(OrderSide::Sell)]
+fn test_own_order_book_quantity_omits_zero_size_levels(
+    own_order: OwnBookOrder,
+    #[case] side: OrderSide,
+) {
+    let mut book = OwnOrderBook::new(InstrumentId::from("AAPL.XNAS"));
+    let mut order = own_order;
+    order.side = side;
+    let mut zero_order = order;
+    zero_order.client_order_id = ClientOrderId::from("O-ZERO");
+    zero_order.price = Price::from("101.00");
+    zero_order.size = Quantity::zero(0);
+    book.add(order);
+    book.add(zero_order);
+    let quantities = match side {
+        OrderSide::Buy => book.bid_quantity(None, None, None, None, None),
+        OrderSide::Sell => book.ask_quantity(None, None, None, None, None),
+    };
+
+    assert_eq!(
+        quantities.into_iter().collect::<Vec<_>>(),
+        vec![(dec!(100.00), dec!(10))],
+    );
+}
+
+#[rstest]
 fn test_own_book_grouped_pprint_includes_future_accepted_order() {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OwnOrderBook::new(instrument_id);
+
     let order = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-1"),
@@ -5655,6 +6464,7 @@ fn test_own_book_grouped_pprint_includes_future_accepted_order() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     book.add(order);
 
     let output = book.pprint(3, Some(dec!(0.01)));
@@ -5696,6 +6506,7 @@ fn test_own_order_book_bid_ask_quantity() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let bid_order2 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-2"),
@@ -5711,6 +6522,7 @@ fn test_own_order_book_bid_ask_quantity() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     // Add an order at a different price level (bids)
     let bid_order3 = OwnBookOrder::new(
         TraderId::test_default(),
@@ -5744,6 +6556,7 @@ fn test_own_order_book_bid_ask_quantity() {
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let ask_order2 = OwnBookOrder::new(
         TraderId::test_default(),
         ClientOrderId::from("O-5"),
@@ -5780,6 +6593,7 @@ fn test_own_order_book_bid_ask_quantity() {
 fn test_own_order_book_ungrouped_quantity_respects_depth() {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let mut book = OwnOrderBook::new(instrument_id);
+
     let specs = [
         (1, OrderSide::Buy, 10_000, 1_000),
         (2, OrderSide::Buy, 9_900, 2_000),
@@ -6771,7 +7585,7 @@ fn test_own_book_group_with_status_and_buffer() {
     let mut own_book = OwnOrderBook::new(instrument_id);
 
     // Current time is 1000 ns
-    let now = 1000u64;
+    let now = 1000_u64;
 
     // Add orders with different acceptance times
     let own_recent = OwnBookOrder::new(
@@ -7303,28 +8117,36 @@ fn own_order_side_strategy() -> impl Strategy<Value = OrderSide> {
     prop::sample::select(vec![OrderSide::Buy, OrderSide::Sell])
 }
 
+const OWN_ORDER_STATUSES: [OrderStatus; 6] = [
+    OrderStatus::Submitted,
+    OrderStatus::Accepted,
+    OrderStatus::Triggered,
+    OrderStatus::PendingUpdate,
+    OrderStatus::PendingCancel,
+    OrderStatus::PartiallyFilled,
+];
+
 fn own_order_status_strategy() -> impl Strategy<Value = OrderStatus> {
-    prop::sample::select(vec![
-        OrderStatus::Submitted,
-        OrderStatus::Accepted,
-        OrderStatus::Triggered,
-        OrderStatus::PendingUpdate,
-        OrderStatus::PendingCancel,
-        OrderStatus::PartiallyFilled,
-    ])
+    prop::sample::select(OWN_ORDER_STATUSES.to_vec())
 }
 
 fn own_book_order_spec_strategy(
     min_size_cents: u16,
     max_price_cents: u16,
 ) -> impl Strategy<Value = OwnBookOrderSpec> {
+    // Weight the minimum so zero-size removals are not left to a 1-in-5001 draw
+    let size_cents = prop_oneof![
+        1 => Just(min_size_cents),
+        9 => min_size_cents..=5_000_u16,
+    ];
+
     (
-        0u8..32,
+        0_u8..32,
         own_order_side_strategy(),
-        1u16..=max_price_cents,
-        min_size_cents..=5_000u16,
+        1_u16..=max_price_cents,
+        size_cents,
         own_order_status_strategy(),
-        0u16..=2_000u16,
+        0_u16..=2_000_u16,
     )
         .prop_map(|(id, side, price_cents, size_cents, status, ts_accepted)| {
             OwnBookOrderSpec {
@@ -7339,7 +8161,7 @@ fn own_book_order_spec_strategy(
 }
 
 fn own_book_order_key_strategy() -> impl Strategy<Value = OwnBookOrderKey> {
-    (0u8..32, own_order_side_strategy()).prop_map(|(id, side)| OwnBookOrderKey { id, side })
+    (0_u8..32, own_order_side_strategy()).prop_map(|(id, side)| OwnBookOrderKey { id, side })
 }
 
 fn own_book_operation_strategy() -> impl Strategy<Value = OwnBookOperation> {
@@ -7347,7 +8169,7 @@ fn own_book_operation_strategy() -> impl Strategy<Value = OwnBookOperation> {
         6 => own_book_order_spec_strategy(1, 10_000).prop_map(OwnBookOperation::Add),
         5 => own_book_order_spec_strategy(0, 10_000).prop_map(OwnBookOperation::Update),
         4 => own_book_order_key_strategy().prop_map(OwnBookOperation::Delete),
-        2 => prop::collection::vec(0u8..32, 0..32).prop_map(OwnBookOperation::Audit),
+        2 => prop::collection::vec(0_u8..32, 0..32).prop_map(OwnBookOperation::Audit),
         1 => Just(OwnBookOperation::Clear),
     ]
 }
@@ -7386,20 +8208,37 @@ fn apply_own_book_operation(
 ) {
     match operation {
         OwnBookOperation::Add(spec) => {
-            add_unique_own_order(book, reference, spec.to_order(sequence));
+            let order = spec.to_order(sequence);
+            let client_order_id = order.client_order_id;
+
+            // An order never changes side, so a re-add is only valid on its resting side
+            if reference.contains(&client_order_id)
+                && !reference
+                    .side_mut(order.side)
+                    .contains_key(&client_order_id)
+            {
+                return;
+            }
+
+            book.add(order);
+
+            let side_orders = reference.side_mut(order.side);
+            if side_orders
+                .get(&client_order_id)
+                .is_some_and(|current| current.price != order.price)
+            {
+                side_orders.shift_remove(&client_order_id);
+            }
+
+            side_orders.insert(client_order_id, order);
+            reference.update_count += 1;
         }
         OwnBookOperation::Update(spec) => {
             let client_order_id = spec.client_order_id();
             let side_orders = reference.side_mut(spec.side);
-            let mut order = spec.to_order(sequence);
-
+            let order = spec.to_order(sequence);
             if let Some(current) = side_orders.get(&client_order_id).copied() {
-                if order.size.is_zero() {
-                    order.price = current.price;
-                }
-
                 book.update(order).unwrap();
-
                 if order.size.is_zero() {
                     side_orders.shift_remove(&client_order_id);
                 } else if order.price == current.price {
@@ -7408,6 +8247,7 @@ fn apply_own_book_operation(
                     side_orders.shift_remove(&client_order_id);
                     side_orders.insert(client_order_id, order);
                 }
+
                 reference.update_count += 1;
             } else {
                 assert!(book.update(order).is_err());
@@ -7416,7 +8256,6 @@ fn apply_own_book_operation(
         OwnBookOperation::Delete(key) => {
             let client_order_id = key.client_order_id();
             let side_orders = reference.side_mut(key.side);
-
             if let Some(order) = side_orders.get(&client_order_id).copied() {
                 book.delete(order).unwrap();
                 side_orders.shift_remove(&client_order_id);
@@ -7486,6 +8325,7 @@ fn assert_own_book_levels_match_reference<'a>(
     }
 
     assert_eq!(seen_ids.len(), expected_orders.len());
+
     for client_order_id in expected_orders.keys() {
         assert!(seen_ids.contains(client_order_id));
     }
@@ -7628,16 +8468,7 @@ fn reference_quantity(
             continue;
         }
 
-        let price = if let Some(group_size) = group_size {
-            if is_bid {
-                (order.price.as_decimal() / group_size).floor() * group_size
-            } else {
-                (order.price.as_decimal() / group_size).ceil() * group_size
-            }
-        } else {
-            order.price.as_decimal()
-        };
-
+        let price = reference_group_price(order.price.as_decimal(), group_size, is_bid);
         *quantities.entry(price).or_insert(Decimal::ZERO) += order.size.as_decimal();
     }
 
@@ -7645,6 +8476,53 @@ fn reference_quantity(
         .into_iter()
         .filter(|(_, quantity)| *quantity > Decimal::ZERO)
         .collect()
+}
+
+// Truncates public buckets to depth before subtracting own size, so views never refill depth
+fn reference_filtered_levels(
+    public_levels: &BTreeMap<u16, u16>,
+    own_quantities: &BTreeMap<Decimal, Decimal>,
+    group_size: Option<Decimal>,
+    depth: Option<usize>,
+    is_bid: bool,
+) -> Vec<(Decimal, Decimal)> {
+    let mut levels = public_levels
+        .iter()
+        .map(|(&price_cents, &size_cents)| {
+            (
+                price_from_cents(price_cents).as_decimal(),
+                quantity_from_cents(size_cents).as_decimal(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    if is_bid {
+        levels.reverse();
+    }
+
+    let mut buckets = IndexMap::<Decimal, Decimal>::new();
+    for (price, size) in levels {
+        *buckets
+            .entry(reference_group_price(price, group_size, is_bid))
+            .or_insert(Decimal::ZERO) += size;
+    }
+
+    buckets
+        .into_iter()
+        .take(depth.unwrap_or(usize::MAX))
+        .filter_map(|(price, size)| {
+            let net = size - own_quantities.get(&price).copied().unwrap_or(Decimal::ZERO);
+            (net > Decimal::ZERO).then_some((price, net))
+        })
+        .collect()
+}
+
+fn reference_group_price(price: Decimal, group_size: Option<Decimal>, is_bid: bool) -> Decimal {
+    match group_size {
+        Some(group_size) if is_bid => (price / group_size).floor() * group_size,
+        Some(group_size) => (price / group_size).ceil() * group_size,
+        None => price,
+    }
 }
 
 fn reference_price_order_ids(
@@ -7688,7 +8566,6 @@ fn test_own_book_with_operations(operations: Vec<OwnBookOperation>) {
     let instrument_id = InstrumentId::from("TEST.VENUE");
     let mut book = OwnOrderBook::new(instrument_id);
     let mut reference = OwnBookReference::default();
-
     for (sequence, operation) in operations.into_iter().enumerate() {
         apply_own_book_operation(&mut book, &mut reference, operation, sequence as u64 + 1);
         assert_own_book_matches_reference(&book, &reference);
@@ -7697,16 +8574,18 @@ fn test_own_book_with_operations(operations: Vec<OwnBookOperation>) {
 
 #[rstest]
 fn prop_test_own_book_operations_preserve_indexes_and_quantities() {
-    proptest!(|(operations in prop::collection::vec(own_book_operation_strategy(), 1..=80))| {
+    let max_operations = book_proptest_max_len(80);
+    proptest!(|(operations in prop::collection::vec(own_book_operation_strategy(), 1..=max_operations))| {
         test_own_book_with_operations(operations);
     });
 }
 
 #[rstest]
 fn prop_test_own_book_audit_open_orders_keeps_only_valid_ids() {
+    let max_orders = book_proptest_max_len(64);
     proptest!(|(
-        specs in prop::collection::vec(own_book_order_spec_strategy(1, 10_000), 1..=64),
-        open_ids in prop::collection::vec(0u8..32, 0..32),
+        specs in prop::collection::vec(own_book_order_spec_strategy(1, 10_000), 1..=max_orders),
+        open_ids in prop::collection::vec(0_u8..32, 0..32),
     )| {
         let instrument_id = InstrumentId::from("TEST.VENUE");
         let mut book = OwnOrderBook::new(instrument_id);
@@ -7729,8 +8608,9 @@ fn prop_test_own_book_audit_open_orders_keeps_only_valid_ids() {
 
 #[rstest]
 fn prop_test_own_book_grouped_filtered_quantities_match_reference() {
+    let max_orders = book_proptest_max_len(64);
     proptest!(|(
-        specs in prop::collection::vec(own_book_order_spec_strategy(1, 10_000), 1..=64),
+        specs in prop::collection::vec(own_book_order_spec_strategy(1, 10_000), 1..=max_orders),
     )| {
         let instrument_id = InstrumentId::from("TEST.VENUE");
         let mut book = OwnOrderBook::new(instrument_id);
@@ -7745,10 +8625,100 @@ fn prop_test_own_book_grouped_filtered_quantities_match_reference() {
 }
 
 #[rstest]
-fn prop_test_own_book_combined_with_opposite_transforms_orders() {
+fn prop_test_order_book_filtered_views_match_reference() {
+    let max_levels = book_proptest_max_len(24);
+    let max_orders = book_proptest_max_len(48);
     proptest!(|(
-        own_specs in prop::collection::vec(own_book_order_spec_strategy(1, 99), 0..=32),
-        opposite_specs in prop::collection::vec(own_book_order_spec_strategy(1, 99), 0..=32),
+        public_bids in prop::collection::btree_map(1_u16..=200, 1_u16..=5_000, 0..=max_levels),
+        public_asks in prop::collection::btree_map(1_u16..=200, 1_u16..=5_000, 0..=max_levels),
+        specs in prop::collection::vec(own_book_order_spec_strategy(1, 200), 0..=max_orders),
+        depth in prop::option::of(1_usize..=12),
+        group_size in prop::sample::select(vec![
+            dec!(0.01),
+            dec!(0.05),
+            dec!(0.10),
+            dec!(0.25),
+            dec!(1.00),
+        ]),
+        status in prop::option::of(
+            prop::sample::subsequence(OWN_ORDER_STATUSES.to_vec(), 0..=OWN_ORDER_STATUSES.len())
+                .prop_map(|statuses| statuses.into_iter().collect::<AHashSet<_>>()),
+        ),
+        time_filter in prop_oneof![
+            Just((None, None)),
+            (prop::option::of(0_u64..=1_000), 0_u64..=3_000)
+                .prop_map(|(buffer_ns, now)| (buffer_ns, Some(now))),
+        ],
+    )| {
+        let instrument_id = InstrumentId::from("TEST.VENUE");
+        let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+
+        for (side, levels) in [(OrderSide::Buy, &public_bids), (OrderSide::Sell, &public_asks)] {
+            for (&price_cents, &size_cents) in levels {
+                let order = BookOrder::new(
+                    side,
+                    price_from_cents(price_cents),
+                    quantity_from_cents(size_cents),
+                    0,
+                );
+                book.add(order, 0, 0, UnixNanos::default());
+            }
+        }
+
+        let mut own_book = OwnOrderBook::new(instrument_id);
+        let mut reference = OwnBookReference::default();
+
+        for (sequence, spec) in specs.into_iter().enumerate() {
+            add_unique_own_order(&mut own_book, &mut reference, spec.to_order(sequence as u64 + 1));
+        }
+
+        let (buffer_ns, now) = time_filter;
+        let status = status.as_ref();
+        let expected = |public, orders, group_size, is_bid| {
+            let own = reference_quantity(orders, status, group_size, buffer_ns, now, is_bid);
+            reference_filtered_levels(public, &own, group_size, depth, is_bid)
+        };
+        let expected_bids = expected(&public_bids, &reference.bids, None, true);
+        let expected_asks = expected(&public_asks, &reference.asks, None, false);
+        let expected_grouped_bids = expected(&public_bids, &reference.bids, Some(group_size), true);
+        let expected_grouped_asks =
+            expected(&public_asks, &reference.asks, Some(group_size), false);
+
+        let bids = book
+            .bids_filtered_as_map(depth, Some(&own_book), status, buffer_ns, now)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let asks = book
+            .asks_filtered_as_map(depth, Some(&own_book), status, buffer_ns, now)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let grouped_bids = book
+            .group_bids_filtered(group_size, depth, Some(&own_book), status, buffer_ns, now)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let grouped_asks = book
+            .group_asks_filtered(group_size, depth, Some(&own_book), status, buffer_ns, now)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let view = book.filtered_view(Some(&own_book), depth, status, buffer_ns, now);
+        let view_bids = view.bids_as_map(None).into_iter().collect::<Vec<_>>();
+        let view_asks = view.asks_as_map(None).into_iter().collect::<Vec<_>>();
+
+        prop_assert_eq!(&bids, &expected_bids);
+        prop_assert_eq!(&asks, &expected_asks);
+        prop_assert_eq!(&grouped_bids, &expected_grouped_bids);
+        prop_assert_eq!(&grouped_asks, &expected_grouped_asks);
+        prop_assert_eq!(&view_bids, &expected_bids);
+        prop_assert_eq!(&view_asks, &expected_asks);
+    });
+}
+
+#[rstest]
+fn prop_test_own_book_combined_with_opposite_transforms_orders() {
+    let max_orders = book_proptest_max_len(32);
+    proptest!(|(
+        own_specs in prop::collection::vec(own_book_order_spec_strategy(1, 99), 0..=max_orders),
+        opposite_specs in prop::collection::vec(own_book_order_spec_strategy(1, 99), 0..=max_orders),
     )| {
         let instrument_id = InstrumentId::from("YES.TEST");
         let opposite_instrument_id = InstrumentId::from("NO.TEST");
@@ -7831,21 +8801,21 @@ fn price_strategy() -> impl Strategy<Value = Price> {
 
     // For precision P, raw values must be multiples of 10^(FIXED_PRECISION - P)
     // Generate a base value and multiply by the scale to ensure valid raw values
-    let scale_prec2 = PriceRaw::from(10i64.pow(u32::from(FIXED_PRECISION - 2))); // 10^7
-    let scale_prec8 = PriceRaw::from(10i64.pow(u32::from(FIXED_PRECISION - 8))); // 10^1
+    let scale_prec2 = PriceRaw::from(10_i64.pow(u32::from(FIXED_PRECISION - 2))); // 10^7
+    let scale_prec8 = PriceRaw::from(10_i64.pow(u32::from(FIXED_PRECISION - 8))); // 10^1
 
     prop_oneof![
         // Normal positive prices (precision 2): 0.01 to 100.00
-        (1i64..=10000i64)
+        (1_i64..=10000_i64)
             .prop_map(move |base| Price::from_raw(PriceRaw::from(base) * scale_prec2, 2)),
         // Very small prices (precision 8): 0.00000001 to 0.00000100
-        (1i64..=100i64)
+        (1_i64..=100_i64)
             .prop_map(move |base| Price::from_raw(PriceRaw::from(base) * scale_prec8, 8)),
         // Large prices (precision 2): 100.00 to 10000.00
-        (10000i64..=1_000_000_i64)
+        (10000_i64..=1_000_000_i64)
             .prop_map(move |base| Price::from_raw(PriceRaw::from(base) * scale_prec2, 2)),
         // Negative prices for options/spreads (precision 2)
-        (-10000i64..=-1i64)
+        (-10000_i64..=-1_i64)
             .prop_map(move |base| Price::from_raw(PriceRaw::from(base) * scale_prec2, 2)),
     ]
 }
@@ -7854,18 +8824,18 @@ fn quantity_strategy() -> impl Strategy<Value = Quantity> {
     use crate::types::{fixed::FIXED_PRECISION, quantity::QuantityRaw};
 
     // For precision P, raw values must be multiples of 10^(FIXED_PRECISION - P)
-    let scale_prec2 = QuantityRaw::from(10u64.pow(u32::from(FIXED_PRECISION - 2))); // 10^7
-    let scale_prec8 = QuantityRaw::from(10u64.pow(u32::from(FIXED_PRECISION - 8))); // 10^1
+    let scale_prec2 = QuantityRaw::from(10_u64.pow(u32::from(FIXED_PRECISION - 2))); // 10^7
+    let scale_prec8 = QuantityRaw::from(10_u64.pow(u32::from(FIXED_PRECISION - 8))); // 10^1
 
     prop_oneof![
         // Normal quantities (precision 2): 0.01 to 100.00
-        (1u64..=10000u64)
+        (1_u64..=10000_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec2, 2)),
         // Small quantities (precision 8): 0.00000001 to 0.00000100
-        (1u64..=100u64)
+        (1_u64..=100_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec8, 8)),
         // Large quantities (precision 2): 100.00 to 10000.00
-        (10000u64..=1_000_000_u64)
+        (10000_u64..=1_000_000_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec2, 2)),
     ]
 }
@@ -7899,20 +8869,20 @@ fn positive_quantity_strategy() -> impl Strategy<Value = Quantity> {
     use crate::types::{fixed::FIXED_PRECISION, quantity::QuantityRaw};
 
     // For precision P, raw values must be multiples of 10^(FIXED_PRECISION - P)
-    let scale_prec2 = QuantityRaw::from(10u64.pow(u32::from(FIXED_PRECISION - 2)));
-    let scale_prec3 = QuantityRaw::from(10u64.pow(u32::from(FIXED_PRECISION - 3)));
+    let scale_prec2 = QuantityRaw::from(10_u64.pow(u32::from(FIXED_PRECISION - 2)));
+    let scale_prec3 = QuantityRaw::from(10_u64.pow(u32::from(FIXED_PRECISION - 3)));
 
     prop_oneof![
         // Small positive quantities (precision 2): 0.01 to 10.00
-        (1u64..=1000u64)
+        (1_u64..=1000_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec2, 2))
             .prop_filter("quantity must be positive", Quantity::is_positive),
         // Medium positive quantities (precision 3): 1.000 to 100.000
-        (1000u64..=100_000_u64)
+        (1000_u64..=100_000_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec3, 3))
             .prop_filter("quantity must be positive", Quantity::is_positive),
         // Large positive quantities (precision 2): 100.00 to 10000.00
-        (10000u64..=1_000_000_u64)
+        (10000_u64..=1_000_000_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec2, 2))
             .prop_filter("quantity must be positive", Quantity::is_positive),
     ]
@@ -7934,9 +8904,11 @@ fn orderbook_operation_strategy() -> impl Strategy<Value = OrderBookOperation> {
 }
 
 fn orderbook_test_strategy() -> impl Strategy<Value = (BookType, Vec<OrderBookOperation>)> {
+    let max_operations = book_proptest_max_len(100);
+
     (
         prop::sample::select(vec![BookType::L1_MBP, BookType::L2_MBP, BookType::L3_MBO]),
-        prop::collection::vec(orderbook_operation_strategy(), 10..=100),
+        prop::collection::vec(orderbook_operation_strategy(), 10..=max_operations),
     )
 }
 
@@ -8016,6 +8988,7 @@ fn sanitize_operations(
                     if order.size.is_zero() {
                         side_set.remove(&order.order_id);
                     }
+
                     sanitized.push(OrderBookOperation::Update(order, flags, seq));
                 }
                 // If order doesn't exist, skip the update
@@ -8070,11 +9043,10 @@ fn sanitize_operations(
 fn test_orderbook_with_operations(book_type: BookType, operations: Vec<OrderBookOperation>) {
     let instrument_id = InstrumentId::from("TEST.VENUE");
     let mut book = OrderBook::new(instrument_id, book_type);
-    let mut last_sequence = 0u64;
+    let mut last_sequence = 0_u64;
 
     // Sanitize operations to ensure semantic validity
     let operations = sanitize_operations(operations, book_type);
-
     for operation in operations {
         // Ensure monotonic sequence numbers
         let sequence = match &operation {
@@ -8156,6 +9128,7 @@ fn test_orderbook_with_operations(book_type: BookType, operations: Vec<OrderBook
             && let Some(mid) = book.midpoint()
         {
             assert!(mid.is_finite(), "Midpoint should be finite");
+
             // Only check ordering for non-crossed markets
             if bid <= ask {
                 assert!(
@@ -8273,6 +9246,7 @@ fn test_sanitize_operations_skips_duplicate_adds() {
     let OrderBookOperation::Add(order, flags, sequence) = &sanitized[0] else {
         panic!("Expected first sanitized operation to be Add");
     };
+
     assert_eq!(
         *order,
         BookOrder::new(
@@ -8350,18 +9324,21 @@ fn test_sanitize_operations_l1_id_normalization() {
     let OrderBookOperation::Add(order, flags, sequence) = &sanitized[0] else {
         panic!("Expected first sanitized operation to be Add");
     };
+
     assert_eq!(order.order_id, 1);
     assert_eq!((*flags, *sequence), (0, 1));
 
     let OrderBookOperation::Update(order, flags, sequence) = &sanitized[1] else {
         panic!("Expected second sanitized operation to be Update");
     };
+
     assert_eq!(order.order_id, 1);
     assert_eq!((*flags, *sequence), (0, 2));
 
     let OrderBookOperation::Delete(order, flags, sequence) = &sanitized[2] else {
         panic!("Expected third sanitized operation to be Delete");
     };
+
     assert_eq!(order.order_id, 1);
     assert_eq!((*flags, *sequence), (0, 3));
 
@@ -8399,24 +9376,24 @@ fn l1_operation_strategy() -> impl Strategy<Value = L1Operation> {
     use crate::types::{fixed::FIXED_PRECISION, price::PriceRaw, quantity::QuantityRaw};
 
     // For precision 2, raw values must be multiples of 10^(FIXED_PRECISION - 2)
-    let price_scale = PriceRaw::from(10i64.pow(u32::from(FIXED_PRECISION - 2)));
-    let qty_scale = QuantityRaw::from(10u64.pow(u32::from(FIXED_PRECISION - 2)));
+    let price_scale = PriceRaw::from(10_i64.pow(u32::from(FIXED_PRECISION - 2)));
+    let qty_scale = QuantityRaw::from(10_u64.pow(u32::from(FIXED_PRECISION - 2)));
 
     prop_oneof![
         7 => {
             // Use consistent precision for quotes: 0.01 to 100.00
             (
-                (1i64..=10000i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
-                (1u64..=10000u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
-                (1i64..=10000i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
-                (1u64..=10000u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
+                (1_i64..=10000_i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
+                (1_u64..=10000_u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
+                (1_i64..=10000_i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
+                (1_u64..=10000_u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
             ).prop_map(|(bid_price, bid_size, ask_price, ask_size)| {
                 L1Operation::QuoteUpdate(bid_price, bid_size, ask_price, ask_size)
             })
         },
         3 => (
-            (1i64..=10000i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
-            (1u64..=10000u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
+            (1_i64..=10000_i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
+            (1_u64..=10000_u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
             prop::sample::select(vec![AggressorSide::Buy, AggressorSide::Sell])
         ).prop_map(|(price, size, aggressor)| {
             L1Operation::TradeUpdate(price, size, aggressor)
@@ -8495,9 +9472,14 @@ fn test_l1_book_with_operations(operations: Vec<L1Operation>) {
 
 #[rstest]
 fn prop_test_l1_book_operations() {
-    proptest!(|(operations in prop::collection::vec(l1_operation_strategy(), 5..=50))| {
+    let max_operations = book_proptest_max_len(50);
+    proptest!(|(operations in prop::collection::vec(l1_operation_strategy(), 5..=max_operations))| {
         test_l1_book_with_operations(operations);
     });
+}
+
+fn book_proptest_max_len(native: usize) -> usize {
+    if cfg!(miri) { native.min(16) } else { native }
 }
 
 #[rstest]
@@ -8513,6 +9495,7 @@ fn test_apply_deltas_single_clear_no_f_last() {
         Quantity::from("10.0"),
         1,
     );
+
     book.add(bid, 0, 0, 0.into());
 
     assert_eq!(book.bids(None).count(), 1);
@@ -8570,6 +9553,7 @@ fn test_apply_delta_resolves_side_from_bids_cache() {
         Quantity::from("10"),
         123,
     );
+
     let delta1 = OrderBookDelta::new(
         instrument_id,
         BookAction::Add,
@@ -8579,10 +9563,12 @@ fn test_apply_delta_resolves_side_from_bids_cache() {
         0.into(),
         0.into(),
     );
+
     book.apply_delta(&delta1).unwrap();
 
     // Send an update without a side so the bids cache resolves it
     let order2 = BookOrder::new(None, Price::from("100.00"), Quantity::from("5"), 123);
+
     let delta2 = OrderBookDelta::new(
         instrument_id,
         BookAction::Update,
@@ -8614,6 +9600,7 @@ fn test_apply_delta_resolves_side_from_asks_cache() {
         Quantity::from("10"),
         456,
     );
+
     let delta1 = OrderBookDelta::new(
         instrument_id,
         BookAction::Add,
@@ -8623,10 +9610,12 @@ fn test_apply_delta_resolves_side_from_asks_cache() {
         0.into(),
         0.into(),
     );
+
     book.apply_delta(&delta1).unwrap();
 
     // Send a delete without a side so the asks cache resolves it
     let order2 = BookOrder::new(None, Price::from("100.00"), Quantity::from("10"), 456);
+
     let delta2 = OrderBookDelta::new(
         instrument_id,
         BookAction::Delete,
@@ -8656,6 +9645,7 @@ fn test_apply_delta_error_when_order_not_found_for_side_resolution() {
         Quantity::from("10"),
         999, // Non-existent order_id
     );
+
     let delta = OrderBookDelta::new(
         instrument_id,
         BookAction::Add,
@@ -8675,6 +9665,7 @@ fn test_apply_delta_error_when_order_not_found_for_side_resolution() {
 fn test_apply_deltas_does_not_validate_children_constructed_literally() {
     let instrument_id = InstrumentId::from("AAPL.XNAS");
     let other_id = InstrumentId::from("MSFT.XNAS");
+
     let good_delta = OrderBookDelta::new(
         instrument_id,
         BookAction::Add,
@@ -8689,6 +9680,7 @@ fn test_apply_deltas_does_not_validate_children_constructed_literally() {
         1.into(),
         1.into(),
     );
+
     let foreign_delta = OrderBookDelta::new(
         other_id,
         BookAction::Add,
@@ -8703,6 +9695,7 @@ fn test_apply_deltas_does_not_validate_children_constructed_literally() {
         2.into(),
         2.into(),
     );
+
     let deltas = OrderBookDeltas {
         instrument_id,
         deltas: vec![good_delta, foreign_delta],
@@ -8711,6 +9704,7 @@ fn test_apply_deltas_does_not_validate_children_constructed_literally() {
         ts_event: 2.into(),
         ts_init: 2.into(),
     };
+
     let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
 
     // A literal struct bypasses `new_checked`, so the foreign child still reaches
@@ -8738,6 +9732,7 @@ fn test_apply_deltas_does_not_validate_children_constructed_literally() {
         3.into(),
         3.into(),
     );
+
     // The unchecked form is a documented FFI accommodation; pin that it still
     // accepts a foreign child rather than preserving that by omission.
     let mismatched_deltas = OrderBookDeltas {
@@ -8767,6 +9762,7 @@ fn test_apply_delta_skips_update_delete_when_order_not_found() {
         Quantity::from("10"),
         999, // Non-existent order_id
     );
+
     let delta = OrderBookDelta::new(
         instrument_id,
         BookAction::Update,
@@ -8790,6 +9786,7 @@ fn test_apply_delta_skips_update_delete_when_order_not_found() {
         0.into(),
         0.into(),
     );
+
     book.apply_delta(&delta2).unwrap();
 
     assert_eq!(book.sequence, 0);
@@ -8810,12 +9807,14 @@ fn test_apply_delta_skips_ambiguous_no_side_update_on_locked_l2_book() {
         Quantity::from("10"),
         0,
     );
+
     let ask = BookOrder::new(
         OrderSide::Sell,
         Price::from("100.00"),
         Quantity::from("20"),
         0,
     );
+
     book.apply_delta(&OrderBookDelta::new(
         instrument_id,
         BookAction::Add,
@@ -8847,6 +9846,7 @@ fn test_apply_delta_skips_ambiguous_no_side_update_on_locked_l2_book() {
         Quantity::from("55"),
         hash_order_id,
     );
+
     book.apply_delta(&OrderBookDelta::new(
         instrument_id,
         BookAction::Update,
@@ -8874,6 +9874,7 @@ fn test_apply_delta_skips_ambiguous_no_side_update_on_locked_l2_book() {
         Quantity::from("10"),
         hash_order_id,
     );
+
     book.apply_delta(&OrderBookDelta::new(
         instrument_id,
         BookAction::Delete,
@@ -8924,6 +9925,7 @@ fn test_apply_delta_errors_on_ambiguous_no_side_add_on_locked_l2_book() {
         Quantity::from("55"),
         hash_order_id,
     );
+
     let result = book.apply_delta(&OrderBookDelta::new(
         instrument_id,
         BookAction::Add,
@@ -8956,6 +9958,7 @@ fn test_l3_ftob_add_only_flow_replaces_top_of_book() {
             Quantity::from("10"),
             (i + 1) as u64, // Venue order ID, normalized by pre_process_order
         );
+
         book.apply_delta(&OrderBookDelta::new(
             instrument_id,
             BookAction::Add,
@@ -8981,6 +9984,7 @@ fn test_l3_ftob_add_only_flow_replaces_top_of_book() {
         Quantity::from("10"),
         2,
     );
+
     book.apply_delta(&OrderBookDelta::new(
         instrument_id,
         BookAction::Delete,
@@ -9011,6 +10015,7 @@ fn test_apply_delta_no_order_side_with_zero_order_id_for_clear() {
         Quantity::from("10"),
         123,
     );
+
     let delta1 = OrderBookDelta::new(
         instrument_id,
         BookAction::Add,
@@ -9020,6 +10025,7 @@ fn test_apply_delta_no_order_side_with_zero_order_id_for_clear() {
         0.into(),
         0.into(),
     );
+
     book.apply_delta(&delta1).unwrap();
 
     // Clear with no side and order_id=0 should work
@@ -9031,6 +10037,26 @@ fn test_apply_delta_no_order_side_with_zero_order_id_for_clear() {
     // Book should be cleared
     assert_eq!(book.bids(None).count(), 0);
     assert_eq!(book.asks(None).count(), 0);
+}
+
+#[rstest]
+#[case::add(BookAction::Add)]
+#[case::update(BookAction::Update)]
+#[case::delete(BookAction::Delete)]
+fn test_apply_delta_no_order_side_with_zero_order_id_errors(
+    #[case] action: BookAction,
+    #[values(BookType::L1_MBP, BookType::L2_MBP, BookType::L3_MBO)] book_type: BookType,
+) {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, book_type);
+    let order = BookOrder::new(None, Price::from("100.00"), Quantity::from("10"), 0);
+    let delta = OrderBookDelta::new(instrument_id, action, order, 0, 1, 1.into(), 1.into());
+
+    let result = book.apply_delta(&delta);
+
+    assert_eq!(result, Err(BookIntegrityError::NoOrderSide));
+    assert_eq!(book.sequence, 0);
+    assert_eq!(book.update_count, 0);
 }
 
 #[rstest]
@@ -9058,6 +10084,7 @@ fn test_l1_snapshot_tardis_style_selects_best_prices() {
             Quantity::from("10"),
             0, // order_id will be normalized by pre_process_order
         );
+
         deltas.push(OrderBookDelta::new(
             instrument_id,
             BookAction::Add,
@@ -9078,12 +10105,14 @@ fn test_l1_snapshot_tardis_style_selects_best_prices() {
             Quantity::from("10"),
             0,
         );
+
         // Last ask gets F_LAST
         let flags = if i == ask_prices.len() - 1 {
             RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
         } else {
             RecordFlag::F_SNAPSHOT as u8
         };
+
         deltas.push(OrderBookDelta::new(
             instrument_id,
             BookAction::Add,
@@ -9139,6 +10168,7 @@ fn test_l1_consecutive_snapshots_clear_between() {
         } else {
             RecordFlag::F_SNAPSHOT as u8
         };
+
         deltas1.push(OrderBookDelta::new(
             instrument_id,
             BookAction::Add,
@@ -9181,6 +10211,7 @@ fn test_l1_consecutive_snapshots_clear_between() {
         } else {
             RecordFlag::F_SNAPSHOT as u8
         };
+
         deltas2.push(OrderBookDelta::new(
             instrument_id,
             BookAction::Add,
@@ -9399,12 +10430,14 @@ fn test_to_deltas_non_empty_book_has_f_last_on_last_order() {
     let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
 
     let bid = BookOrder::new(OrderSide::Buy, Price::from("100.00"), Quantity::from(10), 1);
+
     let ask = BookOrder::new(
         OrderSide::Sell,
         Price::from("101.00"),
         Quantity::from(20),
         2,
     );
+
     book.add(bid, 0, 1, 1.into());
     book.add(ask, 0, 2, 2.into());
 
@@ -9488,7 +10521,152 @@ fn test_deltas_to_quotes_emits_on_two_sided_book() {
     assert_eq!(quotes.len(), 1);
     assert_eq!(quotes[0].bid_price, Price::from("99.00"));
     assert_eq!(quotes[0].ask_price, Price::from("101.00"));
-    assert_eq!(quotes[0].ts_event, UnixNanos::from(2000u64));
+    assert_eq!(quotes[0].ts_event, UnixNanos::from(2000_u64));
+}
+
+#[rstest]
+#[case("1", "0.5", "1.0", "0.5")]
+#[case("0.25", "1", "0.25", "1.00")]
+#[case("1", "0.500", "1.000", "0.500")]
+fn test_deltas_to_quotes_preserves_mixed_size_precision(
+    #[case] bid_size: &str,
+    #[case] ask_size: &str,
+    #[case] expected_bid: &str,
+    #[case] expected_ask: &str,
+    #[values(BookType::L2_MBP, BookType::L3_MBO)] book_type: BookType,
+) {
+    let id = InstrumentId::from("TEST.VENUE");
+    let mut deltas = vec![
+        make_delta(
+            id,
+            BookAction::Add,
+            OrderSide::Buy,
+            "99.00",
+            bid_size,
+            1,
+            1000,
+        ),
+        make_delta(
+            id,
+            BookAction::Add,
+            OrderSide::Sell,
+            "101.00",
+            ask_size,
+            2,
+            2000,
+        ),
+    ];
+    deltas[1].ts_init = 2007.into();
+    let bid_size = Quantity::from(expected_bid);
+    let ask_size = Quantity::from(expected_ask);
+    let bid_price = Price::from("99.00");
+    let ask_price = Price::from("101.00");
+    let ts_event = UnixNanos::from(2000);
+    let ts_init = UnixNanos::from(2007);
+
+    let expected = QuoteTick::new(
+        id, bid_price, ask_price, bid_size, ask_size, ts_event, ts_init,
+    );
+
+    let quotes = OrderBook::deltas_to_quotes(book_type, &deltas);
+
+    assert_eq!(quotes, vec![expected]);
+    assert_eq!(quotes[0].bid_size.raw(), bid_size.raw());
+    assert_eq!(quotes[0].ask_size.raw(), ask_size.raw());
+    assert_eq!(quotes[0].bid_size.precision, bid_size.precision);
+    assert_eq!(quotes[0].ask_size.precision, ask_size.precision);
+}
+
+#[rstest]
+#[case(OrderSide::Buy, "1.25", "0.50")]
+#[case(OrderSide::Sell, "0.50", "1.25")]
+fn test_deltas_to_quotes_preserves_mixed_precision_within_level(
+    #[case] side: OrderSide,
+    #[case] expected_bid: &str,
+    #[case] expected_ask: &str,
+) {
+    let id = InstrumentId::from("TEST.VENUE");
+
+    let (price, other_side, other_price) = match side {
+        OrderSide::Buy => ("99.00", OrderSide::Sell, "101.00"),
+        OrderSide::Sell => ("101.00", OrderSide::Buy, "99.00"),
+    };
+
+    let mut deltas = vec![
+        make_delta(id, BookAction::Add, side, price, "1", 1, 1000),
+        make_delta(id, BookAction::Add, side, price, "0.25", 2, 2000),
+        make_delta(id, BookAction::Add, other_side, other_price, "0.5", 3, 3000),
+    ];
+    deltas[2].ts_init = 3007.into();
+    let bid_size = Quantity::from(expected_bid);
+    let ask_size = Quantity::from(expected_ask);
+    let bid_price = Price::from("99.00");
+    let ask_price = Price::from("101.00");
+    let ts_event = UnixNanos::from(3000);
+    let ts_init = UnixNanos::from(3007);
+
+    let expected = QuoteTick::new(
+        id, bid_price, ask_price, bid_size, ask_size, ts_event, ts_init,
+    );
+
+    let quotes = OrderBook::deltas_to_quotes(BookType::L3_MBO, &deltas);
+
+    assert_eq!(quotes, vec![expected]);
+    assert_eq!(quotes[0].bid_size.raw(), bid_size.raw());
+    assert_eq!(quotes[0].ask_size.raw(), ask_size.raw());
+    assert_eq!(quotes[0].bid_size.precision, bid_size.precision);
+    assert_eq!(quotes[0].ask_size.precision, ask_size.precision);
+}
+
+#[cfg(feature = "defi")]
+#[rstest]
+#[case("1", "1.000000000000000000")]
+#[case("0.25000000000000001", "0.250000000000000010")]
+fn test_deltas_to_quotes_rescales_native_sizes(
+    #[case] bid_size: &str,
+    #[case] expected_bid: &str,
+    #[values(BookType::L2_MBP, BookType::L3_MBO)] book_type: BookType,
+) {
+    let id = InstrumentId::from("TEST.VENUE");
+    let ask_size = "0.500000000000000001";
+    let deltas = vec![
+        make_delta(
+            id,
+            BookAction::Add,
+            OrderSide::Buy,
+            "99.00",
+            bid_size,
+            1,
+            1000,
+        ),
+        make_delta(
+            id,
+            BookAction::Add,
+            OrderSide::Sell,
+            "101.00",
+            ask_size,
+            2,
+            2000,
+        ),
+    ];
+    let bid_size = Quantity::from(expected_bid);
+    let ask_size = Quantity::from(ask_size);
+    let bid_price = Price::from("99.00");
+    let ask_price = Price::from("101.00");
+    let ts_event = UnixNanos::from(2000);
+    let ts_init = UnixNanos::from(2000);
+
+    let expected = QuoteTick::new(
+        id, bid_price, ask_price, bid_size, ask_size, ts_event, ts_init,
+    );
+
+    let quotes = OrderBook::deltas_to_quotes(book_type, &deltas);
+
+    assert_eq!(quotes, vec![expected]);
+    assert_eq!(quotes[0].bid_size.raw(), bid_size.raw());
+    assert_eq!(quotes[0].ask_size.raw(), ask_size.raw());
+    assert_eq!(quotes[0].bid_size.precision, bid_size.precision);
+    assert_eq!(quotes[0].ask_size.precision, ask_size.precision);
 }
 
 #[rstest]
@@ -9636,10 +10814,10 @@ fn test_deltas_to_quotes_preserves_timestamps() {
 
     let quotes = OrderBook::deltas_to_quotes(BookType::L3_MBO, &deltas);
 
-    assert_eq!(quotes[0].ts_event, UnixNanos::from(200_000u64));
-    assert_eq!(quotes[0].ts_init, UnixNanos::from(200_000u64));
-    assert_eq!(quotes[1].ts_event, UnixNanos::from(300_000u64));
-    assert_eq!(quotes[1].ts_init, UnixNanos::from(300_000u64));
+    assert_eq!(quotes[0].ts_event, UnixNanos::from(200_000_u64));
+    assert_eq!(quotes[0].ts_init, UnixNanos::from(200_000_u64));
+    assert_eq!(quotes[1].ts_event, UnixNanos::from(300_000_u64));
+    assert_eq!(quotes[1].ts_init, UnixNanos::from(300_000_u64));
 }
 
 #[rstest]
@@ -9819,6 +10997,7 @@ fn create_book_with_levels(bids: &[(&str, i64, u64)], asks: &[(&str, i64, u64)])
             Quantity::from(size),
             id,
         );
+
         book.add(order, 0, id, id.into());
     }
 
@@ -9942,18 +11121,21 @@ fn test_book_get_levels_for_price_buy_crosses_two_levels() {
         Quantity::from("10.0"),
         0,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("1.002"),
         Quantity::from("20.0"),
         0,
     );
+
     let ask3 = BookOrder::new(
         OrderSide::Sell,
         Price::from("1.003"),
         Quantity::from("30.0"),
         0,
     );
+
     book.add(ask1, 0, 1, 1.into());
     book.add(ask2, 0, 2, 2.into());
     book.add(ask3, 0, 3, 3.into());
@@ -10036,18 +11218,21 @@ fn test_book_get_levels_for_price_sell_crosses_two_levels() {
         Quantity::from("10.0"),
         0,
     );
+
     let bid2 = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.002"),
         Quantity::from("20.0"),
         0,
     );
+
     let bid3 = BookOrder::new(
         OrderSide::Buy,
         Price::from("1.001"),
         Quantity::from("30.0"),
         0,
     );
+
     book.add(bid1, 0, 1, 1.into());
     book.add(bid2, 0, 2, 2.into());
     book.add(bid3, 0, 3, 3.into());
@@ -10074,12 +11259,14 @@ fn test_book_get_levels_for_price_no_levels_crossed() {
         Quantity::from("10.0"),
         0,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("1.002"),
         Quantity::from("20.0"),
         0,
     );
+
     book.add(ask1, 0, 1, 1.into());
     book.add(ask2, 0, 2, 2.into());
 
@@ -10099,18 +11286,21 @@ fn test_book_get_levels_for_price_all_levels_crossed() {
         Quantity::from("10.0"),
         0,
     );
+
     let ask2 = BookOrder::new(
         OrderSide::Sell,
         Price::from("1.002"),
         Quantity::from("20.0"),
         0,
     );
+
     let ask3 = BookOrder::new(
         OrderSide::Sell,
         Price::from("1.003"),
         Quantity::from("30.0"),
         0,
     );
+
     book.add(ask1, 0, 1, 1.into());
     book.add(ask2, 0, 2, 2.into());
     book.add(ask3, 0, 3, 3.into());
@@ -10148,12 +11338,14 @@ fn test_book_integrity_locked_market_is_valid() {
         Quantity::from(100),
         1,
     );
+
     let ask = BookOrder::new(
         OrderSide::Sell,
         Price::from("100.00"),
         Quantity::from(100),
         2,
     );
+
     book.add(bid, 0, 1, 1.into());
     book.add(ask, 0, 2, 2.into());
 

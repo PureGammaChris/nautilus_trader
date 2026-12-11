@@ -74,7 +74,7 @@ def test_task_before_binding_closes_coroutine() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("eager", [False, True])
-async def test_task_admission_never_runs_user_code_inline(eager) -> None:
+async def test_task_admission_never_runs_user_code_inline(eager, eager_task_factory) -> None:
     """
     Task admission never runs user code inline.
     """
@@ -91,7 +91,7 @@ async def test_task_admission_never_runs_user_code_inline(eager) -> None:
     factory = loop.get_task_factory()
     try:
         if eager:
-            loop.set_task_factory(asyncio.eager_task_factory)
+            loop.set_task_factory(eager_task_factory)
         task = runtime.create_task(operation())
         assert entered == []
         result = await task
@@ -101,6 +101,33 @@ async def test_task_admission_never_runs_user_code_inline(eager) -> None:
     assert result == 17
     assert entered == ["entered"]
     assert runtime.complete is True
+
+
+@pytest.mark.parametrize("loop_kind", ["asyncio", "uvloop"])
+def test_eager_task_factory_starts_coroutine_inline(loop_kind, eager_task_factory) -> None:
+    """
+    The eager test factory starts tasks inline on both supported event loops.
+    """
+    runner = asyncio.run if loop_kind == "asyncio" else pytest.importorskip("uvloop").run
+
+    async def exercise_factory():
+        loop = asyncio.get_running_loop()
+        entered = []
+
+        async def operation():
+            entered.append(137)
+            return 137
+
+        loop.set_task_factory(eager_task_factory)
+        try:
+            task = loop.create_task(operation())
+            assert entered == [137]
+            assert task.done() is True
+            assert await task == 137
+        finally:
+            loop.set_task_factory(None)
+
+    runner(exercise_factory())
 
 
 @pytest.mark.asyncio
@@ -427,6 +454,61 @@ async def test_full_command_queue_rejects_without_displacing_admitted_commands()
 
 
 @pytest.mark.asyncio
+async def test_deferred_instruments_preserve_order_with_full_command_queue() -> None:
+    """
+    Preserve FIFO order for instruments at ordinary command capacity.
+    """
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    class QueuedClient(Client):
+        async def command(self, value):
+            calls.append(("command", value))
+            if value == 17:
+                entered.set()
+                await release.wait()
+
+        async def _on_instrument(self, value):
+            calls.append(("instrument", value))
+
+    client = QueuedClient()
+    runtime = ClientRuntime(client, capacity=2)
+    runtime.bind(asyncio.get_running_loop())
+    runtime.admit("command", (17,))
+    worker = command_task()
+
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+
+        runtime.admit("command", (29,))
+        runtime.admit("_on_instrument", (31,))
+        runtime.admit("command", (43,))
+        runtime.admit("_on_instrument", (47,))
+        runtime.admit("_on_instrument", (53,))
+        with pytest.raises(RuntimeError, match="command queue is full"):
+            runtime.admit("command", (59,))
+    finally:
+        release.set()
+        await worker
+
+    runtime.admit("command", (61,))
+    await command_task()
+
+    assert calls == [
+        ("command", 17),
+        ("command", 29),
+        ("instrument", 31),
+        ("command", 43),
+        ("instrument", 47),
+        ("instrument", 53),
+        ("command", 61),
+    ]
+    assert runtime.complete is True
+
+
+@pytest.mark.asyncio
 async def test_failed_command_is_reported_and_next_command_runs(native_log) -> None:
     """
     Failed command is reported and next command runs.
@@ -664,7 +746,7 @@ async def test_task_factory_failure_rolls_back_admission(queued) -> None:
         calls.append(value)
 
     client.receive = receive
-    runtime = ClientRuntime(client)
+    runtime = ClientRuntime(client, capacity=1)
     loop = asyncio.get_running_loop()
     runtime.bind(loop)
     coroutine = receive(17)
@@ -707,6 +789,7 @@ async def test_runtime_rejects_wrong_thread(operation) -> None:
     runtime.bind(loop)
     task = asyncio.create_task(asyncio.sleep(0))
     await task
+
     args = {
         "bind": (loop,),
         "call": ("unused",),
@@ -1085,6 +1168,7 @@ async def test_independent_command_cancellation_continues_queue(source, native_l
                 if source == "self":
                     asyncio.current_task().cancel()
                     await asyncio.sleep(0)
+
                 if source == "child":
                     child = asyncio.create_task(asyncio.sleep(0))
                     child.cancel()

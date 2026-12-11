@@ -267,15 +267,16 @@ pub struct FillTracker {
     fill_voids: AHashMap<(String, TradeId), Decimal>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct FillLot {
     trade_id: TradeId,
     quantity: Decimal,
     price: Price,
+    accounting_px: Price,
 }
 
 /// One cumulative per-fill allocation derived from Betfair's cumulative `sv`.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct FillVoidAllocation {
     pub trade_id: TradeId,
     pub voided_qty: Quantity,
@@ -289,10 +290,12 @@ impl FillTracker {
         Self::default()
     }
 
-    /// Computes an incremental [`FillReport`] for an unmatched order update.
+    /// Computes a [`FillReport`] for an unmatched order update.
     ///
-    /// Returns `None` if no new fill occurred (size matched unchanged,
-    /// duplicate trade ID, or overfill detected).
+    /// A new fill is incremental. A price restatement repeats the surviving lot's trade ID
+    /// when matched and voided quantities are unchanged, the average changed, and exactly one
+    /// lot survives. Returns `None` when those conditions are not met, including a duplicate
+    /// trade ID or an overfill.
     #[expect(clippy::too_many_arguments)]
     pub fn maybe_fill_report(
         &mut self,
@@ -406,8 +409,14 @@ impl FillTracker {
             .map_or(Decimal::ZERO, normalize_betfair_quantity);
 
         if size_matched == previous_filled {
+            let restatement =
+                self.matched_price_restatement(bet_id, cumulative_voided, average_price_matched);
+            if let Some((_, _, last_px)) = restatement {
+                self.set_surviving_accounting_px(bet_id, last_px);
+            }
+
             self.record_cumulative_state(bet_id, size_matched, average_price_matched);
-            return None;
+            return restatement;
         }
 
         if size_matched < previous_filled {
@@ -455,6 +464,7 @@ impl FillTracker {
                 trade_id,
                 quantity: fill_qty,
                 price: last_px,
+                accounting_px: last_px,
             });
 
         Some((trade_id, last_qty, last_px))
@@ -541,6 +551,60 @@ impl FillTracker {
         cumulative > previous
     }
 
+    /// Returns whether an unchanged matched and voided quantity carries a new average while
+    /// exactly one fill lot survives, without recording that average.
+    #[must_use]
+    pub(crate) fn has_pending_price_restatement(
+        &self,
+        bet_id: &str,
+        size_matched: Decimal,
+        size_voided: Decimal,
+        average_price_matched: Option<Decimal>,
+    ) -> bool {
+        let size_voided = normalize_betfair_quantity(size_voided);
+        let previous_voided = self
+            .voided_qty
+            .get(bet_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+
+        if size_voided > previous_voided {
+            return false;
+        }
+
+        let size_matched = normalize_betfair_quantity(size_matched);
+        let cumulative = if self.has_fill_lots(bet_id) {
+            size_matched + size_voided
+        } else {
+            size_matched
+        };
+
+        let previous = self
+            .filled_qty
+            .get(bet_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+
+        if cumulative != previous || cumulative <= Decimal::ZERO {
+            return false;
+        }
+
+        self.matched_price_restatement(bet_id, Some(size_voided), average_price_matched)
+            .is_some()
+    }
+
+    /// Returns whether an update with unchanged matched and voided quantities carries a new
+    /// average price while exactly one fill lot survives.
+    #[must_use]
+    pub(crate) fn has_unseen_price_restatement(&self, uo: &UnmatchedOrder) -> bool {
+        self.has_pending_price_restatement(
+            &uo.id,
+            uo.sm.unwrap_or(Decimal::ZERO),
+            uo.sv.unwrap_or(Decimal::ZERO),
+            uo.avp,
+        )
+    }
+
     /// Returns whether a cumulative Betfair fill update has not yet been applied.
     #[must_use]
     pub fn has_unseen_fill(&self, uo: &UnmatchedOrder) -> bool {
@@ -568,11 +632,17 @@ impl FillTracker {
         voided_qty: Decimal,
     ) {
         let lots = self.fill_lots.entry(bet_id.to_string()).or_default();
-        if !lots.iter().any(|lot| lot.trade_id == trade_id) {
+        if let Some(lot) = lots.iter_mut().find(|lot| lot.trade_id == trade_id) {
+            let stale_original = lot.accounting_px != price && price == lot.price;
+            if !stale_original {
+                lot.accounting_px = price;
+            }
+        } else {
             lots.push(FillLot {
                 trade_id,
                 quantity: normalize_betfair_quantity(quantity),
                 price,
+                accounting_px: price,
             });
         }
         let gross_filled = lots.iter().map(|lot| lot.quantity).sum();
@@ -586,9 +656,140 @@ impl FillTracker {
         }
     }
 
+    pub(crate) fn set_accounting_px(&mut self, bet_id: &str, trade_id: TradeId, price: Price) {
+        let Some(lots) = self.fill_lots.get_mut(bet_id) else {
+            return;
+        };
+
+        if let Some(lot) = lots.iter_mut().find(|lot| lot.trade_id == trade_id) {
+            lot.accounting_px = price;
+        }
+    }
+
+    pub(crate) fn matched_quantity(&self, bet_id: &str) -> Decimal {
+        let filled = self.filled_qty.get(bet_id).copied().unwrap_or_default();
+        let voided = self.voided_qty.get(bet_id).copied().unwrap_or_default();
+        (filled - voided).max(Decimal::ZERO)
+    }
+
+    pub(crate) fn voided_quantity(&self, bet_id: &str) -> Decimal {
+        self.voided_qty.get(bet_id).copied().unwrap_or_default()
+    }
+
     pub(crate) fn sync_voided_qty(&mut self, bet_id: &str, voided_qty: Decimal) {
         self.voided_qty
             .insert(bet_id.to_string(), normalize_betfair_quantity(voided_qty));
+    }
+
+    fn matched_price_restatement(
+        &self,
+        bet_id: &str,
+        cumulative_voided: Option<Decimal>,
+        average_price_matched: Option<Decimal>,
+    ) -> Option<(TradeId, Quantity, Price)> {
+        if !self.size_voided_unchanged(bet_id, cumulative_voided) {
+            return None;
+        }
+
+        let avp = average_price_matched.map(normalize_betfair_price)?;
+        let prev_avg = self.avg_px.get(bet_id).copied()?;
+        if avp == prev_avg {
+            return None;
+        }
+
+        let (trade_id, surviving_qty) = self.single_surviving_lot(bet_id)?;
+
+        let Ok(last_qty) = parse_betfair_quantity(surviving_qty) else {
+            log::warn!("Cannot restate matched quantity {surviving_qty} for bet_id={bet_id}");
+            return None;
+        };
+
+        let Ok(last_px) = parse_betfair_price(avp) else {
+            log::warn!("Cannot restate matched price {avp} for bet_id={bet_id}");
+            return None;
+        };
+
+        Some((trade_id, last_qty, last_px))
+    }
+
+    fn set_surviving_accounting_px(&mut self, bet_id: &str, price: Price) {
+        let Some(lots) = self.fill_lots.get_mut(bet_id) else {
+            return;
+        };
+
+        for lot in lots.iter_mut() {
+            let voided = self
+                .fill_voids
+                .get(&(bet_id.to_string(), lot.trade_id))
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+
+            if lot.quantity.saturating_sub(voided) > Decimal::ZERO {
+                lot.accounting_px = price;
+            }
+        }
+    }
+
+    fn size_voided_unchanged(&self, bet_id: &str, cumulative_voided: Option<Decimal>) -> bool {
+        let current = cumulative_voided.map_or(Decimal::ZERO, normalize_betfair_quantity);
+        let previous = self
+            .voided_qty
+            .get(bet_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        current == previous
+    }
+
+    pub(crate) fn seed_missing_averages(&mut self) {
+        let bet_ids = self.fill_lots.keys().cloned().collect::<Vec<_>>();
+        for bet_id in bet_ids {
+            if self.avg_px.contains_key(&bet_id) {
+                continue;
+            }
+
+            let Some(lots) = self.fill_lots.get(&bet_id) else {
+                continue;
+            };
+
+            let mut quantity = Decimal::ZERO;
+            let mut notional = Decimal::ZERO;
+
+            for lot in lots {
+                let voided = self
+                    .fill_voids
+                    .get(&(bet_id.clone(), lot.trade_id))
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                let surviving = lot.quantity.saturating_sub(voided);
+                if surviving <= Decimal::ZERO {
+                    continue;
+                }
+
+                quantity += surviving;
+                notional += surviving * lot.accounting_px.as_decimal();
+            }
+
+            if quantity > Decimal::ZERO {
+                self.avg_px.insert(bet_id, notional / quantity);
+            }
+        }
+    }
+
+    fn single_surviving_lot(&self, bet_id: &str) -> Option<(TradeId, Decimal)> {
+        let lots = self.fill_lots.get(bet_id)?;
+
+        let mut surviving = lots.iter().filter_map(|lot| {
+            let voided = self
+                .fill_voids
+                .get(&(bet_id.to_string(), lot.trade_id))
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let surviving_qty = lot.quantity.saturating_sub(voided);
+            (surviving_qty > Decimal::ZERO).then_some((lot.trade_id, surviving_qty))
+        });
+
+        let lot = surviving.next()?;
+        surviving.next().is_none().then_some(lot)
     }
 
     fn record_cumulative_state(
@@ -686,8 +887,8 @@ impl FillTracker {
                     .copied()
                     .unwrap_or(Decimal::ZERO);
                 let effective = lot.quantity.saturating_sub(already_voided);
-                prior_notional += effective * lot.price.as_decimal();
-                effective_lots.push((effective, lot.price.as_decimal()));
+                prior_notional += effective * lot.accounting_px.as_decimal();
+                effective_lots.push((effective, lot.accounting_px.as_decimal()));
             }
         }
 
@@ -1072,15 +1273,15 @@ pub fn parse_bsp_book_deltas(
     ] {
         for pv in levels {
             let action = if pv.volume == Decimal::ZERO {
-                BookAction::Delete as u32
+                BookAction::Delete
             } else {
-                BookAction::Update as u32
+                BookAction::Update
             };
 
             result.push(BetfairBspBookDelta::new(
                 instrument_id,
                 action,
-                side as u32,
+                side,
                 pv.price,
                 pv.volume,
                 ts_event,
@@ -1213,9 +1414,7 @@ fn serialize_json_value<T>(value: Option<&T>) -> String
 where
     T: serde::Serialize,
 {
-    value
-        .map(|value| serde_json::to_string(value).unwrap_or_default())
-        .unwrap_or_default()
+    value.map_or_default(|value| serde_json::to_string(value).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -1434,7 +1633,7 @@ mod tests {
 
     #[rstest]
     fn test_make_trade_tick() {
-        let instrument_id = make_instrument_id("1.180737206", 19248890, Decimal::ZERO);
+        let instrument_id = make_instrument_id("1.180737206", 19_248_890, Decimal::ZERO);
         let tick = make_trade_tick(
             instrument_id,
             Price::new(2.42, BETFAIR_PRICE_PRECISION),
@@ -1815,7 +2014,7 @@ mod tests {
             status: StreamingOrderStatus::ExecutionComplete,
             pt: Some(StreamingPersistenceType::MarketOnClose),
             ot: StreamingOrderType::MarketOnClose,
-            pd: 1789423573000,
+            pd: 1_789_423_573_000,
             bsp: Some(Decimal::new(2, 0)),
             rfo: None,
             rfs: None,
@@ -1942,7 +2141,7 @@ mod tests {
 
     #[rstest]
     fn test_make_fill_report() {
-        let instrument_id = make_instrument_id("1.180604981", 1209555, Decimal::ZERO);
+        let instrument_id = make_instrument_id("1.180604981", 1_209_555, Decimal::ZERO);
         let fill = make_fill_report(
             AccountId::from("BETFAIR-001"),
             instrument_id,
@@ -2261,7 +2460,7 @@ mod tests {
 
         assert_eq!(runner.race_id, "28587288.1650");
         assert_eq!(runner.market_id, "1.1234567");
-        assert_eq!(runner.selection_id, 7390417);
+        assert_eq!(runner.selection_id, 7_390_417);
         assert!((runner.latitude - 51.4189543).abs() < 1e-6);
         assert!((runner.longitude - (-0.4058491)).abs() < 1e-6);
         assert!((runner.speed - 17.8).abs() < 1e-6);
@@ -2299,7 +2498,10 @@ mod tests {
         assert!((progress.progress - 87.5).abs() < 1e-6);
 
         let order: Vec<i64> = serde_json::from_str(&progress.order).unwrap();
-        assert_eq!(order, vec![7390417, 5600338, 11527189, 6395118, 8706072]);
+        assert_eq!(
+            order,
+            vec![7_390_417, 5_600_338, 11_527_189, 6_395_118, 8_706_072]
+        );
 
         let jumps: Vec<serde_json::Value> = serde_json::from_str(&progress.jumps).unwrap();
         assert_eq!(jumps.len(), 2);
@@ -2341,7 +2543,8 @@ mod tests {
             match_stats: Some(serde_json::json!({"inningsStats": []})),
             incident_list_wrapper: None,
         };
-        let ts = UnixNanos::from(1_000_000_000u64);
+
+        let ts = UnixNanos::from(1_000_000_000_u64);
         let result = parse_cricket_match(&change, ts, ts);
 
         assert!(result.is_none());
@@ -2370,8 +2573,8 @@ mod tests {
             .collect();
 
         assert_eq!(runners.len(), 5);
-        assert_eq!(runners[0].selection_id, 35467839);
-        assert_eq!(runners[4].selection_id, 41694785);
+        assert_eq!(runners[0].selection_id, 35_467_839);
+        assert_eq!(runners[4].selection_id, 41_694_785);
         assert!((runners[0].speed - 16.33).abs() < 1e-6);
         assert!((runners[4].speed - 17.11).abs() < 1e-6);
     }
@@ -2387,7 +2590,8 @@ mod tests {
             prg: Some(500.0),
             sfq: Some(2.0),
         };
-        let ts = UnixNanos::from(1_000_000_000u64);
+
+        let ts = UnixNanos::from(1_000_000_000_u64);
         let result = parse_race_runner_data("race1", "market1", &rrc, ts, ts);
         assert!(result.is_none());
     }
@@ -2403,7 +2607,8 @@ mod tests {
             prg: None,
             sfq: None,
         };
-        let ts = UnixNanos::from(1_000_000_000u64);
+
+        let ts = UnixNanos::from(1_000_000_000_u64);
         let runner = parse_race_runner_data("race1", "market1", &rrc, ts, ts).unwrap();
         assert!(runner.latitude.is_nan());
         assert!(runner.longitude.is_nan());
@@ -2424,7 +2629,8 @@ mod tests {
             ord: None,
             jumps: None,
         };
-        let ts = UnixNanos::from(1_000_000_000u64);
+
+        let ts = UnixNanos::from(1_000_000_000_u64);
         let progress = parse_race_progress("race1", "market1", &rpc, ts, ts);
         assert_eq!(progress.gate_name, "");
         assert!(progress.sectional_time.is_nan());
@@ -2462,20 +2668,20 @@ mod tests {
     #[rstest]
     fn test_parse_betfair_ticker_all_fields() {
         let rc = runner_change_with_ticker(
-            9249757,
+            9_249_757,
             Some(Decimal::new(55, 1)),
-            Some(Decimal::new(189032, 2)),
+            Some(Decimal::new(189_032, 2)),
             Some(Decimal::new(568, 2)),
             Some(Decimal::new(573, 2)),
         );
-        let ts = UnixNanos::from(1_000_000_000u64);
-        let instrument_id = make_instrument_id("1.185781465", 9249757, Decimal::ZERO);
+        let ts = UnixNanos::from(1_000_000_000_u64);
+        let instrument_id = make_instrument_id("1.185781465", 9_249_757, Decimal::ZERO);
 
         let ticker = parse_betfair_ticker(instrument_id, &rc, ts, ts).unwrap();
 
         assert_eq!(ticker.instrument_id, instrument_id);
         assert_decimal_option_eq(ticker.last_traded_price, Decimal::new(55, 1));
-        assert_decimal_option_eq(ticker.traded_volume, Decimal::new(189032, 2));
+        assert_decimal_option_eq(ticker.traded_volume, Decimal::new(189_032, 2));
         assert_decimal_option_eq(ticker.starting_price_near, Decimal::new(568, 2));
         assert_decimal_option_eq(ticker.starting_price_far, Decimal::new(573, 2));
     }
@@ -2483,28 +2689,28 @@ mod tests {
     #[rstest]
     fn test_parse_betfair_ticker_partial_fields() {
         let rc = runner_change_with_ticker(
-            9249757,
+            9_249_757,
             Some(Decimal::new(55, 1)),
-            Some(Decimal::new(189032, 2)),
+            Some(Decimal::new(189_032, 2)),
             None,
             None,
         );
-        let ts = UnixNanos::from(1_000_000_000u64);
-        let instrument_id = make_instrument_id("1.185781465", 9249757, Decimal::ZERO);
+        let ts = UnixNanos::from(1_000_000_000_u64);
+        let instrument_id = make_instrument_id("1.185781465", 9_249_757, Decimal::ZERO);
 
         let ticker = parse_betfair_ticker(instrument_id, &rc, ts, ts).unwrap();
 
         assert_decimal_option_eq(ticker.last_traded_price, Decimal::new(55, 1));
-        assert_decimal_option_eq(ticker.traded_volume, Decimal::new(189032, 2));
+        assert_decimal_option_eq(ticker.traded_volume, Decimal::new(189_032, 2));
         assert!(ticker.starting_price_near.is_none());
         assert!(ticker.starting_price_far.is_none());
     }
 
     #[rstest]
     fn test_parse_betfair_ticker_no_fields_returns_none() {
-        let rc = runner_change_with_ticker(9249757, None, None, None, None);
-        let ts = UnixNanos::from(1_000_000_000u64);
-        let instrument_id = make_instrument_id("1.185781465", 9249757, Decimal::ZERO);
+        let rc = runner_change_with_ticker(9_249_757, None, None, None, None);
+        let ts = UnixNanos::from(1_000_000_000_u64);
+        let instrument_id = make_instrument_id("1.185781465", 9_249_757, Decimal::ZERO);
 
         assert!(parse_betfair_ticker(instrument_id, &rc, ts, ts).is_none());
     }
@@ -2512,14 +2718,14 @@ mod tests {
     #[rstest]
     fn test_parse_betfair_ticker_only_tv() {
         let rc =
-            runner_change_with_ticker(40273293, None, Some(Decimal::new(320115, 2)), None, None);
-        let ts = UnixNanos::from(1_000_000_000u64);
-        let instrument_id = make_instrument_id("1.185781465", 40273293, Decimal::ZERO);
+            runner_change_with_ticker(40_273_293, None, Some(Decimal::new(320_115, 2)), None, None);
+        let ts = UnixNanos::from(1_000_000_000_u64);
+        let instrument_id = make_instrument_id("1.185781465", 40_273_293, Decimal::ZERO);
 
         let ticker = parse_betfair_ticker(instrument_id, &rc, ts, ts).unwrap();
 
         assert!(ticker.last_traded_price.is_none());
-        assert_decimal_option_eq(ticker.traded_volume, Decimal::new(320115, 2));
+        assert_decimal_option_eq(ticker.traded_volume, Decimal::new(320_115, 2));
         assert!(ticker.starting_price_near.is_none());
         assert!(ticker.starting_price_far.is_none());
     }
@@ -2535,29 +2741,29 @@ mod tests {
             let rc_list = change.rc.as_ref().unwrap();
 
             // Runner 9249757 has ltp=5.5, tv=1890.32, spn=5.68, spf=5.73
-            let rc = rc_list.iter().find(|r| r.id == 9249757).unwrap();
+            let rc = rc_list.iter().find(|r| r.id == 9_249_757).unwrap();
             let instrument_id = make_instrument_id(&change.id, rc.id, Decimal::ZERO);
             let ts = parse_millis_timestamp(mcm.pt);
 
             let ticker = parse_betfair_ticker(instrument_id, rc, ts, ts).unwrap();
 
             assert_decimal_option_eq(ticker.last_traded_price, Decimal::new(55, 1));
-            assert_decimal_option_eq(ticker.traded_volume, Decimal::new(189032, 2));
+            assert_decimal_option_eq(ticker.traded_volume, Decimal::new(189_032, 2));
             assert_decimal_option_eq(ticker.starting_price_near, Decimal::new(568, 2));
             assert_decimal_option_eq(ticker.starting_price_far, Decimal::new(573, 2));
 
             // Runner 40273293 has ltp=2.1, tv=3201.15 but no spn/spf
-            let rc2 = rc_list.iter().find(|r| r.id == 40273293).unwrap();
+            let rc2 = rc_list.iter().find(|r| r.id == 40_273_293).unwrap();
             let instrument_id2 = make_instrument_id(&change.id, rc2.id, Decimal::ZERO);
             let ticker2 = parse_betfair_ticker(instrument_id2, rc2, ts, ts).unwrap();
 
             assert_decimal_option_eq(ticker2.last_traded_price, Decimal::new(21, 1));
-            assert_decimal_option_eq(ticker2.traded_volume, Decimal::new(320115, 2));
+            assert_decimal_option_eq(ticker2.traded_volume, Decimal::new(320_115, 2));
             assert!(ticker2.starting_price_near.is_none());
             assert!(ticker2.starting_price_far.is_none());
 
             // Runner 23678734 has only tv=0, no ltp
-            let rc3 = rc_list.iter().find(|r| r.id == 23678734).unwrap();
+            let rc3 = rc_list.iter().find(|r| r.id == 23_678_734).unwrap();
             let instrument_id3 = make_instrument_id(&change.id, rc3.id, Decimal::ZERO);
             let ticker3 = parse_betfair_ticker(instrument_id3, rc3, ts, ts).unwrap();
 
@@ -2588,9 +2794,10 @@ mod tests {
                 .map(|p| (p.instrument_id.to_string(), p.bsp))
                 .collect();
 
-            let id_winner = make_instrument_id("1.185781465", 9249757, Decimal::ZERO).to_string();
-            let id_placed = make_instrument_id("1.185781465", 40273293, Decimal::ZERO).to_string();
-            let id_loser = make_instrument_id("1.185781465", 11120000, Decimal::ZERO).to_string();
+            let id_winner = make_instrument_id("1.185781465", 9_249_757, Decimal::ZERO).to_string();
+            let id_placed =
+                make_instrument_id("1.185781465", 40_273_293, Decimal::ZERO).to_string();
+            let id_loser = make_instrument_id("1.185781465", 11_120_000, Decimal::ZERO).to_string();
 
             assert_eq!(bsp_map[&id_winner], Decimal::new(573, 2));
             assert_eq!(bsp_map[&id_placed], Decimal::new(214, 2));
@@ -2644,7 +2851,8 @@ mod tests {
             venue: None,
             version: None,
         };
-        let ts = UnixNanos::from(1_000_000_000u64);
+
+        let ts = UnixNanos::from(1_000_000_000_u64);
 
         let prices = parse_betfair_starting_prices("1.12345", &def, ts, ts);
 
@@ -2678,7 +2886,7 @@ mod tests {
         let rc_list = change.rc.as_ref().unwrap();
 
         // Runner 9249757 has spb and spl arrays
-        let rc = rc_list.iter().find(|r| r.id == 9249757).unwrap();
+        let rc = rc_list.iter().find(|r| r.id == 9_249_757).unwrap();
         let instrument_id = make_instrument_id(&change.id, rc.id, Decimal::ZERO);
         let ts = parse_millis_timestamp(mcm.pt);
 
@@ -2689,14 +2897,14 @@ mod tests {
         assert_eq!(deltas.len(), spb_count + spl_count);
 
         // SPB entries are Sell side
-        assert_eq!(deltas[0].side, OrderSide::Sell as u32);
+        assert_eq!(deltas[0].side, OrderSide::Sell);
         assert_eq!(deltas[0].price, Decimal::new(1000, 0));
         assert_eq!(deltas[0].size, Decimal::new(3338, 2));
-        assert_eq!(deltas[0].action, BookAction::Update as u32);
+        assert_eq!(deltas[0].action, BookAction::Update);
 
         // SPL entries are Buy side
         let spl_start = spb_count;
-        assert_eq!(deltas[spl_start].side, OrderSide::Buy as u32);
+        assert_eq!(deltas[spl_start].side, OrderSide::Buy);
         assert_eq!(deltas[spl_start].price, Decimal::new(7, 0));
         assert_eq!(deltas[spl_start].size, Decimal::new(10, 0));
     }
@@ -2723,13 +2931,14 @@ mod tests {
             ltp: None,
             tv: None,
         };
-        let ts = UnixNanos::from(1_000_000_000u64);
+
+        let ts = UnixNanos::from(1_000_000_000_u64);
         let instrument_id = make_instrument_id("1.12345", 12345, Decimal::ZERO);
 
         let deltas = parse_bsp_book_deltas(instrument_id, &rc, ts, ts);
 
         assert_eq!(deltas.len(), 1);
-        assert_eq!(deltas[0].action, BookAction::Delete as u32);
+        assert_eq!(deltas[0].action, BookAction::Delete);
         assert_eq!(deltas[0].price, Decimal::new(5, 0));
         assert_eq!(deltas[0].size, Decimal::ZERO);
     }
@@ -2737,7 +2946,7 @@ mod tests {
     #[rstest]
     fn test_parse_bsp_book_deltas_no_spb_spl_returns_empty() {
         let rc = runner_change_with_ticker(12345, None, None, None, None);
-        let ts = UnixNanos::from(1_000_000_000u64);
+        let ts = UnixNanos::from(1_000_000_000_u64);
         let instrument_id = make_instrument_id("1.12345", 12345, Decimal::ZERO);
 
         let deltas = parse_bsp_book_deltas(instrument_id, &rc, ts, ts);
@@ -2765,10 +2974,12 @@ mod tests {
                 .map(|c| (c.instrument_id.to_string(), c.close_price))
                 .collect();
 
-            let id_winner = make_instrument_id("1.185781465", 9249757, Decimal::ZERO).to_string();
-            let id_placed = make_instrument_id("1.185781465", 40273293, Decimal::ZERO).to_string();
-            let id_loser = make_instrument_id("1.185781465", 11120000, Decimal::ZERO).to_string();
-            let id_removed = make_instrument_id("1.185781465", 37433527, Decimal::ZERO).to_string();
+            let id_winner = make_instrument_id("1.185781465", 9_249_757, Decimal::ZERO).to_string();
+            let id_placed =
+                make_instrument_id("1.185781465", 40_273_293, Decimal::ZERO).to_string();
+            let id_loser = make_instrument_id("1.185781465", 11_120_000, Decimal::ZERO).to_string();
+            let id_removed =
+                make_instrument_id("1.185781465", 37_433_527, Decimal::ZERO).to_string();
 
             assert_eq!(close_map[&id_winner], Price::from("1.00"));
             assert_eq!(close_map[&id_placed], Price::from("1.00"));
@@ -2826,7 +3037,7 @@ mod tests {
             status: StreamingOrderStatus::Executable,
             pt: Some(StreamingPersistenceType::Lapse),
             ot: StreamingOrderType::Limit,
-            pd: 1616568581000,
+            pd: 1_616_568_581_000,
             bsp: None,
             rfo: None,
             rfs: None,
@@ -3059,10 +3270,119 @@ mod tests {
             )
             .expect("new cumulative quantity should emit a fill");
 
-        assert!(first.is_some());
-        assert!(normalized_duplicate.is_none());
+        let first = first.expect("first fill");
+        let restatement = normalized_duplicate.expect("changed average restates the surviving lot");
+        assert_eq!(restatement.0, first.0);
+        assert_eq!(restatement.1, Quantity::from("10.00"));
+        assert_eq!(restatement.2, Price::from("3.00"));
         assert_eq!(next.1, Quantity::from("1.00"));
         assert_eq!(next.2, Price::from("3.00"));
+    }
+
+    #[rstest]
+    fn test_fill_tracker_changed_average_with_two_lots_emits_nothing() {
+        let mut tracker = FillTracker::new();
+        let first = tracker
+            .advance_cumulative_fill(
+                "bet",
+                Decimal::from(2),
+                Some(Decimal::from(12)),
+                Decimal::from(12),
+            )
+            .expect("first lot");
+        let second = tracker
+            .advance_cumulative_fill(
+                "bet",
+                Decimal::from(4),
+                Some(Decimal::from(10)),
+                Decimal::from(10),
+            )
+            .expect("second lot");
+        let restatement = tracker.advance_cumulative_fill(
+            "bet",
+            Decimal::from(4),
+            Some(Decimal::new(900, 2)),
+            Decimal::from(12),
+        );
+        let later = tracker
+            .advance_cumulative_fill(
+                "bet",
+                Decimal::from(6),
+                Some(Decimal::from(8)),
+                Decimal::from(12),
+            )
+            .expect("later fill uses the corrected average");
+
+        assert_ne!(first.0, second.0);
+        assert!(restatement.is_none());
+        // (8 * 6 - 9 * 4) / 2 = 6, not (8 * 6 - 10 * 4) / 2 = 4
+        assert_eq!(later.1, Quantity::from("2.00"));
+        assert_eq!(later.2, Price::from("6.00"));
+    }
+
+    #[rstest]
+    fn test_fill_tracker_void_with_new_average_does_not_restate_price() {
+        let mut tracker = FillTracker::new();
+        tracker
+            .advance_cumulative_fill(
+                "bet",
+                Decimal::from(2),
+                Some(Decimal::from(12)),
+                Decimal::from(12),
+            )
+            .expect("fill");
+        let restatement = tracker.advance_cumulative_fill_with_voids(
+            "bet",
+            Decimal::from(2),
+            Decimal::from(1),
+            Some(Decimal::new(947, 2)),
+            Decimal::from(12),
+        );
+
+        assert!(restatement.is_none());
+    }
+
+    #[rstest]
+    fn test_fill_tracker_post_void_fill_uses_restated_accounting_price() {
+        let mut tracker = FillTracker::new();
+        let bet_id = "bet-void-restate";
+        tracker
+            .advance_cumulative_fill(
+                bet_id,
+                Decimal::from(2),
+                Some(Decimal::from(12)),
+                Decimal::from(12),
+            )
+            .expect("fill");
+
+        let voided = tracker.maybe_fill_voids(&UnmatchedOrder {
+            id: bet_id.to_string(),
+            sv: Some(Decimal::from(1)),
+            ..make_test_uo(bet_id, Decimal::from(2), Some(Decimal::from(1)), None)
+        });
+
+        let restatement = tracker
+            .advance_cumulative_fill_with_voids(
+                bet_id,
+                Decimal::from(2),
+                Decimal::from(1),
+                Some(Decimal::new(947, 2)),
+                Decimal::from(12),
+            )
+            .expect("one surviving lot restates");
+        let later = tracker
+            .advance_cumulative_fill_with_voids(
+                bet_id,
+                Decimal::from(3),
+                Decimal::from(1),
+                Some(Decimal::from(10)),
+                Decimal::from(12),
+            )
+            .expect("later fill");
+
+        assert_eq!(voided[0].last_px, Price::from("12.00"));
+        assert_eq!(restatement.2, Price::from("9.47"));
+        assert_eq!(later.2, Price::from("10.53"));
     }
 
     #[rstest]

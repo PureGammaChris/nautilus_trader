@@ -231,8 +231,8 @@ pub struct BinanceFuturesUsdSymbol {
     pub symbol: Ustr,
     /// Trading pair (e.g., "BTCUSDT").
     pub pair: Ustr,
-    /// Contract type (PERPETUAL, TRADIFI_PERPETUAL, CURRENT_MONTH, NEXT_MONTH,
-    /// CURRENT_QUARTER, NEXT_QUARTER).
+    /// Contract type (PERPETUAL, `TRADIFI_PERPETUAL`, `CURRENT_MONTH`, `NEXT_MONTH`,
+    /// `CURRENT_QUARTER`, `NEXT_QUARTER`).
     pub contract_type: String,
     /// Delivery date timestamp.
     pub delivery_date: i64,
@@ -305,11 +305,11 @@ pub struct BinanceFuturesCoinExchangeInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceFuturesCoinSymbol {
-    /// Symbol name (e.g., "BTCUSD_PERP").
+    /// Symbol name (e.g., `"BTCUSD_PERP"`).
     pub symbol: Ustr,
     /// Trading pair (e.g., "BTCUSD").
     pub pair: Ustr,
-    /// Contract type (PERPETUAL, CURRENT_QUARTER, NEXT_QUARTER).
+    /// Contract type (PERPETUAL, `CURRENT_QUARTER`, `NEXT_QUARTER`).
     pub contract_type: String,
     /// Delivery date timestamp.
     pub delivery_date: i64,
@@ -742,7 +742,7 @@ pub struct BinanceIncomeRecord {
     /// Symbol name (may be empty for transfers).
     #[serde(default)]
     pub symbol: Option<Ustr>,
-    /// Income type (e.g., FUNDING_FEE, COMMISSION).
+    /// Income type (e.g., `FUNDING_FEE`, COMMISSION).
     pub income_type: BinanceIncomeType,
     /// Income amount.
     pub income: String,
@@ -1085,7 +1085,7 @@ pub struct BinanceFuturesOrder {
     /// Trailing callback rate.
     #[serde(default)]
     pub price_rate: Option<String>,
-    /// Working type (CONTRACT_PRICE or MARK_PRICE).
+    /// Working type (`CONTRACT_PRICE` or `MARK_PRICE`).
     #[serde(default)]
     pub working_type: Option<BinanceWorkingType>,
     /// Whether price protection is enabled.
@@ -1103,6 +1103,9 @@ pub struct BinanceFuturesOrder {
     /// Self-trade prevention mode.
     #[serde(default)]
     pub self_trade_prevention_mode: Option<BinanceSelfTradePreventionMode>,
+    /// Order creation time in milliseconds.
+    #[serde(default)]
+    pub time: Option<i64>,
     /// Last update time.
     #[serde(default)]
     pub update_time: Option<i64>,
@@ -1135,6 +1138,11 @@ impl BinanceFuturesOrder {
             .map(|value| parse_millis(value, "Futures order update time"))
             .transpose()?
             .unwrap_or(ts_init);
+        let ts_accepted = self
+            .time
+            .map(|value| parse_millis(value, "Futures order creation time"))
+            .transpose()?
+            .unwrap_or(ts_event);
 
         let client_order_id =
             decode_client_order_id(&self.client_order_id, BINANCE_NAUTILUS_FUTURES_BROKER_ID)?;
@@ -1166,7 +1174,8 @@ impl BinanceFuturesOrder {
                 )
             }
         };
-        let avg_px = parse_avg_px(self.avg_price.as_deref(), filled_qty, price_precision)?;
+
+        let avg_px = parse_avg_px(self.avg_price.as_deref(), filled_qty)?;
 
         let mut report = OrderStatusReport::new(
             account_id,
@@ -1181,7 +1190,7 @@ impl BinanceFuturesOrder {
                 .context("invalid orig_qty precision")?,
             Quantity::from_decimal_dp(filled_qty, size_precision)
                 .context("invalid executed_qty precision")?,
-            ts_event,
+            ts_accepted,
             ts_event,
             ts_init,
             Some(UUID4::new()),
@@ -1218,7 +1227,7 @@ impl BinanceFuturesOrderType {
     ///
     /// # Errors
     ///
-    /// Returns an error for an unknown order type.
+    /// Returns an error if the order type is unknown.
     pub fn to_nautilus_order_type(&self) -> anyhow::Result<OrderType> {
         (*self).try_into()
     }
@@ -1229,10 +1238,10 @@ impl BinanceTimeInForce {
     ///
     /// # Errors
     ///
-    /// Returns an error for an unknown time in force.
+    /// Returns an error if the time in force is unknown.
     pub fn to_nautilus_time_in_force(&self) -> anyhow::Result<TimeInForce> {
         Ok(match self {
-            Self::Gtc => TimeInForce::Gtc,
+            Self::Gtc | Self::GteGtc => TimeInForce::Gtc,
             Self::Ioc => TimeInForce::Ioc,
             Self::Fok => TimeInForce::Fok,
             Self::Gtx => TimeInForce::Gtc, // GTX is GTC with post-only
@@ -1248,7 +1257,7 @@ impl BinanceOrderStatus {
     ///
     /// # Errors
     ///
-    /// Returns an error for an unknown order status.
+    /// Returns an error if the order status is unknown.
     pub fn to_nautilus_order_status(
         &self,
         treat_expired_as_canceled: bool,
@@ -1351,17 +1360,20 @@ pub enum BatchOrderResult {
     Error(BatchOrderError),
 }
 
-/// Error in a batch order response.
+/// Error for an individual batch operation.
 #[derive(Clone, Debug, Deserialize)]
 pub struct BatchOrderError {
     /// Error code from Binance.
     pub code: i64,
     /// Error message.
     pub msg: String,
+    /// Whether a local identity lookup prevented submitting this item.
+    #[serde(skip)]
+    pub not_sent: bool,
 }
 
 /// Listen key response from user data stream endpoints.
-#[derive(Debug, Clone, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct ListenKeyResponse {
     /// The listen key for WebSocket user data stream.
@@ -1378,8 +1390,8 @@ impl ListenKeyResponse {
 
 /// Algo order response from Binance Futures Algo Service API.
 ///
-/// Algo orders are conditional orders (STOP_MARKET, STOP_LIMIT, TAKE_PROFIT,
-/// TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET) that are managed by Binance's
+/// Algo orders are conditional orders (`STOP_MARKET`, `STOP_LIMIT`, `TAKE_PROFIT`,
+/// `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`) that are managed by Binance's
 /// Algo Service rather than the traditional order matching engine.
 ///
 /// # References
@@ -1394,7 +1406,7 @@ pub struct BinanceFuturesAlgoOrder {
     pub client_algo_id: String,
     /// Algo type (currently only `Conditional` is supported).
     pub algo_type: BinanceAlgoType,
-    /// Order type (STOP_MARKET, STOP, TAKE_PROFIT, TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET).
+    /// Order type (`STOP_MARKET`, STOP, `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`).
     #[serde(rename = "orderType", alias = "type")]
     pub order_type: BinanceFuturesOrderType,
     /// Trading symbol.
@@ -1416,10 +1428,10 @@ pub struct BinanceFuturesAlgoOrder {
     /// Trigger price for the conditional order.
     #[serde(default)]
     pub trigger_price: Option<String>,
-    /// Limit price (for STOP/TAKE_PROFIT limit orders).
+    /// Limit price (for `STOP/TAKE_PROFIT` limit orders).
     #[serde(default)]
     pub price: Option<String>,
-    /// Working type for trigger price calculation (CONTRACT_PRICE or MARK_PRICE).
+    /// Working type for trigger price calculation (`CONTRACT_PRICE` or `MARK_PRICE`).
     #[serde(default)]
     pub working_type: Option<BinanceWorkingType>,
     /// Close all position flag.
@@ -1431,10 +1443,10 @@ pub struct BinanceFuturesAlgoOrder {
     /// Reduce-only flag.
     #[serde(default)]
     pub reduce_only: Option<bool>,
-    /// Activation price for TRAILING_STOP_MARKET orders.
+    /// Activation price for `TRAILING_STOP_MARKET` orders.
     #[serde(default)]
     pub activate_price: Option<String>,
-    /// Callback rate for TRAILING_STOP_MARKET orders (0.1 to 10, where 1 = 1%).
+    /// Callback rate for `TRAILING_STOP_MARKET` orders (0.1 to 10, where 1 = 1%).
     #[serde(default)]
     pub callback_rate: Option<String>,
     /// Good till date in milliseconds.
@@ -1481,6 +1493,11 @@ impl BinanceFuturesAlgoOrder {
             .map(|value| parse_millis(value, "Futures algo order time"))
             .transpose()?
             .unwrap_or(ts_init);
+        let ts_accepted = self
+            .create_time
+            .map(|value| parse_millis(value, "Futures algo order creation time"))
+            .transpose()?
+            .unwrap_or(ts_event);
 
         let client_order_id =
             decode_client_order_id(&self.client_algo_id, BINANCE_NAUTILUS_FUTURES_BROKER_ID)?;
@@ -1530,7 +1547,8 @@ impl BinanceFuturesAlgoOrder {
         } else {
             None
         };
-        let avg_px = parse_avg_px(self.avg_price.as_deref(), filled_qty, price_precision)?;
+
+        let avg_px = parse_avg_px(self.avg_price.as_deref(), filled_qty)?;
         let trigger_price = self.parse_trigger_price(price_precision)?;
         let trailing_offset = self.parse_trailing_offset()?;
 
@@ -1547,7 +1565,7 @@ impl BinanceFuturesAlgoOrder {
                 .context("invalid quantity precision")?,
             Quantity::from_decimal_dp(filled_qty, size_precision)
                 .context("invalid executed_qty precision")?,
-            ts_event,
+            ts_accepted,
             ts_event,
             ts_init,
             Some(UUID4::new()),
@@ -1745,19 +1763,15 @@ impl BinanceFuturesAlgoOrder {
     }
 }
 
-fn parse_avg_px(
-    raw: Option<&str>,
-    filled_qty: Decimal,
-    price_precision: u8,
-) -> anyhow::Result<Option<Decimal>> {
+fn parse_avg_px(raw: Option<&str>, filled_qty: Decimal) -> anyhow::Result<Option<Decimal>> {
     if filled_qty <= Decimal::ZERO {
         return Ok(None);
     }
 
     raw.filter(|price| !price.is_empty())
-        .map(|price| parse_positive_price_at_precision(price, price_precision, "avg_price"))
+        .map(|price| parse_required_decimal(price, "avg_price"))
         .transpose()
-        .map(|price| price.flatten().map(|price| price.as_decimal()))
+        .map(|price| price.filter(|price| *price > Decimal::ZERO))
 }
 
 fn parse_positive_price_at_precision(
@@ -1829,6 +1843,22 @@ mod tests {
     use super::*;
     use crate::common::testing::load_fixture_string;
 
+    #[rstest]
+    fn test_batch_error_cannot_deserialize_local_send_provenance(
+        #[values(false, true)] include_not_sent: bool,
+    ) {
+        let mut value = serde_json::json!({"code": -2011, "msg": "Unknown order"});
+        if include_not_sent {
+            value["not_sent"] = true.into();
+        }
+
+        let error: BatchOrderError = serde_json::from_value(value).unwrap();
+
+        assert_eq!(error.code, -2011);
+        assert_eq!(error.msg, "Unknown order");
+        assert!(!error.not_sent);
+    }
+
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 
     #[rstest]
@@ -1884,7 +1914,7 @@ mod tests {
             serde_json::from_str(&json).expect("Failed to parse account info");
 
         let account_id = AccountId::from("BINANCE-001");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let state = account.to_account_state(account_id, ts_init).unwrap();
 
         assert_eq!(state.account_id, account_id);
@@ -1913,7 +1943,7 @@ mod tests {
             serde_json::from_str(json).expect("Failed to parse account info");
 
         let account_id = AccountId::from("BINANCE-001");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let state = account.to_account_state(account_id, ts_init).unwrap();
 
         assert_eq!(state.margins.len(), 1);
@@ -1952,7 +1982,7 @@ mod tests {
             serde_json::from_str(json).expect("Failed to parse account info");
 
         let account_id = AccountId::from("BINANCE-001");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let state = account.to_account_state(account_id, ts_init).unwrap();
 
         assert_eq!(state.margins.len(), 2);
@@ -1992,7 +2022,7 @@ mod tests {
             serde_json::from_str(json).expect("Failed to parse account info");
 
         let account_id = AccountId::from("BINANCE-001");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let state = account.to_account_state(account_id, ts_init).unwrap();
 
         assert_eq!(state.balances.len(), 1);
@@ -2016,7 +2046,7 @@ mod tests {
             serde_json::from_str(json).expect("Failed to parse account info");
 
         let account_id = AccountId::from("BINANCE-001");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let state = account.to_account_state(account_id, ts_init).unwrap();
 
         assert_eq!(state.balances.len(), 1);
@@ -2037,7 +2067,7 @@ mod tests {
             serde_json::from_str(json).expect("Failed to parse account info");
 
         let account_id = AccountId::from("BINANCE-001");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let state = account.to_account_state(account_id, ts_init).unwrap();
 
         assert_eq!(state.balances.len(), 1);
@@ -2104,7 +2134,7 @@ mod tests {
         let order: BinanceFuturesOrder =
             serde_json::from_str(&json).expect("Failed to parse order");
 
-        assert_eq!(order.order_id, 12345678);
+        assert_eq!(order.order_id, 12_345_678);
         assert_eq!(order.symbol.as_str(), "BTCUSDT");
         assert_eq!(order.status, BinanceOrderStatus::New);
         assert_eq!(order.time_in_force, BinanceTimeInForce::Gtc);
@@ -2115,6 +2145,187 @@ mod tests {
             order.self_trade_prevention_mode,
             Some(BinanceSelfTradePreventionMode::None)
         );
+    }
+
+    #[rstest]
+    fn test_order_to_report_preserves_creation_time_before_fills() {
+        let json = load_fixture_string("futures/http_json/order_partially_filled.json");
+        let order: BinanceFuturesOrder = serde_json::from_str(&json).unwrap();
+        let json = load_fixture_string("futures/http_json/order_partial_fills.json");
+        let fills: Vec<BinanceUserTrade> = serde_json::from_str(&json).unwrap();
+        let ts_init = UnixNanos::from_millis(1_790_409_080_000);
+
+        let report = order
+            .to_order_status_report(
+                AccountId::from("BINANCE-FUTURES-001"),
+                InstrumentId::from("ETHUSDT-PERP.BINANCE"),
+                2,
+                3,
+                false,
+                ts_init,
+            )
+            .unwrap();
+
+        assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+        assert_eq!(report.quantity, Quantity::from("0.010"));
+        assert_eq!(report.filled_qty, Quantity::from("0.003"));
+        assert_eq!(
+            report.ts_accepted,
+            UnixNanos::from_millis(1_790_409_068_078)
+        );
+        assert_eq!(report.ts_last, UnixNanos::from_millis(1_790_409_076_788));
+        assert_eq!(report.ts_init, ts_init);
+        assert_eq!(fills.len(), 2);
+
+        for fill in fills {
+            assert_eq!(fill.order_id, order.order_id);
+            assert_eq!(fill.symbol, order.symbol);
+            let ts_fill = UnixNanos::from_millis_checked(fill.time).unwrap();
+            assert!(report.ts_accepted < ts_fill);
+            assert!(ts_fill < report.ts_last);
+        }
+    }
+
+    #[rstest]
+    fn test_algo_order_to_report_preserves_creation_time() {
+        let json = load_fixture_string("futures/http_json/algo_order_response.json");
+        let order: BinanceFuturesAlgoOrder = serde_json::from_str(&json).unwrap();
+        let ts_init = UnixNanos::from_millis(1_625_474_310_000);
+
+        let report = order
+            .to_order_status_report(
+                AccountId::from("BINANCE-FUTURES-001"),
+                InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+                2,
+                3,
+                ts_init,
+            )
+            .unwrap();
+
+        assert_eq!(
+            report.ts_accepted,
+            UnixNanos::from_millis(1_625_474_304_765)
+        );
+        assert_eq!(report.ts_last, UnixNanos::from_millis(1_625_474_306_000));
+        assert_eq!(report.ts_init, ts_init);
+    }
+
+    #[rstest]
+    #[case(Some(0), Some(2_000), 0, 2_000)]
+    #[case(None, Some(2_000), 2_000, 2_000)]
+    #[case(Some(1_000), None, 1_000, 9_000)]
+    #[case(None, None, 9_000, 9_000)]
+    fn test_order_to_report_timestamp_fallbacks(
+        #[case] time: Option<i64>,
+        #[case] update_time: Option<i64>,
+        #[case] accepted_ms: u64,
+        #[case] last_ms: u64,
+    ) {
+        let json = load_fixture_string("futures/http_json/order_response.json");
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("time");
+        if let Some(time) = time {
+            value["time"] = time.into();
+        }
+
+        value["updateTime"] = serde_json::to_value(update_time).unwrap();
+        let order: BinanceFuturesOrder = serde_json::from_value(value).unwrap();
+        let ts_init = UnixNanos::from_millis(9_000);
+
+        let report = order
+            .to_order_status_report(
+                AccountId::from("BINANCE-FUTURES-001"),
+                InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+                2,
+                3,
+                false,
+                ts_init,
+            )
+            .unwrap();
+
+        assert_eq!(report.ts_accepted, UnixNanos::from_millis(accepted_ms));
+        assert_eq!(report.ts_last, UnixNanos::from_millis(last_ms));
+        assert_eq!(report.ts_init, ts_init);
+    }
+
+    #[rstest]
+    #[case(Some(0), Some(2_000), 0, 2_000)]
+    #[case(None, Some(2_000), 2_000, 2_000)]
+    #[case(Some(1_000), None, 1_000, 1_000)]
+    #[case(None, None, 9_000, 9_000)]
+    fn test_algo_order_to_report_timestamp_fallbacks(
+        #[case] create_time: Option<i64>,
+        #[case] update_time: Option<i64>,
+        #[case] accepted_ms: u64,
+        #[case] last_ms: u64,
+    ) {
+        let mut order = algo_order_with_price(None);
+        order.create_time = create_time;
+        order.update_time = update_time;
+        let ts_init = UnixNanos::from_millis(9_000);
+
+        let report = order
+            .to_order_status_report(
+                AccountId::from("BINANCE-FUTURES-001"),
+                InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+                2,
+                3,
+                ts_init,
+            )
+            .unwrap();
+
+        assert_eq!(report.ts_accepted, UnixNanos::from_millis(accepted_ms));
+        assert_eq!(report.ts_last, UnixNanos::from_millis(last_ms));
+        assert_eq!(report.ts_init, ts_init);
+    }
+
+    #[rstest]
+    #[case(-1, "invalid negative Binance Futures order creation time timestamp: -1")]
+    #[case(
+        i64::MAX,
+        "Binance Futures order creation time timestamp is outside the UnixNanos range: 9223372036854775807"
+    )]
+    fn test_order_to_report_rejects_invalid_creation_time(
+        #[case] time: i64,
+        #[case] expected_error: &str,
+    ) {
+        let mut order = order_with_price("50000.00");
+        order.time = Some(time);
+
+        let result = order.to_order_status_report(
+            AccountId::from("BINANCE-FUTURES-001"),
+            InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+            2,
+            3,
+            false,
+            UnixNanos::from_millis(9_000),
+        );
+
+        assert_eq!(result.unwrap_err().to_string(), expected_error);
+    }
+
+    #[rstest]
+    #[case(-1, "invalid negative Binance Futures algo order creation time timestamp: -1")]
+    #[case(
+        i64::MAX,
+        "Binance Futures algo order creation time timestamp is outside the UnixNanos range: 9223372036854775807"
+    )]
+    fn test_algo_order_to_report_rejects_invalid_creation_time(
+        #[case] create_time: i64,
+        #[case] expected_error: &str,
+    ) {
+        let mut order = algo_order_with_price(None);
+        order.create_time = Some(create_time);
+
+        let result = order.to_order_status_report(
+            AccountId::from("BINANCE-FUTURES-001"),
+            InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+            2,
+            3,
+            UnixNanos::from_millis(9_000),
+        );
+
+        assert_eq!(result.unwrap_err().to_string(), expected_error);
     }
 
     #[rstest]
@@ -2130,7 +2341,7 @@ mod tests {
                 2,
                 3,
                 false,
-                UnixNanos::from(1_000_000_000u64),
+                UnixNanos::from(1_000_000_000_u64),
             )
             .unwrap();
 
@@ -2267,7 +2478,7 @@ mod tests {
         let order: BinanceFuturesAlgoOrder =
             serde_json::from_str(json).expect("Failed to parse algo order");
 
-        assert_eq!(order.algo_id, 123456789);
+        assert_eq!(order.algo_id, 123_456_789);
         assert_eq!(order.client_algo_id, "test-algo-order-1");
         assert_eq!(order.algo_type, BinanceAlgoType::Conditional);
         assert_eq!(order.order_type, BinanceFuturesOrderType::StopMarket);
@@ -2307,7 +2518,7 @@ mod tests {
         let response: BinanceFuturesAlgoOrderCancelResponse =
             serde_json::from_str(json).expect("Failed to parse algo cancel response");
 
-        assert_eq!(response.algo_id, 123456789);
+        assert_eq!(response.algo_id, 123_456_789);
         assert_eq!(response.client_algo_id, "test-algo-order-1");
         assert_eq!(response.code, "200");
         assert_eq!(response.msg, "success");
@@ -2345,7 +2556,7 @@ mod tests {
         let order: BinanceFuturesOrder = serde_json::from_str(json).unwrap();
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, false, ts_init)
@@ -2369,7 +2580,7 @@ mod tests {
             2,
             3,
             false,
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         );
 
         assert_eq!(
@@ -2385,7 +2596,7 @@ mod tests {
         let order = order_with_price(price);
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, false, ts_init)
@@ -2400,10 +2611,10 @@ mod tests {
         order.status = BinanceOrderStatus::Filled;
         order.executed_qty = "0.001".to_string();
         order.cum_quote = "50.00".to_string();
-        order.avg_price = Some("50000.00".to_string());
+        order.avg_price = Some("50000.005".to_string());
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, false, ts_init)
@@ -2412,17 +2623,17 @@ mod tests {
         assert_eq!(report.price, None);
         assert_eq!(
             report.avg_px,
-            Some(Decimal::from_str_exact("50000.00").unwrap())
+            Some(Decimal::from_str_exact("50000.005").unwrap())
         );
     }
 
     #[rstest]
     fn test_order_to_report_omits_avg_px_without_fills() {
         let mut order = order_with_price("0");
-        order.avg_price = Some("50000.00".to_string());
+        order.avg_price = Some("50000.005".to_string());
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, false, ts_init)
@@ -2438,7 +2649,7 @@ mod tests {
         order.avg_price = Some("not-a-number".to_string());
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let result = order.to_order_status_report(account_id, instrument_id, 2, 3, false, ts_init);
 
@@ -2460,20 +2671,22 @@ mod tests {
         algo.trigger_time = Some(1_625_474_305_000);
         algo.time_in_force = Some(BinanceTimeInForce::Gtd);
         algo.good_till_date = Some(1_700_000_601_000);
+        algo.update_time = Some(1_625_474_305_500);
 
         let mut actual = order_with_price("0");
-        actual.order_id = 987654321;
+        actual.order_id = 987_654_321;
         actual.orig_qty = "0.002".to_string();
         actual.executed_qty = "0.001".to_string();
         actual.avg_price = Some("50000.00".to_string());
         actual.status = BinanceOrderStatus::PartiallyFilled;
         actual.order_type = BinanceFuturesOrderType::Market;
         actual.side = BinanceSide::Sell;
+        actual.time = Some(1_625_474_305_000);
         actual.update_time = Some(1_625_474_306_000);
 
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let report = algo
             .to_order_status_report_with_actual(
                 &actual,
@@ -2507,6 +2720,10 @@ mod tests {
             report.ts_triggered,
             Some(UnixNanos::from_millis(1_625_474_305_000))
         );
+        assert_eq!(
+            report.ts_accepted,
+            UnixNanos::from_millis(1_625_474_304_765)
+        );
         assert_eq!(report.ts_last, UnixNanos::from_millis(1_625_474_306_000));
     }
 
@@ -2536,7 +2753,7 @@ mod tests {
         let order = algo_order_with_price(Some("50000.00"));
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, ts_init)
@@ -2551,7 +2768,7 @@ mod tests {
         let order: BinanceFuturesAlgoOrder = serde_json::from_str(&json).unwrap();
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, ts_init)
@@ -2570,7 +2787,7 @@ mod tests {
         order.avg_price = Some("not-a-number".to_string());
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, ts_init)
@@ -2585,7 +2802,7 @@ mod tests {
         let order = algo_order_with_price(Some("44000.00"));
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, ts_init)
@@ -2604,7 +2821,7 @@ mod tests {
         order.callback_rate = Some("0.25".to_string());
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, ts_init)
@@ -2627,7 +2844,7 @@ mod tests {
         let order = algo_order_with_price(price);
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, ts_init)
@@ -2641,7 +2858,7 @@ mod tests {
         let order = order_with_price("not-a-number");
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let result = order.to_order_status_report(account_id, instrument_id, 2, 3, false, ts_init);
 
@@ -2655,7 +2872,7 @@ mod tests {
         order.trigger_price = Some("not-a-number".to_string());
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let result = order.to_order_status_report(account_id, instrument_id, 2, 3, ts_init);
 
@@ -2670,7 +2887,7 @@ mod tests {
         order.trigger_price = None;
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let result = order.to_order_status_report(account_id, instrument_id, 2, 3, ts_init);
 
@@ -2687,7 +2904,7 @@ mod tests {
         order.callback_rate = Some("not-a-number".to_string());
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let result = order.to_order_status_report(account_id, instrument_id, 2, 3, ts_init);
 
@@ -2700,7 +2917,7 @@ mod tests {
         let order = algo_order_with_price(Some("not-a-number"));
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let result = order.to_order_status_report(account_id, instrument_id, 2, 3, ts_init);
 
@@ -2715,7 +2932,7 @@ mod tests {
         order.good_till_date = Some(1_700_000_601_000);
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, false, ts_init)
@@ -2729,13 +2946,49 @@ mod tests {
     }
 
     #[rstest]
+    fn test_algo_order_to_report_accepts_position_linked_gtc() {
+        let json = load_fixture_string("futures/http_json/algo_order_response.json");
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value["timeInForce"] = "GTE_GTC".into();
+        value["algoStatus"] = "CANCELED".into();
+        value["quantity"] = "0.000".into();
+        value["actualOrderId"] = "".into();
+        value["actualQty"] = "0.000".into();
+        value["closePosition"] = true.into();
+        value["reduceOnly"] = true.into();
+        let order: BinanceFuturesAlgoOrder = serde_json::from_value(value).unwrap();
+
+        let report = order
+            .to_order_status_report(
+                AccountId::from("BINANCE-FUTURES-001"),
+                InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+                2,
+                3,
+                UnixNanos::from(1_000_000_000_u64),
+            )
+            .unwrap();
+
+        assert_eq!(
+            serde_json::to_string(&order.time_in_force).unwrap(),
+            "\"GTE_GTC\""
+        );
+        assert_eq!(report.time_in_force, TimeInForce::Gtc);
+        assert_eq!(report.order_type, OrderType::StopMarket);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.venue_order_id, VenueOrderId::from("123456789"));
+        assert_eq!(report.quantity, Quantity::from("0.000"));
+        assert_eq!(report.filled_qty, Quantity::from("0.000"));
+        assert_eq!(report.expire_time, None);
+    }
+
+    #[rstest]
     fn test_algo_order_to_report_preserves_good_till_date() {
         let mut order = algo_order_with_price(Some("50000.00"));
         order.time_in_force = Some(BinanceTimeInForce::Gtd);
         order.good_till_date = Some(1_700_000_601_000);
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, ts_init)
@@ -2751,7 +3004,7 @@ mod tests {
     fn order_with_price(price: &str) -> BinanceFuturesOrder {
         BinanceFuturesOrder {
             symbol: Ustr::from("BTCUSDT"),
-            order_id: 12345678,
+            order_id: 12_345_678,
             client_order_id: "external-order".to_string(),
             orig_qty: "0.001".to_string(),
             executed_qty: "0.000".to_string(),
@@ -2775,6 +3028,7 @@ mod tests {
             good_till_date: Some(0),
             price_match: Some(BinancePriceMatch::None),
             self_trade_prevention_mode: Some(BinanceSelfTradePreventionMode::None),
+            time: Some(1_625_474_304_000),
             update_time: Some(1_625_474_304_765),
             working_type_id: None,
         }
@@ -2782,7 +3036,7 @@ mod tests {
 
     fn algo_order_with_price(price: Option<&str>) -> BinanceFuturesAlgoOrder {
         BinanceFuturesAlgoOrder {
-            algo_id: 123456789,
+            algo_id: 123_456_789,
             client_algo_id: "x-aHRE4BCj-Rmy-algo-order-1".to_string(),
             algo_type: BinanceAlgoType::Conditional,
             order_type: BinanceFuturesOrderType::TakeProfit,
@@ -2836,7 +3090,7 @@ mod tests {
             2,
             3,
             Currency::USDT(),
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         );
 
         let error = result.unwrap_err().to_string();
@@ -2866,7 +3120,7 @@ mod tests {
         let order: BinanceFuturesAlgoOrder = serde_json::from_str(json).unwrap();
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, ts_init)
@@ -2888,7 +3142,7 @@ mod tests {
             InstrumentId::from("BTCUSDT-PERP.BINANCE"),
             2,
             3,
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         );
 
         assert_eq!(
@@ -2906,7 +3160,7 @@ mod tests {
         #[case] expected_venue_order_id: &str,
     ) {
         let order = BinanceFuturesAlgoOrder {
-            algo_id: 123456789,
+            algo_id: 123_456_789,
             client_algo_id: "x-aHRE4BCj-Rmy-algo-order-1".to_string(),
             algo_type: BinanceAlgoType::Conditional,
             order_type: BinanceFuturesOrderType::StopMarket,
@@ -2934,7 +3188,7 @@ mod tests {
         };
         let account_id = AccountId::from("BINANCE-FUTURES-001");
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let report = order
             .to_order_status_report(account_id, instrument_id, 2, 3, ts_init)

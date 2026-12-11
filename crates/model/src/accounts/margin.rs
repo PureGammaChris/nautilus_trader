@@ -26,8 +26,11 @@
 //!
 //! - **Other instruments**: Only realize PnL on position reduction (fill side opposite to
 //!   entry). Use the minimum of fill and position quantity to avoid double-counting.
+//! - **Futures-style options**: Collect fees on the fill and settle price changes at clearing
+//!   prices in simulation.
 
 use std::{
+    collections::BTreeMap,
     fmt::Display,
     hash::{Hash, Hasher},
     ops::{Deref, DerefMut},
@@ -35,7 +38,11 @@ use std::{
 
 use ahash::AHashMap;
 use indexmap::IndexMap;
-use nautilus_core::correctness::{CorrectnessResultExt, FAILED, check_positive_decimal};
+use nautilus_core::{
+    UUID4,
+    correctness::{CorrectnessResult, CorrectnessResultExt, FAILED, check_positive_decimal},
+};
+use ruint::aliases::U512;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -43,21 +50,24 @@ use crate::{
     accounts::{
         Account,
         base::BaseAccount,
+        fill_position_pnl,
         margin_model::{MarginModel, MarginModelHandle},
     },
-    enums::{AccountType, InstrumentClass, OrderSide},
+    data::InstrumentClose,
+    enums::{AccountType, InstrumentCloseType, OptionPremiumStyle, OrderSide},
     events::{AccountState, OrderFilled},
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
-    position::Position,
+    position::{Position, amount, decimal_quotient, notional, rounded_quotient},
     types::{
         AccountBalance, Currency, MarginBalance, Money, Price, Quantity,
+        fixed::FIXED_PRECISION,
         money::{MONEY_RAW_MAX, MONEY_RAW_MIN, MoneyRaw},
     },
 };
 
 /// Represents a margin account that can hold leveraged positions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -82,6 +92,8 @@ pub struct MarginAccount {
     pub default_leverage: Decimal,
     #[serde(skip, default = "MarginModelHandle::default")]
     margin_model: MarginModelHandle,
+    #[serde(skip)]
+    option_variations: Option<BTreeMap<InstrumentId, OptionVariation>>,
 }
 
 impl MarginAccount {
@@ -97,6 +109,7 @@ impl MarginAccount {
             account_margins,
             default_leverage: Decimal::ONE,
             margin_model: MarginModelHandle::default(),
+            option_variations: None,
         }
     }
 
@@ -109,7 +122,202 @@ impl MarginAccount {
             account_margins: self.account_margins.clone(),
             default_leverage: self.default_leverage,
             margin_model: self.margin_model.clone(),
+            option_variations: self.option_variations.clone(),
         }
+    }
+
+    /// Returns the clearing balances of futures-style options by instrument.
+    pub fn option_variations(&self) -> impl Iterator<Item = (InstrumentId, &OptionVariation)> {
+        self.option_variations
+            .iter()
+            .flatten()
+            .map(|(id, variation)| (*id, variation))
+    }
+
+    /// Returns the unsettled clearing balance recorded for an option.
+    #[must_use]
+    pub fn option_variation(&self, instrument_id: &InstrumentId) -> Option<&OptionVariation> {
+        self.option_variations.as_ref()?.get(instrument_id)
+    }
+
+    /// Initializes an empty ledger for a simulator that posts option clearing prices.
+    pub fn initialize_option_variations(&mut self) {
+        self.option_variations = Some(BTreeMap::new());
+    }
+
+    /// Records a futures-style option trade in the current clearing cycle.
+    ///
+    /// # Errors
+    /// Returns an error if currencies are incompatible, the ledger is unavailable,
+    /// the price is invalid, or the clearing value or quantity exceeds supported bounds.
+    pub fn record_option_variation_fill(
+        &mut self,
+        instrument: &InstrumentAny,
+        fill: &OrderFilled,
+    ) -> anyhow::Result<()> {
+        let instrument_id = instrument.id();
+        let currency = instrument.settlement_currency();
+        anyhow::ensure!(
+            fill.currency == currency
+                && instrument.quote_currency() == currency
+                && instrument.cost_currency() == currency,
+            "An explicit conversion is required for futures-style option {instrument_id} in {currency}"
+        );
+
+        let variations = self.option_variations.as_mut().ok_or_else(|| {
+            anyhow::anyhow!("Option variation is unavailable for {instrument_id}")
+        })?;
+
+        let mut variation = variations.get(&instrument_id).copied().unwrap_or_default();
+
+        let quantity = match fill.order_side {
+            OrderSide::Buy => fill.last_qty.as_decimal(),
+            OrderSide::Sell => -fill.last_qty.as_decimal(),
+        };
+
+        let value = option_clearing_value(instrument, fill.last_px, quantity)?;
+        variation.quantity = variation.quantity.checked_add(quantity).ok_or_else(|| {
+            anyhow::anyhow!("Option clearing quantity overflow for {instrument_id}")
+        })?;
+
+        variation.basis = variation
+            .basis
+            .checked_add(value)
+            .ok_or_else(|| anyhow::anyhow!("Option clearing basis overflow for {instrument_id}"))?;
+        variations.insert(instrument_id, variation);
+        Ok(())
+    }
+
+    /// Posts an official clearing price, returning the applied account event if cash moved.
+    ///
+    /// # Errors
+    /// Returns an error if the close is invalid, out of order, or conflicts with a prior close.
+    /// Also returns an error if the ledger or a required balance is unavailable, the amount exceeds
+    /// supported precision, or the net quantity is nonzero at final settlement.
+    pub fn settle_option_variation(
+        &mut self,
+        instrument: &InstrumentAny,
+        close: InstrumentClose,
+    ) -> anyhow::Result<Option<AccountState>> {
+        let instrument_id = instrument.id();
+        anyhow::ensure!(
+            close.instrument_id == instrument_id
+                && matches!(
+                    close.close_type,
+                    InstrumentCloseType::Settlement | InstrumentCloseType::ContractExpired
+                ),
+            "Invalid option clearing event for {instrument_id}"
+        );
+
+        if self.option_settlement_is_duplicate(close)? {
+            return Ok(None);
+        }
+
+        let variations = self.option_variations.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("Option variation is unavailable for {instrument_id}")
+        })?;
+
+        let mut variation = variations.get(&instrument_id).copied().unwrap_or_default();
+
+        if close.close_type == InstrumentCloseType::ContractExpired {
+            anyhow::ensure!(
+                variation.quantity.is_zero(),
+                "Cannot clear final option variation for {instrument_id} with an open quantity"
+            );
+        }
+
+        let cash = variation.pending_cash(instrument, close.close_price)?;
+        let basis = variation
+            .basis
+            .checked_add(cash.as_decimal())
+            .ok_or_else(|| anyhow::anyhow!("Option clearing basis overflow for {instrument_id}"))?;
+
+        let event = if cash.is_zero() {
+            None
+        } else {
+            let currency = cash.currency;
+
+            let total = self
+                .balances
+                .get(&currency)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("No {currency} balance for option clearing of {instrument_id}")
+                })?
+                .total;
+
+            let total = total.checked_add(cash).ok_or_else(|| {
+                anyhow::anyhow!("Option clearing balance overflow for {instrument_id}")
+            })?;
+
+            let balance = self.balance_locking_margins(total);
+            let margins = self
+                .margins
+                .values()
+                .chain(self.account_margins.values())
+                .copied()
+                .collect();
+
+            let event = AccountState::new(
+                self.id,
+                self.account_type,
+                vec![balance],
+                margins,
+                true,
+                UUID4::new(),
+                close.ts_event,
+                close.ts_init,
+                self.base_currency,
+            );
+
+            self.apply(event.clone())?;
+            Some(event)
+        };
+
+        variation.basis = basis;
+        variation.last_settlement = Some(close);
+        if let Some(variations) = &mut self.option_variations {
+            if close.close_type == InstrumentCloseType::ContractExpired {
+                variations.remove(&instrument_id);
+            } else {
+                variations.insert(instrument_id, variation);
+            }
+        }
+
+        Ok(event)
+    }
+
+    /// Checks whether the listing account or a position owner already processed this close.
+    ///
+    /// # Errors
+    /// Returns an error if the close has a sentinel price, conflicts with a prior close, or
+    /// arrives out of order.
+    pub fn option_settlement_is_duplicate(&self, close: InstrumentClose) -> anyhow::Result<bool> {
+        let instrument_id = close.instrument_id;
+        anyhow::ensure!(
+            !close.close_price.is_sentinel(),
+            "Invalid option clearing price for {instrument_id}"
+        );
+
+        let prior = self
+            .option_variation(&instrument_id)
+            .and_then(|variation| variation.last_settlement);
+
+        let Some(prior) = prior else {
+            return Ok(false);
+        };
+
+        let duplicate = (prior.close_type, prior.ts_event) == (close.close_type, close.ts_event);
+        anyhow::ensure!(
+            !duplicate || prior.close_price == close.close_price,
+            "Conflicting option clearing prices for {instrument_id} at {}",
+            close.ts_event
+        );
+        anyhow::ensure!(
+            prior.ts_event <= close.ts_event,
+            "Out-of-order option clearing price for {instrument_id} at {}",
+            close.ts_event
+        );
+        Ok(duplicate)
     }
 
     pub fn set_margin_model(&mut self, model: MarginModelHandle) {
@@ -125,20 +333,46 @@ impl MarginAccount {
     ///
     /// # Panics
     ///
-    /// Panics if `leverage` is not positive.
+    /// Panics if `leverage` is not positive. See [`Self::try_set_default_leverage`].
     pub fn set_default_leverage(&mut self, leverage: Decimal) {
-        check_positive_decimal(leverage, "leverage").expect_display(FAILED);
+        self.try_set_default_leverage(leverage)
+            .expect_display(FAILED);
+    }
+
+    /// Sets the default leverage for the account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `leverage` is not positive, leaving the account unchanged.
+    pub fn try_set_default_leverage(&mut self, leverage: Decimal) -> CorrectnessResult<()> {
+        check_positive_decimal(leverage, "leverage")?;
         self.default_leverage = leverage;
+        Ok(())
     }
 
     /// Sets the leverage for a specific instrument.
     ///
     /// # Panics
     ///
-    /// Panics if `leverage` is not positive.
+    /// Panics if `leverage` is not positive. See [`Self::try_set_leverage`].
     pub fn set_leverage(&mut self, instrument_id: InstrumentId, leverage: Decimal) {
-        check_positive_decimal(leverage, "leverage").expect_display(FAILED);
+        self.try_set_leverage(instrument_id, leverage)
+            .expect_display(FAILED);
+    }
+
+    /// Sets the leverage for a specific instrument.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `leverage` is not positive, leaving the account unchanged.
+    pub fn try_set_leverage(
+        &mut self,
+        instrument_id: InstrumentId,
+        leverage: Decimal,
+    ) -> CorrectnessResult<()> {
+        check_positive_decimal(leverage, "leverage")?;
         self.leverages.insert(instrument_id, leverage);
+        Ok(())
     }
 
     #[must_use]
@@ -255,6 +489,7 @@ impl MarginAccount {
                 let zero = Money::zero(amount.currency);
                 MarginBalance::new(zero, zero, Some(instrument_id))
             });
+
         component.set(&mut margin_balance, amount);
         self.margins.insert(instrument_id, margin_balance);
 
@@ -341,7 +576,7 @@ impl MarginAccount {
     }
 
     /// Returns every margin balance reserved in `currency`, per-instrument entries first.
-    fn margins_in(&self, currency: Currency) -> impl Iterator<Item = &MarginBalance> {
+    pub fn margins_in(&self, currency: Currency) -> impl Iterator<Item = &MarginBalance> {
         self.margins
             .values()
             .chain(self.account_margins.values())
@@ -363,6 +598,7 @@ impl MarginAccount {
                     .insert(margin_balance.currency, margin_balance);
             }
         }
+
         self.recalculate_balance(margin_balance.currency);
     }
 
@@ -444,6 +680,16 @@ impl MarginAccount {
             return;
         };
 
+        let new_balance = self.balance_locking_margins(current_balance.total);
+        self.balances.insert(currency, new_balance);
+    }
+
+    /// Returns a balance of `total` that locks the margins reserved in its currency, capped at
+    /// the total so the free balance is never negative while the total is positive.
+    #[must_use]
+    pub fn balance_locking_margins(&self, total: Money) -> AccountBalance {
+        let currency = total.currency;
+
         // An untotalable margin set is venue-reported data, not a local invariant, so the
         // balance degrades to fully reserved rather than taking the trading node down.
         let total_margin_raw = self
@@ -467,14 +713,13 @@ impl MarginAccount {
         // This can occur transiently when venue and client state are out of sync.
         // Locked margin must never be negative (even if total balance is negative).
         let mut total_margin = Money::from_raw(total_margin, currency);
-        if total_margin > current_balance.total {
-            total_margin = current_balance.total.max(Money::zero(currency));
+        if total_margin > total {
+            total_margin = total.max(Money::zero(currency));
         }
 
-        let total_free = current_balance.total - total_margin;
+        let total_free = total - total_margin;
 
-        let new_balance = AccountBalance::new(current_balance.total, total_margin, total_free);
-        self.balances.insert(currency, new_balance);
+        AccountBalance::new(total, total_margin, total_free)
     }
 }
 
@@ -573,6 +818,7 @@ impl Account for MarginAccount {
             self.margins = per_instrument;
             self.account_margins = per_currency;
         }
+
         Ok(())
     }
 
@@ -593,45 +839,169 @@ impl Account for MarginAccount {
         fill: &OrderFilled,
         position: Option<Position>,
     ) -> anyhow::Result<Vec<Money>> {
+        fill.commission.map(amount).transpose()?;
+        let net_pnl = fill_position_pnl(instrument, fill, position.as_ref())?;
+        if instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle) {
+            anyhow::ensure!(
+                self.option_variations.is_some(),
+                "Cannot account for {} without option variation settlement",
+                instrument.id()
+            );
+            return Ok(Vec::new());
+        }
+
+        let reduces = position.as_ref().is_some_and(|position| {
+            position.quantity.is_positive() && position.entry != fill.order_side
+        });
+
         let mut pnls: Vec<Money> = Vec::new();
 
         // For premium-based instruments, realize the notional value as a cash flow on every fill
-        let instrument_class = instrument.instrument_class();
+        if instrument.instrument_class().is_premium_based() {
+            let currency = if instrument.is_inverse() {
+                instrument
+                    .base_currency()
+                    .ok_or_else(|| anyhow::anyhow!("inverse instrument has no base currency"))?
+            } else {
+                instrument.cost_currency()
+            };
 
-        if matches!(
-            instrument_class,
-            InstrumentClass::Option
-                | InstrumentClass::OptionSpread
-                | InstrumentClass::BinaryOption
-                | InstrumentClass::Warrant
-        ) {
-            let notional =
-                instrument.try_calculate_notional_value(fill.last_qty, fill.last_px, None)?;
+            let notional = notional(
+                fill.last_qty,
+                fill.last_px,
+                instrument.multiplier(),
+                instrument
+                    .instrument_class()
+                    .divides_notional_by_price(instrument.is_inverse()),
+                currency,
+            )?;
+
             let pnl = if fill.order_side == OrderSide::Buy {
                 -notional
             } else {
                 notional
             };
+
             pnls.push(pnl);
             return Ok(pnls);
         }
 
-        // For other instruments, only realize PnL on position reduction
-        if let Some(ref pos) = position
-            && pos.quantity.is_positive()
-            && pos.entry != fill.order_side
-        {
-            // Calculate and add PnL using the minimum of fill quantity and position quantity
-            // to avoid double-limiting that occurs in position.calculate_pnl()
-            let mut pnl_quantity = fill.last_qty.min(pos.quantity);
-            pnl_quantity.precision = fill.last_qty.precision;
-            let pnl =
-                pos.try_calculate_pnl(pos.avg_px_open, fill.last_px.as_f64(), pnl_quantity)?;
-            pnls.push(pnl);
+        if let Some(net_pnl) = net_pnl {
+            // Portfolio deducts commission separately, after the commission-inclusive projection
+            let pnl = match fill
+                .commission
+                .filter(|fee| fee.currency == net_pnl.currency)
+            {
+                Some(fee) => net_pnl
+                    .checked_add(fee)
+                    .ok_or_else(|| anyhow::anyhow!("position gross PnL increment overflow"))?,
+                None => net_pnl,
+            };
+
+            if reduces || !pnl.is_zero() {
+                pnls.push(pnl);
+            }
         }
 
         Ok(pnls)
     }
+}
+
+/// The unsettled quantity and marked cost of a futures-style option.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OptionVariation {
+    quantity: Decimal,
+    basis: Decimal,
+    last_settlement: Option<InstrumentClose>,
+}
+
+impl OptionVariation {
+    /// Returns the signed net quantity carried into the next clearing cycle.
+    #[must_use]
+    pub const fn quantity(&self) -> Decimal {
+        self.quantity
+    }
+
+    /// Values pending variation at the supplied prices for the open positions.
+    ///
+    /// Returns `None` if a position has no price. A flat ledger still contributes unsettled cash.
+    ///
+    /// # Errors
+    /// Returns an error if the marked value or pending variation exceeds the supported precision.
+    pub fn pending_equity<'a>(
+        &self,
+        instrument: &InstrumentAny,
+        positions: impl IntoIterator<Item = &'a Position>,
+        mut price: impl FnMut(&Position) -> Option<Price>,
+    ) -> anyhow::Result<Option<Money>> {
+        let mut value = Decimal::ZERO;
+
+        for position in positions {
+            let Some(price) = price(position) else {
+                return Ok(None);
+            };
+
+            let position_value = option_clearing_value(instrument, price, position.signed_qty)?;
+            value = value
+                .checked_add(position_value)
+                .ok_or_else(|| anyhow::anyhow!("Option equity overflow for {}", instrument.id()))?;
+        }
+
+        self.cash_at_value(instrument, value).map(Some)
+    }
+
+    fn pending_cash(&self, instrument: &InstrumentAny, price: Price) -> anyhow::Result<Money> {
+        let value = option_clearing_value(instrument, price, self.quantity)?;
+        self.cash_at_value(instrument, value)
+    }
+
+    fn cash_at_value(&self, instrument: &InstrumentAny, value: Decimal) -> anyhow::Result<Money> {
+        let amount = value
+            .checked_sub(self.basis)
+            .ok_or_else(|| anyhow::anyhow!("Option variation overflow for {}", instrument.id()))?;
+        Ok(Money::from_decimal_native(
+            amount,
+            instrument.settlement_currency(),
+        )?)
+    }
+}
+
+fn option_clearing_value(
+    instrument: &InstrumentAny,
+    price: Price,
+    quantity: Decimal,
+) -> anyhow::Result<Decimal> {
+    let overflow = || anyhow::anyhow!("Option clearing value overflow for {}", instrument.id());
+    anyhow::ensure!(
+        !price.is_sentinel() && (price.raw() >= 0 || instrument.allows_negative_price()),
+        "Invalid option clearing price for {}",
+        instrument.id()
+    );
+    let multiplier = instrument.multiplier();
+    let price_scale = u32::from(price.precision.max(FIXED_PRECISION));
+    let multiplier_scale = u32::from(multiplier.precision.max(FIXED_PRECISION));
+    let currency_scale = u32::from(instrument.settlement_currency().precision);
+    let excess = (price_scale + multiplier_scale)
+        .checked_sub(currency_scale)
+        .ok_or_else(overflow)?;
+    let product = U512::from(price.raw().unsigned_abs()) * U512::from(multiplier.raw());
+    let ten = U512::from(10_u8);
+    let divisor = ten.checked_pow(U512::from(excess)).ok_or_else(overflow)?;
+    let unit = rounded_quotient(product, divisor);
+    let value = unit * U512::from(quantity.mantissa().unsigned_abs());
+    let negative = (price.raw() < 0) ^ quantity.is_sign_negative();
+    let scale = currency_scale + quantity.scale();
+    let result_scale = scale.min(Decimal::MAX_SCALE);
+    let mut divisor = ten.pow(U512::from(scale - result_scale));
+    for scale in (0..=result_scale).rev() {
+        if let Some(value) = decimal_quotient(value, divisor, scale, negative) {
+            return Ok(value);
+        }
+
+        divisor *= ten;
+    }
+
+    Err(overflow())
 }
 
 impl PartialEq for MarginAccount {
@@ -665,10 +1035,12 @@ impl Hash for MarginAccount {
 
 #[cfg(test)]
 mod tests {
+    use ahash::AHashMap;
     use indexmap::IndexMap;
     use nautilus_core::UnixNanos;
     use rstest::rstest;
     use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
 
     use crate::{
         accounts::{
@@ -676,14 +1048,19 @@ mod tests {
             margin_model::{MarginModel, MarginModelHandle},
             stubs::*,
         },
-        enums::{AccountType, OrderSide, OrderType},
+        data::InstrumentClose,
+        enums::{
+            AccountType, InstrumentCloseType, LiquiditySide, OptionPremiumStyle, OrderSide,
+            OrderType,
+        },
         events::{AccountState, account::stubs::*, order::spec::OrderFilledSpec},
+        fees::{MakerTakerFeeRates, MakerTakerFeeSchedule},
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId,
             stubs::{uuid4, *},
         },
         instruments::{
-            CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny,
+            CryptoOption, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny, OptionContract,
             stubs::{binary_option, option_contract_appl, *},
         },
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -815,6 +1192,36 @@ mod tests {
         assert_eq!(
             margin_account.get_leverage(&instrument_id_aud_usd_sim),
             Decimal::from(10)
+        );
+    }
+
+    #[rstest]
+    #[case(dec!(0))]
+    #[case(dec!(-2.5))]
+    fn test_try_leverage_setters_reject_non_positive_without_mutation(
+        mut margin_account: MarginAccount,
+        instrument_id_aud_usd_sim: InstrumentId,
+        #[case] leverage: Decimal,
+    ) {
+        margin_account
+            .try_set_leverage(instrument_id_aud_usd_sim, dec!(10))
+            .unwrap();
+        margin_account.try_set_default_leverage(dec!(5)).unwrap();
+
+        let default_error = margin_account
+            .try_set_default_leverage(leverage)
+            .unwrap_err();
+        let instrument_error = margin_account
+            .try_set_leverage(instrument_id_aud_usd_sim, leverage)
+            .unwrap_err();
+
+        let expected = format!("invalid Decimal for 'leverage' not positive, was {leverage}");
+        assert_eq!(default_error.to_string(), expected);
+        assert_eq!(instrument_error.to_string(), expected);
+        assert_eq!(margin_account.default_leverage, dec!(5));
+        assert_eq!(
+            margin_account.leverages,
+            AHashMap::from([(instrument_id_aud_usd_sim, dec!(10))])
         );
     }
 
@@ -1025,6 +1432,7 @@ mod tests {
             .instrument_id
             .expect("stub margin balance carries a concrete instrument_id");
         let new_instrument_id = InstrumentId::from("USDJPY.SIM");
+
         let event = AccountState::new(
             margin_account_state.account_id,
             AccountType::Margin,
@@ -1055,11 +1463,67 @@ mod tests {
     }
 
     #[rstest]
+    fn test_account_type_predicates(margin_account: MarginAccount) {
+        assert!(!margin_account.is_cash_account());
+        assert!(margin_account.is_margin_account());
+        assert!(!Account::is_cash_account(&margin_account));
+        assert!(Account::is_margin_account(&margin_account));
+    }
+
+    #[rstest]
+    fn test_equality_compares_account_ids(margin_account_state: AccountState) {
+        let account = MarginAccount::new(margin_account_state.clone(), true);
+        let same = MarginAccount::new(margin_account_state.clone(), true);
+        let mut other_state = margin_account_state;
+        other_state.account_id = AccountId::from("OTHER-001");
+        let other = MarginAccount::new(other_state, true);
+
+        assert_eq!(account, same);
+        assert_ne!(account, other);
+    }
+
+    #[rstest]
+    fn test_apply_routes_account_margins_when_event_has_no_balances(
+        mut margin_account: MarginAccount,
+        margin_account_state: AccountState,
+    ) {
+        let usd = Currency::USD();
+
+        let event = AccountState::new(
+            margin_account_state.account_id,
+            AccountType::Margin,
+            vec![],
+            vec![MarginBalance::new(
+                Money::from("12500 USD"),
+                Money::from("25000 USD"),
+                None,
+            )],
+            true,
+            uuid4(),
+            1.into(),
+            1.into(),
+            margin_account_state.base_currency,
+        );
+
+        margin_account.apply(event).unwrap();
+
+        assert_eq!(
+            margin_account.account_initial_margins(),
+            IndexMap::from([(usd, Money::from("12500 USD"))])
+        );
+        assert_eq!(
+            margin_account.account_maintenance_margins(),
+            IndexMap::from([(usd, Money::from("25000 USD"))])
+        );
+    }
+
+    #[rstest]
     fn test_apply_routes_account_margins_by_currency(
         mut margin_account: MarginAccount,
         margin_account_state: AccountState,
     ) {
         let usd = Currency::USD();
+
         let event = AccountState::new(
             margin_account_state.account_id,
             AccountType::Margin,
@@ -1193,11 +1657,11 @@ mod tests {
     #[rstest]
     fn test_calculate_margin_init_with_no_leverage_for_inverse(
         margin_account: MarginAccount,
-        xbtusd_bitmex: CryptoPerpetual,
+        btcusd_bybit: CryptoPerpetual,
     ) {
         let result_use_quote_inverse_true = margin_account
             .calculate_initial_margin(
-                &xbtusd_bitmex,
+                &btcusd_bybit,
                 Quantity::from(100_000),
                 Price::from("11493.60"),
                 Some(false),
@@ -1206,7 +1670,7 @@ mod tests {
         assert_eq!(result_use_quote_inverse_true, Money::from("0.08700494 BTC"));
         let result_use_quote_inverse_false = margin_account
             .calculate_initial_margin(
-                &xbtusd_bitmex,
+                &btcusd_bybit,
                 Quantity::from(100_000),
                 Price::from("11493.60"),
                 Some(true),
@@ -1218,11 +1682,11 @@ mod tests {
     #[rstest]
     fn test_calculate_margin_maintenance_with_no_leverage(
         margin_account: MarginAccount,
-        xbtusd_bitmex: CryptoPerpetual,
+        btcusd_bybit: CryptoPerpetual,
     ) {
         let result = margin_account
             .calculate_maintenance_margin(
-                &xbtusd_bitmex,
+                &btcusd_bybit,
                 Quantity::from(100_000),
                 Price::from("11493.60"),
                 None,
@@ -1251,12 +1715,12 @@ mod tests {
     #[rstest]
     fn test_calculate_margin_maintenance_with_leverage_inverse_instrument(
         mut margin_account: MarginAccount,
-        xbtusd_bitmex: CryptoPerpetual,
+        btcusd_bybit: CryptoPerpetual,
     ) {
         margin_account.set_default_leverage(Decimal::from(10));
         let result = margin_account
             .calculate_maintenance_margin(
-                &xbtusd_bitmex,
+                &btcusd_bybit,
                 Quantity::from(100_000),
                 Price::from("100000.00"),
                 None,
@@ -1397,6 +1861,100 @@ mod tests {
     }
 
     #[rstest]
+    #[case(OrderSide::Buy, "0.1234", OrderSide::Sell, "0.1235")]
+    #[case(OrderSide::Sell, "0.1235", OrderSide::Buy, "0.1234")]
+    fn test_calculate_pnls_preserves_micro_profit(
+        margin_account: MarginAccount,
+        #[case] opening_side: OrderSide,
+        #[case] opening_px: &str,
+        #[case] closing_side: OrderSide,
+        #[case] closing_px: &str,
+    ) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let opening = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(PositionId::from("P-MICRO"))
+            .order_side(opening_side)
+            .last_qty(Quantity::from("0.01"))
+            .last_px(Price::from(opening_px))
+            .commission(Money::zero(Currency::USD()))
+            .build();
+        let mut position = Position::new(&instrument, opening);
+        let closing = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(position.id)
+            .trade_id(TradeId::from("T-CLOSE-MICRO"))
+            .order_side(closing_side)
+            .last_qty(Quantity::from("0.01"))
+            .last_px(Price::from(closing_px))
+            .commission(Money::zero(Currency::USD()))
+            .build();
+
+        let pnls = margin_account
+            .calculate_pnls(&instrument, &closing, Some(position.clone()))
+            .unwrap();
+        position.try_apply(&closing).unwrap();
+        let expected = Money::from_decimal_exact(dec!(0.000001), Currency::USD()).unwrap();
+
+        assert_eq!(pnls, vec![expected]);
+        assert_eq!(position.realized_pnl, Some(expected));
+    }
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn test_calculate_pnls_rejects_opening_product_underflow(margin_account: MarginAccount) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .last_qty(Quantity::from("0.0000000000000001"))
+            .last_px(Price::from("0.0000000000000001"))
+            .commission(Money::from("1 USD"))
+            .build();
+
+        let result = margin_account.calculate_pnls(&instrument, &fill, None);
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "position proportional arithmetic underflow"
+        );
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case::precision_16("50001.0000000000000000")]
+    #[case::precision_17("50001.00000000000000000")]
+    #[case::precision_18("50001.000000000000000000")]
+    fn test_calculate_pnls_preserves_high_precision_reducing_price(
+        margin_account: MarginAccount,
+        #[case] last_px: &str,
+    ) {
+        let btcusdt = currency_pair_btcusdt();
+        let instrument = InstrumentAny::CurrencyPair(btcusdt.clone());
+        let fill_open = OrderFilledSpec::builder()
+            .instrument_id(btcusdt.id)
+            .trade_id(TradeId::from("T-1"))
+            .last_qty(Quantity::from("1.000000"))
+            .last_px(Price::from("50000.00"))
+            .currency(btcusdt.quote_currency)
+            .position_id(PositionId::from("P-1"))
+            .build();
+        let position = Position::new(&instrument, fill_open);
+        let fill_close = OrderFilledSpec::builder()
+            .instrument_id(btcusdt.id)
+            .trade_id(TradeId::from("T-2"))
+            .order_side(OrderSide::Sell)
+            .last_qty(Quantity::from("2.000000000000000001"))
+            .last_px(Price::from(last_px))
+            .currency(btcusdt.quote_currency)
+            .position_id(PositionId::from("P-1"))
+            .build();
+
+        let result = margin_account.calculate_pnls(&instrument, &fill_close, Some(position));
+
+        assert_eq!(result.unwrap(), vec![Money::from("1 USDT")]);
+    }
+
+    #[rstest]
     fn test_margin_accessor(
         mut margin_account: MarginAccount,
         instrument_id_aud_usd_sim: InstrumentId,
@@ -1423,6 +1981,7 @@ mod tests {
         instrument_id_aud_usd_sim: InstrumentId,
     ) {
         let usd = Currency::USD();
+
         let margin_balance = MarginBalance::new(
             Money::from("1000 USD"),
             Money::from("500 USD"),
@@ -1532,6 +2091,7 @@ mod tests {
             0.into(),
             None,
         );
+
         MarginAccount::new(state, true)
     }
 
@@ -1848,6 +2408,242 @@ mod tests {
     }
 
     #[rstest]
+    #[case(OrderSide::Buy, "-0.002 BTC")]
+    #[case(OrderSide::Sell, "0.002 BTC")]
+    fn test_calculate_pnls_for_inverse_option_realizes_premium_in_base(
+        margin_account: MarginAccount,
+        mut crypto_option_btc_deribit: CryptoOption,
+        #[case] side: OrderSide,
+        #[case] expected: &str,
+    ) {
+        crypto_option_btc_deribit.is_inverse = true;
+        crypto_option_btc_deribit.multiplier = Quantity::from("0.01");
+        let option = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(option.id())
+            .side(side)
+            .quantity(Quantity::from("10.0"))
+            .build();
+        let fill = TestOrderEventStubs::filled(
+            &order,
+            &option,
+            None,
+            Some(PositionId::new("P-OPT-003")),
+            Some(Price::from("0.020")),
+            None,
+            None,
+            None,
+            None,
+            Some(AccountId::from("SIM-001")),
+        );
+
+        let pnls = margin_account
+            .calculate_pnls(&option, &fill.into(), None)
+            .unwrap();
+
+        assert_eq!(pnls, vec![Money::from(expected)]);
+    }
+
+    #[rstest]
+    fn test_option_variation_checks_money_bounds_after_scaling(
+        mut option_contract_appl: OptionContract,
+    ) {
+        option_contract_appl.multiplier = Quantity::from(10_000);
+        let instrument = option_contract_appl.into_any();
+        let value =
+            super::option_clearing_value(&instrument, Price::from("1000000.00"), dec!(0.000001));
+        assert_eq!(value.unwrap(), dec!(10_000));
+    }
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    #[case::below_half_cent("0.0999999999999998", dec!(1))]
+    #[case::above_half_cent("0.0999999999999999", dec!(2))]
+    fn test_option_variation_rounds_the_exact_contract_value(
+        mut option_contract_appl: OptionContract,
+        #[case] multiplier: &str,
+        #[case] expected: Decimal,
+    ) {
+        option_contract_appl.multiplier = Quantity::from(multiplier);
+        let instrument = option_contract_appl.into_any();
+        let value =
+            super::option_clearing_value(&instrument, Price::from("0.1500000000000003"), dec!(100));
+        assert_eq!(value.unwrap(), expected);
+    }
+
+    #[rstest]
+    fn test_option_variation_rejects_error_price_on_new_and_repeated_cycles(
+        mut margin_account: MarginAccount,
+        option_contract_appl: OptionContract,
+        #[values(1, 2)] ts_event: u64,
+    ) {
+        let instrument = option_contract_appl.into_any();
+        margin_account.initialize_option_variations();
+
+        let close = InstrumentClose::new(
+            instrument.id(),
+            Price::from("0.00"),
+            InstrumentCloseType::Settlement,
+            1.into(),
+            1.into(),
+        );
+
+        assert_eq!(
+            margin_account
+                .settle_option_variation(&instrument, close)
+                .unwrap(),
+            None
+        );
+
+        let invalid = InstrumentClose {
+            close_price: crate::types::price::ERROR_PRICE,
+            ts_event: ts_event.into(),
+            ts_init: 2.into(),
+            ..close
+        };
+
+        let error = margin_account
+            .settle_option_variation(&instrument, invalid)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid option clearing price for {}", instrument.id())
+        );
+    }
+
+    #[rstest]
+    #[case::whole("2", "5.00", "6.00", "7.00", dec!(2))]
+    #[case::fractional("0.1", "1.00", "1.04", "1.08", dec!(0.004))]
+    #[case::negative("2", "-1.00", "-0.50", "0.00", dec!(1))]
+    fn test_option_variation_clears_flat_ledger_and_ignores_retransmission(
+        mut margin_account: MarginAccount,
+        mut option_contract_appl: OptionContract,
+        #[case] qty: &str,
+        #[case] buy_price: &str,
+        #[case] mark_price: &str,
+        #[case] sell_price: &str,
+        #[case] first_variation: Decimal,
+    ) {
+        option_contract_appl.premium_style = Some(OptionPremiumStyle::FuturesStyle);
+        let option = option_contract_appl.into_any();
+        let currency = Currency::USD();
+        let original = margin_account.balance_total(Some(currency)).unwrap();
+        let first_total =
+            Money::from_decimal_exact(original.as_decimal() + first_variation, currency).unwrap();
+        let final_total =
+            Money::from_decimal_exact(original.as_decimal() + first_variation * dec!(2), currency)
+                .unwrap();
+        let qty = Quantity::from(qty);
+
+        margin_account.initialize_option_variations();
+        let buy = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(option.id())
+            .side(OrderSide::Buy)
+            .quantity(qty)
+            .build();
+        let fill = TestOrderEventStubs::filled(
+            &buy,
+            &option,
+            None,
+            None,
+            Some(Price::from(buy_price)),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        margin_account
+            .record_option_variation_fill(&option, &fill.into())
+            .unwrap();
+
+        let first = InstrumentClose::new(
+            option.id(),
+            Price::from(mark_price),
+            InstrumentCloseType::Settlement,
+            1.into(),
+            1.into(),
+        );
+
+        margin_account
+            .settle_option_variation(&option, first)
+            .unwrap()
+            .unwrap();
+
+        let sell = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(option.id())
+            .side(OrderSide::Sell)
+            .quantity(qty)
+            .build();
+        let fill = TestOrderEventStubs::filled(
+            &sell,
+            &option,
+            None,
+            None,
+            Some(Price::from(sell_price)),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        margin_account
+            .record_option_variation_fill(&option, &fill.into())
+            .unwrap();
+
+        let duplicate = InstrumentClose {
+            ts_init: 2.into(),
+            ..first
+        };
+
+        assert_eq!(
+            margin_account
+                .settle_option_variation(&option, duplicate)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            margin_account.balance_total(Some(currency)),
+            Some(first_total)
+        );
+
+        let conflict = InstrumentClose {
+            close_price: Price::from("8.00"),
+            ..duplicate
+        };
+
+        let e = margin_account
+            .settle_option_variation(&option, conflict)
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "Conflicting option clearing prices for {} at 1",
+                option.id()
+            )
+        );
+        assert_eq!(
+            margin_account.balance_total(Some(currency)),
+            Some(first_total)
+        );
+
+        let next = InstrumentClose {
+            ts_event: 2.into(),
+            ..conflict
+        };
+
+        let event = margin_account
+            .settle_option_variation(&option, next)
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.balances[0].total, final_total);
+        assert_eq!(
+            margin_account.balance_total(Some(currency)),
+            Some(final_total)
+        );
+    }
+
+    #[rstest]
     fn test_calculate_pnls_for_binary_option(margin_account: MarginAccount) {
         let binary = binary_option();
         let binary_any = InstrumentAny::BinaryOption(binary);
@@ -1878,5 +2674,64 @@ mod tests {
 
         assert_eq!(pnls.len(), 1);
         assert!(pnls[0].as_f64() < 0.0);
+    }
+
+    #[rstest]
+    fn test_commission_explicit_schedule_override(
+        margin_account: MarginAccount,
+        currency_pair_btcusdt: CurrencyPair,
+    ) {
+        let mut schedule = MakerTakerFeeSchedule::new(dec!(0.002), dec!(0.002));
+        schedule.set_override(
+            currency_pair_btcusdt.id,
+            MakerTakerFeeRates::new(dec!(0.0005), dec!(0.0005)),
+        );
+        let fee_rates = schedule.rates_for(currency_pair_btcusdt.id);
+        let result = margin_account
+            .calculate_commission(
+                &currency_pair_btcusdt.into_any(),
+                Quantity::from("1"),
+                Price::from("50000.00"),
+                LiquiditySide::Maker,
+                fee_rates,
+                None,
+            )
+            .unwrap();
+        // Override (0.0005) wins over the schedule default (0.002) and the
+        // instrument's own 0.001 fee: 50000 * 0.0005 = 25 USDT.
+        assert_eq!(result, Money::from("25 USDT"));
+    }
+
+    #[rstest]
+    fn test_commission_shared_schedule_mutation(
+        margin_account: MarginAccount,
+        currency_pair_btcusdt: CurrencyPair,
+    ) {
+        let instrument_id = currency_pair_btcusdt.id;
+        let mut schedule = MakerTakerFeeSchedule::new(dec!(0.001), dec!(0.001));
+        let before = margin_account
+            .calculate_commission(
+                &currency_pair_btcusdt.clone().into_any(),
+                Quantity::from("2"),
+                Price::from("50000.00"),
+                LiquiditySide::Taker,
+                schedule.rates_for(instrument_id),
+                None,
+            )
+            .unwrap();
+        assert_eq!(before, Money::from("100 USDT"));
+
+        schedule.default = MakerTakerFeeRates::new(dec!(0.002), dec!(0.002));
+        let after = margin_account
+            .calculate_commission(
+                &currency_pair_btcusdt.into_any(),
+                Quantity::from("2"),
+                Price::from("50000.00"),
+                LiquiditySide::Taker,
+                schedule.rates_for(instrument_id),
+                None,
+            )
+            .unwrap();
+        assert_eq!(after, Money::from("200 USDT"));
     }
 }

@@ -21,7 +21,7 @@
 //! processes it and stops clean.
 //!
 //! These complement the deterministic seam harness in `live.rs`. The seam harness exercises the
-//! routing fork in isolation on a `TestClock` with manual pumping; this exercises the same fork
+//! routing fork in isolation on a `VirtualClock` with manual pumping; this exercises the same fork
 //! wrapped in the `ExecutionManager` bookkeeping that `LiveNode::run` adds (fill-dedup,
 //! post-dispatch close handling), at the cost of a wall-clock run loop. The factory injects the
 //! mock URLs because `BetfairExecutionClientConfig` has no HTTP base-URL override; everything else (the
@@ -128,7 +128,8 @@ impl ExecutionClientFactory for MockBetfairExecutionClientFactory {
             plain_stream_config(self.stream_port),
             BetfairExecutionClientConfig::default(),
             Currency::GBP(),
-        );
+        )
+        .unwrap();
         Ok(Box::new(client))
     }
 
@@ -153,7 +154,7 @@ impl ClientConfig for MockBetfairExecutionClientConfig {
 // Bundles the order-lifecycle flags a test observes. The strategy flips these from its order-event
 // hooks; the node-driver task (which cannot hold the `!Send` cache) polls them for a deterministic
 // stop signal.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct LifecycleProbe {
     accepted: Arc<AtomicBool>,
     rejected: Arc<AtomicBool>,

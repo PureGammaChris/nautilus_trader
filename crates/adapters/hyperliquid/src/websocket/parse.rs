@@ -20,8 +20,7 @@ use nautilus_core::{nanos::UnixNanos, uuid::UUID4};
 use nautilus_model::{
     data::{
         Bar, BarType, BookOrder, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate,
-        OrderBookDelta, OrderBookDeltas, OrderBookDepth10, QuoteTick, TradeTick,
-        depth::DEPTH10_LEN,
+        OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick, depth::DEPTH10_LEN,
     },
     enums::{
         AggressorSide, BookAction, LiquiditySide, OrderSide, OrderStatus, OrderType, RecordFlag,
@@ -148,7 +147,7 @@ pub fn parse_ws_order_book_deltas(
             instrument.id(),
             BookAction::Add,
             order,
-            RecordFlag::F_LAST as u8,
+            RecordFlag::F_SNAPSHOT as u8,
             0, // sequence
             ts_event,
             ts_init,
@@ -171,7 +170,7 @@ pub fn parse_ws_order_book_deltas(
             instrument.id(),
             BookAction::Add,
             order,
-            RecordFlag::F_LAST as u8,
+            RecordFlag::F_SNAPSHOT as u8,
             0, // sequence
             ts_event,
             ts_init,
@@ -180,20 +179,25 @@ pub fn parse_ws_order_book_deltas(
         deltas.push(delta);
     }
 
+    // One event group, so consumers never observe a partially rebuilt book
+    if let Some(last) = deltas.last_mut() {
+        last.flags |= RecordFlag::F_LAST as u8;
+    }
+
     Ok(OrderBookDeltas::new(instrument.id(), deltas))
 }
 
-/// Parses a WebSocket L2 order book snapshot into [`OrderBookDepth10`].
+/// Parses a WebSocket L2 order book snapshot into [`OrderBookDepth`].
 ///
 /// Hyperliquid's `l2Book` subscription emits snapshots of bid/ask levels.
 /// Fills any missing levels past the venue-provided depth with zero-size
 /// placeholder orders so the fixed-size `[BookOrder; 10]` arrays are
 /// always fully populated.
-pub fn parse_ws_order_book_depth10(
+pub fn parse_ws_order_book_depth(
     book: &WsBookData,
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
-) -> anyhow::Result<OrderBookDepth10> {
+) -> anyhow::Result<OrderBookDepth> {
     let ts_event = millis_to_nanos(book.time)?;
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
@@ -238,7 +242,7 @@ pub fn parse_ws_order_book_depth10(
         );
     }
 
-    Ok(OrderBookDepth10::new(
+    Ok(OrderBookDepth::new(
         instrument.id(),
         bids,
         asks,
@@ -298,9 +302,7 @@ pub fn parse_ws_candle(
 
     let ts_event = millis_to_nanos(candle.t)?;
 
-    Ok(Bar::new(
-        *bar_type, open, high, low, close, volume, ts_event, ts_init,
-    ))
+    Bar::new_checked(*bar_type, open, high, low, close, volume, ts_event, ts_init)
 }
 
 /// Parses a WebSocket order update message into an [`OrderStatusReport`].
@@ -400,6 +402,34 @@ pub fn parse_ws_fill_report(
 ) -> anyhow::Result<FillReport> {
     let instrument_id = instrument.id();
 
+    let venue_order_id = VenueOrderId::new(fill.oid.to_string());
+    let trade_id = make_fill_trade_id(
+        &fill.hash,
+        fill.oid,
+        fill.px,
+        fill.sz,
+        fill.time,
+        fill.start_position,
+    );
+
+    let order_side = OrderSide::from(fill.side);
+    let last_qty = parse_quantity(fill.sz, instrument, "fill.sz")?;
+    let last_px = parse_price(fill.px, instrument, "fill.px")?;
+    let liquidity_side = if fill.crossed {
+        LiquiditySide::Taker
+    } else {
+        LiquiditySide::Maker
+    };
+
+    let ts_event = millis_to_nanos(fill.time)?;
+    let fee_amount = fill.fee;
+
+    let commission_currency =
+        crate::http::parse::resolve_fee_currency(fill.fee_token.as_str(), fee_amount, instrument)?;
+
+    let commission = Money::from_decimal(fee_amount, commission_currency)
+        .with_context(|| format!("Failed to create commission from fee='{}'", fill.fee))?;
+
     if let Some(liquidation) = fill.liquidation.as_ref() {
         log::warn!(
             "Liquidation fill: {} oid={} method={:?} mark_px={} liquidated_user={}",
@@ -420,34 +450,6 @@ pub fn parse_ws_fill_report(
             fill.sz,
         );
     }
-
-    let venue_order_id = VenueOrderId::new(fill.oid.to_string());
-    let trade_id = make_fill_trade_id(
-        &fill.hash,
-        fill.oid,
-        fill.px,
-        fill.sz,
-        fill.time,
-        fill.start_position,
-    );
-
-    let order_side = OrderSide::from(fill.side);
-    let last_qty = parse_quantity(fill.sz, instrument, "fill.sz")?;
-    let last_px = parse_price(fill.px, instrument, "fill.px")?;
-    let liquidity_side = if fill.crossed {
-        LiquiditySide::Taker
-    } else {
-        LiquiditySide::Maker
-    };
-
-    let fee_amount = fill.fee;
-
-    let commission_currency =
-        crate::http::parse::resolve_fee_currency(fill.fee_token.as_str(), fee_amount, instrument)?;
-
-    let commission = Money::from_decimal(fee_amount, commission_currency)
-        .with_context(|| format!("Failed to create commission from fee='{}'", fill.fee))?;
-    let ts_event = millis_to_nanos(fill.time)?;
 
     // No client order ID available in fill data directly
     let client_order_id = None;
@@ -470,7 +472,7 @@ pub fn parse_ws_fill_report(
     ))
 }
 
-/// Parses a WebSocket ActiveAssetCtx message into mark price, index price, and funding rate updates.
+/// Parses a WebSocket `ActiveAssetCtx` message into mark price, index price, and funding rate updates.
 ///
 /// This converts Hyperliquid asset context data into Nautilus price and funding rate updates.
 /// Returns a tuple of (`MarkPriceUpdate`, `Option<IndexPriceUpdate>`, `Option<FundingRateUpdate>`).
@@ -714,7 +716,7 @@ mod tests {
                 limit_px: dec!(50000.0),
                 sz: dec!(0.5),
                 oid: 12345,
-                timestamp: 1704470400000,
+                timestamp: 1_704_470_400_000,
                 orig_sz: dec!(1.0),
                 cloid: Some("test-order-1".to_string()),
                 tif: Some(HyperliquidTimeInForce::Alo),
@@ -724,9 +726,10 @@ mod tests {
                 tpsl: None,
                 trigger_activated: None,
                 trailing_stop: None,
+                order_type: None,
             },
             status: HyperliquidOrderStatusEnum::Open,
-            status_timestamp: 1704470400000,
+            status_timestamp: 1_704_470_400_000,
         };
 
         let result = parse_ws_order_status_report(&order_data, &instrument, account_id, ts_init);
@@ -767,7 +770,7 @@ mod tests {
                 limit_px: dec!(50000.0),
                 sz: dec!(1.0),
                 oid: 12345,
-                timestamp: 1704470400000,
+                timestamp: 1_704_470_400_000,
                 orig_sz: dec!(1.0),
                 cloid: Some("test-rejection".to_string()),
                 tif: Some(HyperliquidTimeInForce::Alo),
@@ -777,9 +780,10 @@ mod tests {
                 tpsl: None,
                 trigger_activated: None,
                 trailing_stop: None,
+                order_type: None,
             },
             status,
-            status_timestamp: 1704470400000,
+            status_timestamp: 1_704_470_400_000,
         };
 
         let report = parse_ws_order_status_report(
@@ -805,7 +809,7 @@ mod tests {
             px: dec!(50000.0),
             sz: dec!(0.1),
             side: HyperliquidSide::Buy,
-            time: 1704470400000,
+            time: 1_704_470_400_000,
             start_position: dec!(0.0),
             dir: HyperliquidFillDirection::OpenLong,
             closed_pnl: dec!(0.0),
@@ -840,7 +844,7 @@ mod tests {
             px: dec!(50000.0),
             sz: dec!(0.1),
             side: HyperliquidSide::Sell,
-            time: 1704470400000,
+            time: 1_704_470_400_000,
             start_position: dec!(0.1),
             dir: HyperliquidFillDirection::CloseLong,
             closed_pnl: dec!(-25.0),
@@ -881,6 +885,7 @@ mod tests {
                 outcome: 99,
                 name: "BTC daily".to_string(),
                 description: String::new(),
+                quote_token: Some("USDC".to_string()),
                 side_specs: vec![],
             }],
             questions: vec![],
@@ -920,9 +925,9 @@ mod tests {
         .unwrap();
 
         // Zero-fee outcome fills fall back to the instrument's quote currency
-        // (USDH) instead of the unregistered side token, keeping downstream
+        // instead of the unregistered side token, keeping downstream
         // OrderFilled events and persistence on a registered currency.
-        assert_eq!(report.commission.currency.code, "USDH");
+        assert_eq!(report.commission.currency.code, "USDC");
         assert!(report.commission.as_decimal().is_zero());
         assert_eq!(report.order_side, OrderSide::Buy);
     }
@@ -953,26 +958,53 @@ mod tests {
 
         assert_eq!(deltas.deltas.len(), 3); // clear + bid + ask
         assert_eq!(deltas.deltas[0].action, BookAction::Clear);
+        assert_eq!(deltas.deltas[0].flags, RecordFlag::F_SNAPSHOT as u8);
 
         let bid_delta = &deltas.deltas[1];
         assert_eq!(bid_delta.action, BookAction::Add);
         assert_eq!(bid_delta.order.side, OrderSide::Buy.into());
-        assert!(bid_delta.order.size.is_positive());
+        assert_eq!(bid_delta.order.price.as_decimal(), dec!(50000.0));
+        assert_eq!(bid_delta.order.size.as_decimal(), dec!(1.0));
         assert_eq!(bid_delta.order.order_id, 0);
+        assert_eq!(bid_delta.flags, RecordFlag::F_SNAPSHOT as u8);
 
         let ask_delta = &deltas.deltas[2];
         assert_eq!(ask_delta.action, BookAction::Add);
         assert_eq!(ask_delta.order.side, OrderSide::Sell.into());
-        assert!(ask_delta.order.size.is_positive());
+        assert_eq!(ask_delta.order.price.as_decimal(), dec!(50001.0));
+        assert_eq!(ask_delta.order.size.as_decimal(), dec!(2.0));
         assert_eq!(ask_delta.order.order_id, 0);
+        assert_eq!(
+            ask_delta.flags,
+            RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
+        );
     }
 
     #[rstest]
-    fn test_parse_ws_order_book_depth10_pads_sparse_book() {
+    fn test_parse_ws_order_book_deltas_empty_book_is_lone_clear() {
         let instrument = create_test_instrument();
-        let ts_init = UnixNanos::default();
 
-        // 3 bids, 2 asks - Depth10 must pad the remaining 7/8 slots with zero orders
+        let book = WsBookData {
+            coin: Ustr::from("BTC"),
+            levels: [vec![], vec![]],
+            time: 1_704_470_400_000,
+        };
+
+        let deltas = parse_ws_order_book_deltas(&book, &instrument, UnixNanos::default()).unwrap();
+
+        assert_eq!(deltas.deltas.len(), 1);
+        assert_eq!(deltas.deltas[0].action, BookAction::Clear);
+        assert_eq!(
+            deltas.deltas[0].flags,
+            RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
+        );
+    }
+
+    #[rstest]
+    fn test_parse_ws_order_book_depth_preserves_sparse_book() {
+        let instrument = create_test_instrument();
+        let ts_init = UnixNanos::from(123);
+
         let book = WsBookData {
             coin: Ustr::from("BTC"),
             levels: [
@@ -1009,36 +1041,31 @@ mod tests {
             time: 1_704_470_400_000,
         };
 
-        let depth = parse_ws_order_book_depth10(&book, &instrument, ts_init).unwrap();
+        let depth = parse_ws_order_book_depth(&book, &instrument, ts_init).unwrap();
+
+        let expected_bids = [("100.00", "1.000"), ("99.99", "2.000"), ("99.98", "3.000")];
+        let expected_asks = [("100.01", "1.500"), ("100.02", "2.500")];
 
         assert_eq!(depth.instrument_id, instrument.id());
-        assert_eq!(depth.bids.len(), 10);
-        assert_eq!(depth.asks.len(), 10);
-
-        assert_eq!(depth.bids[0].price.as_f64(), 100.00);
-        assert_eq!(depth.bids[0].side, OrderSide::Buy.into());
-        assert_eq!(depth.bid_counts[0], 2);
-        assert_eq!(depth.bids[2].price.as_f64(), 99.98);
-        assert_eq!(depth.bid_counts[2], 1);
-
-        // Padded bid slots
-        for i in 3..10 {
-            assert_eq!(depth.bids[i].side, OrderSide::Buy.into());
-            assert!(depth.bids[i].size.is_zero());
-            assert_eq!(depth.bid_counts[i], 0);
+        assert_eq!(depth.bids.len(), expected_bids.len());
+        assert_eq!(depth.asks.len(), expected_asks.len());
+        assert_eq!(depth.bid_counts.as_slice(), &[2, 3, 1]);
+        assert_eq!(depth.ask_counts.as_slice(), &[1, 4]);
+        for (order, (price, size)) in depth.bids.iter().zip(expected_bids) {
+            assert_eq!(order.side, Some(OrderSide::Buy));
+            assert_eq!(order.price, Price::from(price));
+            assert_eq!(order.size, Quantity::from(size));
+            assert_eq!(order.order_id, 0);
         }
 
-        assert_eq!(depth.asks[0].price.as_f64(), 100.01);
-        assert_eq!(depth.asks[0].side, OrderSide::Sell.into());
-        assert_eq!(depth.ask_counts[0], 1);
-        assert_eq!(depth.asks[1].price.as_f64(), 100.02);
-        assert_eq!(depth.ask_counts[1], 4);
-
-        for i in 2..10 {
-            assert_eq!(depth.asks[i].side, OrderSide::Sell.into());
-            assert!(depth.asks[i].size.is_zero());
-            assert_eq!(depth.ask_counts[i], 0);
+        for (order, (price, size)) in depth.asks.iter().zip(expected_asks) {
+            assert_eq!(order.side, Some(OrderSide::Sell));
+            assert_eq!(order.price, Price::from(price));
+            assert_eq!(order.size, Quantity::from(size));
+            assert_eq!(order.order_id, 0);
         }
+        assert_eq!(depth.sequence, 0);
+        assert_eq!(depth.ts_init, ts_init);
 
         // Snapshot flag set
         assert_eq!(depth.flags, RecordFlag::F_SNAPSHOT as u8);
@@ -1049,7 +1076,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_ws_order_book_depth10_truncates_beyond_10() {
+    fn test_parse_ws_order_book_depth_truncates_beyond_10() {
         let instrument = create_test_instrument();
         let ts_init = UnixNanos::default();
 
@@ -1069,7 +1096,7 @@ mod tests {
             time: 1_704_470_400_000,
         };
 
-        let depth = parse_ws_order_book_depth10(&book, &instrument, ts_init).unwrap();
+        let depth = parse_ws_order_book_depth(&book, &instrument, ts_init).unwrap();
 
         // Only first 10 on each side retained
         for i in 0..10 {
@@ -1097,7 +1124,7 @@ mod tests {
                     prev_day_px: dec!(49000.0),
                     mark_px: dec!(50000.0),
                     mid_px: Some(dec!(50001.0)),
-                    impact_pxs: Some(vec!["50000.0".to_string(), "50002.0".to_string()]),
+                    impact_pxs: Some(vec![dec!(50000.0), dec!(50002.0)]),
                     day_base_vlm: Some(dec!(100.0)),
                 },
                 funding: dec!(0.0001),
@@ -1140,7 +1167,7 @@ mod tests {
                     prev_day_px: dec!(49000.0),
                     mark_px: dec!(50000.0),
                     mid_px: Some(dec!(50001.0)),
-                    impact_pxs: Some(vec!["50000.0".to_string(), "50002.0".to_string()]),
+                    impact_pxs: Some(vec![dec!(50000.0), dec!(50002.0)]),
                     day_base_vlm: Some(dec!(100.0)),
                 },
                 circulating_supply: dec!(19000000.0),
@@ -1244,7 +1271,7 @@ mod tests {
         assert!(row.is_snapshot);
         assert_eq!(row.user, data.user);
         assert_eq!(row.coin, "xyz:HOOD");
-        assert_eq!(row.twap_id, Some(2081397));
+        assert_eq!(row.twap_id, Some(2_081_397));
         assert!(row.instrument_id.is_none());
         assert_eq!(row.side, OrderSide::Buy);
         assert_eq!(row.size.to_string(), "100.0");

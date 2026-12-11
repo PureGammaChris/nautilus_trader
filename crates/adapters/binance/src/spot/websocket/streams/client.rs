@@ -43,6 +43,8 @@ use nautilus_live::{
 };
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_network::{
+    ConnectionUrl,
+    http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     websocket::{
         PingHandler, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
@@ -87,7 +89,7 @@ struct ConnectionSlot {
 /// transparent to the data client.
 #[derive(Clone)]
 pub struct BinanceSpotWebSocketClient {
-    url: String,
+    url: ConnectionUrl,
     credential: Option<Arc<Ed25519Credential>>,
     heartbeat: Option<u64>,
     signal: Arc<AtomicBool>,
@@ -151,7 +153,7 @@ impl BinanceSpotWebSocketClient {
         };
 
         Ok(Self {
-            url,
+            url: url.into(),
             credential,
             heartbeat,
             signal: Arc::new(AtomicBool::new(false)),
@@ -261,7 +263,7 @@ impl BinanceSpotWebSocketClient {
 
         log::debug!(
             "Connected to Binance Spot SBE stream pool: url={}",
-            self.url
+            self.url.origin()
         );
         Ok(())
     }
@@ -342,6 +344,7 @@ impl BinanceSpotWebSocketClient {
             .flat_map(|slot| std::mem::take(&mut slot.shutdown_errors))
             .collect::<Vec<_>>();
         batch.slots.retain(|slot| slot.task_handle.is_some());
+
         if !errors.is_empty() {
             return Err(BinanceWsError::ClientError(errors.join("; ")));
         }
@@ -417,7 +420,12 @@ impl BinanceSpotWebSocketClient {
                     ),
                 }));
             }
-            log::debug!("Pool slot {} connected: url={}", slot_count - 1, self.url);
+
+            log::debug!(
+                "Pool slot {} connected: url={}",
+                slot_count - 1,
+                self.url.origin()
+            );
         }
 
         // Phase 3: assign streams to slots and send commands (brief lock).
@@ -577,17 +585,17 @@ impl BinanceSpotWebSocketClient {
         let (raw_handler, raw_rx) = channel_message_handler();
         let ping_handler: PingHandler = Arc::new(move |_| {});
 
-        let headers = if let Some(ref cred) = self.credential {
-            vec![(
+        let mut headers = create_standard_nautilus_headers();
+
+        if let Some(ref cred) = self.credential {
+            headers.push((
                 BINANCE_API_KEY_HEADER.to_string(),
                 cred.api_key().to_string(),
-            )]
-        } else {
-            vec![]
-        };
+            ));
+        }
 
         let config = WebSocketConfig {
-            url: self.url.clone(),
+            url: self.url.expose().to_owned(),
             headers,
             heartbeat_interval_secs: self.heartbeat,
             heartbeat_payload: None,
@@ -599,11 +607,14 @@ impl BinanceSpotWebSocketClient {
             reconnect_max_attempts: None,
             heartbeat_timeout_secs: None,
             idle_timeout_ms: None,
+            writer_capacity: None,
             backend: self.transport_backend,
             proxy_url: self
                 .proxy_url
                 .as_ref()
                 .map(|value| value.expose_secret().to_owned()),
+            max_message_size_bytes: None,
+            max_frame_size_bytes: None,
         };
 
         let keyed_quotas = vec![(
@@ -632,10 +643,7 @@ impl BinanceSpotWebSocketClient {
             .maybe_state_sink(socket_control.as_ref().map(SocketControl::sink))
             .connect()
             .await
-            .map_err(|e| {
-                log::error!("WebSocket connection failed: {e}");
-                BinanceWsError::NetworkError(e.to_string())
-            })?;
+            .map_err(|e| BinanceWsError::NetworkError(e.to_string()))?;
 
         let connection_mode = client.connection_mode_atomic();
         let reconnect_handle = client.reconnect_handle();
@@ -800,6 +808,27 @@ mod tests {
 
     use super::*;
 
+    #[rstest]
+    #[case("wss://stream.example.com/feed", "wss://stream.example.com")]
+    #[case(
+        "wss://SYN-user:SYN-password@stream.example.com:9443/SYN-path?token=SYN-query#SYN-fragment",
+        "wss://stream.example.com:9443"
+    )]
+    fn test_debug_preserves_url_origin(#[case] url: &str, #[case] origin: &str) {
+        let client = BinanceSpotWebSocketClient::new(
+            Some(url.to_string()),
+            None,
+            None,
+            None,
+            TransportBackend::default(),
+        )
+        .unwrap();
+        let debug = format!("{client:?}");
+        assert!(debug.contains(&format!("url: {origin:?}")));
+        assert!(!debug.contains("SYN-"));
+        assert_eq!(client.url.expose(), url);
+    }
+
     #[tokio::test]
     async fn test_cancelled_close_retains_connection_slot() {
         let mut client =
@@ -837,7 +866,7 @@ mod tests {
         // (no PKCS#8 OID), standing in for an HMAC key. SBE market-data streams
         // require Ed25519, so construction must fail with guidance that names
         // HMAC, not the raw OID error.
-        let secret = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0u8; 48]);
+        let secret = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0_u8; 48]);
 
         let result = BinanceSpotWebSocketClient::new(
             None,

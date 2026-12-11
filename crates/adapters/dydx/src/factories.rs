@@ -58,7 +58,7 @@ impl ClientConfig for DydxExecutionClientConfig {
 }
 
 /// Factory for creating dYdX data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.dydx", from_py_object)
@@ -155,7 +155,7 @@ impl DataClientFactory for DydxDataClientFactory {
 }
 
 /// Factory for creating dYdX execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.dydx", from_py_object)
@@ -198,6 +198,8 @@ impl ExecutionClientFactory for DydxExecutionClientFactory {
                 )
             })?
             .clone();
+
+        dydx_config.validate()?;
 
         // dYdX uses netting for perpetual futures
         let oms_type = OmsType::Netting;
@@ -299,10 +301,11 @@ mod tests {
 
     use nautilus_common::{
         cache::Cache,
-        clock::TestClock,
+        clock::VirtualClock,
         factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
     };
     use nautilus_model::identifiers::{AccountId, TraderId};
+    use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
 
     use super::*;
@@ -365,7 +368,7 @@ mod tests {
             retry_delay_max_ms: None,
             grpc_rate_limit_per_second: Some(4),
             proxy_url: None,
-            transport_backend: Default::default(),
+            transport_backend: TransportBackend::default(),
         };
 
         let boxed_config: Box<dyn ClientConfig> = Box::new(config);
@@ -396,11 +399,11 @@ mod tests {
             retry_delay_max_ms: None,
             grpc_rate_limit_per_second: Some(4),
             proxy_url: None,
-            transport_backend: Default::default(),
+            transport_backend: TransportBackend::default(),
         };
 
         let cache = Rc::new(RefCell::new(Cache::default()));
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
 
         let result = factory.create("DYDX-TEST", &wrong_config, cache.into(), clock);
         assert!(result.is_err());
@@ -425,7 +428,7 @@ mod tests {
             "DYDX-TEST",
             &wrong_config,
             cache.into(),
-            Rc::new(RefCell::new(TestClock::new())),
+            Rc::new(RefCell::new(VirtualClock::new())),
         );
         assert!(result.is_err());
         assert!(

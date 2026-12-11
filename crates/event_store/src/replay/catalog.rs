@@ -17,7 +17,10 @@
 
 use nautilus_core::UnixNanos;
 use nautilus_model::data::{Bar, QuoteTick, TradeTick};
-use nautilus_persistence::backend::catalog::{ParquetDataCatalog, parse_filename_timestamps};
+use nautilus_persistence::{
+    backend::parquet::{catalog::ParquetDataCatalog, paths::parse_filename_timestamps},
+    catalog::types::{CatalogDataType, data_type_from_data_path_prefix},
+};
 
 use super::{
     CatalogReplayData, CatalogReplayRecord, CatalogSliceCoverage, CatalogSlicePlan,
@@ -44,8 +47,9 @@ impl ReplayCatalog for ParquetReplayCatalog<'_> {
         &mut self,
         query: &CatalogSliceQuery,
     ) -> Result<CatalogSliceCoverage, Self::Error> {
+        let data_type = CatalogDataType::Data(data_type_from_data_path_prefix(&query.data_cls)?);
         let mut files = self.catalog.query_files(
-            &query.data_cls,
+            &data_type,
             query.identifiers_option(),
             Some(query.start),
             Some(query.end),
@@ -72,37 +76,36 @@ impl ReplayCatalog for ParquetReplayCatalog<'_> {
         let start = Some(plan.query.start);
         let end = Some(plan.query.end);
         let files = Some(plan.coverage.files.clone());
-
         match plan.query.data_cls.as_str() {
             "quotes" => Ok(catalog_replay_records(
-                self.catalog.query_typed_data::<QuoteTick>(
-                    identifiers,
-                    start,
-                    end,
-                    None,
-                    files,
-                    false,
-                )?,
+                self.catalog
+                    .query::<QuoteTick>()
+                    .maybe_identifiers(identifiers)
+                    .maybe_start(start)
+                    .maybe_end(end)
+                    .maybe_files(files)
+                    .optimize_file_loading(false)
+                    .execute()?,
             )),
             "trades" => Ok(catalog_replay_records(
-                self.catalog.query_typed_data::<TradeTick>(
-                    identifiers,
-                    start,
-                    end,
-                    None,
-                    files,
-                    false,
-                )?,
+                self.catalog
+                    .query::<TradeTick>()
+                    .maybe_identifiers(identifiers)
+                    .maybe_start(start)
+                    .maybe_end(end)
+                    .maybe_files(files)
+                    .optimize_file_loading(false)
+                    .execute()?,
             )),
             "bars" => Ok(catalog_replay_records(
-                self.catalog.query_typed_data::<Bar>(
-                    identifiers,
-                    start,
-                    end,
-                    None,
-                    files,
-                    false,
-                )?,
+                self.catalog
+                    .query::<Bar>()
+                    .maybe_identifiers(identifiers)
+                    .maybe_start(start)
+                    .maybe_end(end)
+                    .maybe_files(files)
+                    .optimize_file_loading(false)
+                    .execute()?,
             )),
             data_cls => {
                 anyhow::bail!("catalog replay loading for {data_cls} is not supported")
@@ -135,7 +138,9 @@ mod tests {
         identifiers::{InstrumentId, TradeId},
         types::{Price, Quantity},
     };
-    use nautilus_persistence::backend::catalog::{ParquetDataCatalog, timestamps_to_filename};
+    use nautilus_persistence::backend::parquet::{
+        catalog::ParquetDataCatalog, paths::timestamps_to_filename,
+    };
     use rstest::rstest;
     use tempfile::TempDir;
 
@@ -144,7 +149,10 @@ mod tests {
     #[rstest]
     fn parquet_replay_catalog_plans_selected_slice_files() {
         let temp_dir = TempDir::new().unwrap();
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
 
         create_catalog_file(temp_dir.path(), "quotes", "AUDUSD.SIM", 1_000, 2_000);
         create_catalog_file(temp_dir.path(), "quotes", "AUDUSD.SIM", 10_000, 11_000);
@@ -209,7 +217,10 @@ mod tests {
     #[rstest]
     fn parquet_replay_catalog_loads_selected_quote_records() {
         let temp_dir = TempDir::new().unwrap();
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
         let quotes = vec![
             QuoteTick::new(
@@ -268,7 +279,10 @@ mod tests {
     #[rstest]
     fn parquet_replay_catalog_loads_selected_trade_records() {
         let temp_dir = TempDir::new().unwrap();
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
         let trades = vec![
             TradeTick::new(
@@ -327,7 +341,10 @@ mod tests {
     #[rstest]
     fn parquet_replay_catalog_loads_selected_bar_records() {
         let temp_dir = TempDir::new().unwrap();
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
         let bar_type = BarType::new(
             instrument_id,
@@ -394,7 +411,11 @@ mod tests {
     #[rstest]
     fn parquet_replay_catalog_rejects_unsupported_load_slice() {
         let temp_dir = TempDir::new().unwrap();
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
+
         let plan = CatalogSlicePlan {
             query: CatalogSliceQuery {
                 data_cls: "order_book_deltas".to_string(),

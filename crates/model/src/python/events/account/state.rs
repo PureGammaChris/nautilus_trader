@@ -154,7 +154,7 @@ impl AccountState {
     ///
     /// # Errors
     ///
-    /// Returns a `PyErr` if any required field is missing or type conversion fails.
+    /// Returns an error if any required field is missing or type conversion fails.
     #[pyo3(name = "from_dict")]
     pub fn py_from_dict(values: &Bound<'_, PyDict>) -> PyResult<Self> {
         let account_id = get_required_string(values, "account_id")?;
@@ -168,7 +168,9 @@ impl AccountState {
                     .map_err(|e| to_pyvalue_err(format!("Failed to parse 'base_currency': {e}")))?,
             )
         };
+
         let balances_list = get_required_list(values, "balances")?;
+
         let balances: Vec<AccountBalance> = balances_list
             .iter()
             .map(|b| {
@@ -176,7 +178,9 @@ impl AccountState {
                 AccountBalance::py_from_dict(&balance_dict)
             })
             .collect::<PyResult<Vec<AccountBalance>>>()?;
+
         let margins_list = get_required_list(values, "margins")?;
+
         let margins: Vec<MarginBalance> = margins_list
             .iter()
             .map(|m| {
@@ -184,6 +188,7 @@ impl AccountState {
                 MarginBalance::py_from_dict(&margin_dict)
             })
             .collect::<PyResult<Vec<MarginBalance>>>()?;
+
         let reported = get_required::<bool>(values, "reported")?;
         let _event_id = get_required_string(values, "event_id")?;
         let ts_event = get_required::<u64>(values, "ts_event")?;
@@ -199,8 +204,11 @@ impl AccountState {
             }
             _ => None,
         };
+
+        let account_id = AccountId::new_checked(account_id).map_err(to_pyvalue_err)?;
+
         let account = Self::new(
-            AccountId::from(account_id.as_str()),
+            account_id,
             get_required_parsed(values, "account_type", |s| {
                 AccountType::from_str(&s).map_err(|e| e.to_string())
             })?,
@@ -213,6 +221,7 @@ impl AccountState {
             base_currency,
         )
         .with_info(info);
+
         Ok(account)
     }
 
@@ -220,7 +229,7 @@ impl AccountState {
     ///
     /// # Errors
     ///
-    /// Returns a `PyErr` if serialization into a Python dict fails.
+    /// Returns an error if serialization into a Python dict fails.
     #[pyo3(name = "to_dict")]
     pub fn py_to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = PyDict::new(py);
@@ -240,6 +249,7 @@ impl AccountState {
             Some(params) => dict.set_item("info", params_to_pydict(py, params)?)?,
             None => dict.set_item("info", PyDict::new(py))?,
         }
+
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
 
@@ -249,6 +259,7 @@ impl AccountState {
             }
             None => dict.set_item("base_currency", "None")?,
         }
+
         Ok(dict.into())
     }
 }

@@ -32,6 +32,7 @@ from nautilus_trader.backtest import FXRolloverInterestModule
 from nautilus_trader.backtest import InterestRateRecord
 from nautilus_trader.config import LoggerConfig
 from nautilus_trader.config import RiskEngineConfig
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.execution import ProbabilisticFillModel
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import BarType
@@ -90,6 +91,7 @@ def run_backtest() -> object:
         logging=LoggerConfig(stdout_level=LogLevel.ERROR),
         risk_engine=RiskEngineConfig(bypass=True),
     )
+
     engine = BacktestEngine(config=config)
 
     provider = TestDataProvider()
@@ -114,6 +116,10 @@ def run_backtest() -> object:
         base_currency=None,
         starting_balances=[Money(1_000_000, USD), Money(10_000_000, JPY)],
         fill_model=fill_model,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.00002"),
+            taker_rate=Decimal("0.00002"),
+        ),
         modules=[rollover],
     )
 
@@ -128,6 +134,7 @@ def run_backtest() -> object:
     engine.add_data(ticks)
 
     bar_type = BarType.from_str("USD/JPY.SIM-5-MINUTE-BID-INTERNAL")
+
     strategy = EMACross(
         EMACrossConfig(
             instrument_id=USDJPY_SIM.id,
@@ -137,6 +144,7 @@ def run_backtest() -> object:
             trade_size=Decimal(1_000_000),
         ),
     )
+
     engine.add_strategy(strategy)
 
     engine.run()
@@ -329,6 +337,7 @@ def panel_b_zoom(
                 },
             ),
         )
+
     if shorts:
         fig.add_trace(
             go.Scatter(
@@ -453,6 +462,7 @@ def main() -> None:
             f"entries={len(entries)} closes={len(closes)} cycles={len(cycles)} "
             f"winners={winners} cum_pnl_jpy={df_cycles['pnl_jpy'].sum():+.0f}",
         )
+
     panels = {
         "panel_a_price_overview.png": panel_a_price_overview(bars),
         "panel_b_zoom.png": panel_b_zoom(bars, entries, closes, cycles),

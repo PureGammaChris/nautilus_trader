@@ -46,8 +46,8 @@ use crate::{
     replay::run_tardis_machine_replay_from_config,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ReplayNormalizedRequestOptions {
     #[staticmethod]
     #[pyo3(name = "from_json")]
@@ -64,8 +64,8 @@ impl ReplayNormalizedRequestOptions {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl StreamNormalizedRequestOptions {
     #[staticmethod]
     #[pyo3(name = "from_json")]
@@ -82,8 +82,8 @@ impl StreamNormalizedRequestOptions {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl TardisMachineClient {
     /// Provides a client for connecting to a [Tardis Machine Server](https://docs.tardis.dev/api/tardis-machine).
     #[new]
@@ -100,11 +100,12 @@ impl TardisMachineClient {
         extract_bbo_as_quotes: bool,
     ) -> PyResult<Self> {
         let output = match book_snapshot_output {
-            "depth10" => BookSnapshotOutput::Depth10,
+            // "depth10" is the legacy spelling written by configs predating the canonical rename
+            "depth" | "depth10" => BookSnapshotOutput::Depth,
             "deltas" => BookSnapshotOutput::Deltas,
             _ => {
                 return Err(to_pyruntime_err(anyhow::anyhow!(
-                    "Invalid book_snapshot_output: '{book_snapshot_output}'. Expected 'depth10' or 'deltas'"
+                    "Invalid book_snapshot_output: '{book_snapshot_output}'. Expected 'depth' or 'deltas'"
                 )));
             }
         };
@@ -150,7 +151,7 @@ impl TardisMachineClient {
 
             for inst in instruments {
                 let key = inst.as_tardis_instrument_key();
-                instrument_map.insert(key, Arc::new(inst.clone()));
+                instrument_map.insert(key, Arc::new(inst));
             }
             instrument_map
         };
@@ -223,7 +224,7 @@ impl TardisMachineClient {
                         }
                     }
                     Err(e) => {
-                        log::error!("Error in WebSocket stream: {e:?}");
+                        e.log_stream_error();
                         break;
                     }
                 }
@@ -258,7 +259,7 @@ impl TardisMachineClient {
 
         for inst in instruments {
             let key = inst.as_tardis_instrument_key();
-            instrument_map.insert(key, Arc::new(inst.clone()));
+            instrument_map.insert(key, Arc::new(inst));
         }
 
         let base_url = self.base_url.clone();
@@ -291,9 +292,9 @@ impl TardisMachineClient {
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if reading the config file or replay execution fails.
-#[pyfunction]
+/// Returns an error if reading the config file or replay execution fails.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.tardis")]
+#[pyfunction]
 #[pyo3(name = "run_tardis_machine_replay")]
 #[pyo3(signature = (config_filepath))]
 pub fn py_run_tardis_machine_replay(
@@ -336,7 +337,7 @@ where
                         .and_then(|map| determine_instrument_info(&msg, map))
                 });
 
-                if let Some(info) = info.clone() {
+                if let Some(info) = info {
                     let data = parse_tardis_ws_message_data(
                         msg.clone(),
                         &info,
@@ -383,7 +384,7 @@ where
                 }
             }
             Err(e) => {
-                log::error!("Error in WebSocket stream: {e:?}");
+                e.log_stream_error();
                 break;
             }
         }

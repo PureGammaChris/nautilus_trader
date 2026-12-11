@@ -15,7 +15,10 @@
 
 //! Instrument provider for the Derive adapter.
 
-use std::{collections::HashMap, fmt::Debug};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Debug,
+};
 
 use async_trait::async_trait;
 use nautilus_common::providers::{InstrumentProvider, InstrumentStore};
@@ -36,9 +39,8 @@ const INSTRUMENT_NOT_FOUND_CODE: i64 = 12001;
 
 /// Provides Derive instruments via the REST API.
 ///
-/// The Derive `public/get_instruments` endpoint is scoped by underlying
-/// currency, so callers configure the currency set up front or pass a
-/// `currency`/`currencies` filter to `load_all()`.
+/// The provider filters `public/get_all_instruments` by underlying currency.
+/// Callers configure currencies up front or pass a `currency`/`currencies` filter to `load_all()`.
 pub struct DeriveInstrumentProvider {
     store: InstrumentStore,
     http_client: DeriveHttpClient,
@@ -116,7 +118,7 @@ impl DeriveInstrumentProvider {
 
         for currency in currencies {
             let definitions =
-                fetch_instrument_definitions(&self.http_client, currency, expired).await?;
+                fetch_instrument_definitions(&self.http_client, Some(currency), expired).await?;
             instruments.extend(parse_instrument_definitions(definitions));
         }
 
@@ -167,7 +169,6 @@ impl InstrumentProvider for DeriveInstrumentProvider {
             .collect();
         currencies.sort();
         currencies.dedup();
-
         if !currencies.is_empty() {
             let instruments = self.fetch_instruments(&currencies, expired).await?;
             self.add_instruments(instruments);
@@ -218,7 +219,6 @@ pub(crate) fn parse_instrument_definitions(
 ) -> Vec<InstrumentAny> {
     let ts_init = get_atomic_clock_realtime().get_time_ns();
     let mut instruments = Vec::with_capacity(definitions.len());
-
     for definition in definitions {
         match parse_derive_instrument_any(&definition, ts_init) {
             Ok(Some(instrument)) => instruments.push(instrument),
@@ -235,29 +235,49 @@ pub(crate) fn parse_instrument_definitions(
 
 pub(crate) async fn fetch_instrument_definitions(
     http_client: &DeriveHttpClient,
-    currency: &str,
+    currency: Option<&str>,
     expired: bool,
-) -> anyhow::Result<Vec<DeriveInstrument>> {
-    let (mut definitions, options, erc20s) = Box::pin(async {
-        tokio::try_join!(
-            fetch_instruments_if_listed(http_client, currency, DeriveInstrumentType::Perp, expired),
-            fetch_instruments_if_listed(
-                http_client,
-                currency,
-                DeriveInstrumentType::Option,
-                expired,
-            ),
-            fetch_instruments_if_listed(
-                http_client,
-                currency,
-                DeriveInstrumentType::Erc20,
-                expired,
-            ),
-        )
-    })
-    .await?;
+) -> Result<Vec<DeriveInstrument>, DeriveHttpError> {
+    let (mut definitions, options, erc20s) =
+        Box::pin(async {
+            tokio::try_join!(
+                fetch_instruments_if_listed(
+                    http_client,
+                    currency,
+                    DeriveInstrumentType::Perp,
+                    false,
+                ),
+                fetch_instruments_if_listed(
+                    http_client,
+                    currency,
+                    DeriveInstrumentType::Option,
+                    false,
+                ),
+                fetch_instruments_if_listed(
+                    http_client,
+                    currency,
+                    DeriveInstrumentType::Erc20,
+                    false,
+                ),
+            )
+        })
+        .await?;
+
     definitions.extend(options);
     definitions.extend(erc20s);
+
+    if expired {
+        // Fetch after live listings so options moving to expired remain discoverable.
+        let expired_options =
+            fetch_instruments_if_listed(http_client, currency, DeriveInstrumentType::Option, true)
+                .await?;
+        let mut names: HashSet<_> = definitions.iter().map(|row| row.instrument_name).collect();
+        definitions.extend(
+            expired_options
+                .into_iter()
+                .filter(|row| names.insert(row.instrument_name)),
+        );
+    }
 
     Ok(definitions)
 }
@@ -267,12 +287,12 @@ pub(crate) async fn fetch_instrument_definitions(
 // the other product types still load.
 async fn fetch_instruments_if_listed(
     http_client: &DeriveHttpClient,
-    currency: &str,
+    currency: Option<&str>,
     instrument_type: DeriveInstrumentType,
     expired: bool,
 ) -> Result<Vec<DeriveInstrument>, DeriveHttpError> {
     match http_client
-        .get_instruments(currency, instrument_type, expired)
+        .get_instruments_filtered(currency, instrument_type, expired)
         .await
     {
         Ok(rows) => Ok(rows),
@@ -291,8 +311,11 @@ fn resolve_load_filters(
     let currencies = filters
         .and_then(|map| {
             map.get("currency")
-                .map(|currency| vec![currency.trim().to_string()])
-                .or_else(|| map.get("currencies").map(|value| split_currencies(value)))
+                .map(|currency| vec![currency.clone()])
+                .or_else(|| {
+                    map.get("currencies")
+                        .map(|value| value.split(',').map(ToOwned::to_owned).collect())
+                })
         })
         .unwrap_or_else(|| default_currencies.to_vec());
 
@@ -320,19 +343,19 @@ fn resolve_expired_filter(
         .map(|value| value.unwrap_or(default_expired))
 }
 
-fn split_currencies(value: &str) -> Vec<String> {
-    normalize_currencies(value.split(',').map(ToOwned::to_owned).collect())
-}
-
 fn normalize_currencies(currencies: Vec<String>) -> Vec<String> {
     let mut currencies: Vec<_> = currencies
         .into_iter()
-        .map(|currency| currency.trim().to_string())
-        .filter(|currency| !currency.is_empty())
+        .filter_map(|currency| normalize_currency(&currency).map(ToOwned::to_owned))
         .collect();
     currencies.sort();
     currencies.dedup();
     currencies
+}
+
+pub(crate) fn normalize_currency(currency: &str) -> Option<&str> {
+    let currency = currency.trim();
+    (!currency.is_empty()).then_some(currency)
 }
 
 fn currency_from_instrument_id(instrument_id: &InstrumentId) -> Option<&str> {

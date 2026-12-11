@@ -13,27 +13,30 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::config::{ConfigResult, check_unique_values};
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
+#[cfg(feature = "arrow")]
 use parquet::basic::{Compression, ZstdLevel};
 use serde::{Deserialize, Serialize};
 
 use super::machine::types::{ReplayNormalizedRequestOptions, StreamNormalizedRequestOptions};
 
 /// Determines the output format for Tardis `book_snapshot_*` messages.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BookSnapshotOutput {
     /// Convert book snapshots to `OrderBookDeltas` and write to `order_book_deltas/`.
     #[default]
     Deltas,
-    /// Convert book snapshots to `OrderBookDepth10` and write to `order_book_depths/`.
-    Depth10,
+    /// Convert book snapshots to `OrderBookDepth` and write to `order_book_depths/`.
+    #[serde(alias = "depth10")]
+    Depth,
 }
 
 /// Determines the compression codec for Parquet files written by Tardis replay.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParquetCompression {
     /// Use Zstandard compression with level 3.
@@ -45,6 +48,7 @@ pub enum ParquetCompression {
     Uncompressed,
 }
 
+#[cfg(feature = "arrow")]
 impl ParquetCompression {
     /// Converts the replay config compression value to a Parquet compression value.
     ///
@@ -65,11 +69,16 @@ impl ParquetCompression {
 }
 
 /// Provides a configuration for a Tardis Machine -> Nautilus data -> Parquet replay run.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 pub struct TardisReplayConfig {
+    /// The Tardis HTTP API base URL override.
+    pub tardis_http_url: Option<SecretString>,
     /// The Tardis Machine websocket url.
     pub tardis_ws_url: Option<SecretString>,
+    /// Optional proxy URL for the Tardis HTTP API client.
+    /// The Tardis Machine WebSocket transport does not yet support proxying.
+    pub proxy_url: Option<SecretString>,
     /// If symbols should be normalized with Nautilus conventions.
     pub normalize_symbols: Option<bool>,
     /// The output directory for writing Nautilus format Parquet files.
@@ -78,13 +87,10 @@ pub struct TardisReplayConfig {
     #[builder(default)]
     #[serde(default)]
     pub options: Vec<ReplayNormalizedRequestOptions>,
-    /// Optional proxy URL for the Tardis HTTP API client.
-    /// The Tardis Machine WebSocket transport does not yet support proxying.
-    pub proxy_url: Option<SecretString>,
     /// The output format for `book_snapshot_*` messages.
     ///
     /// - `deltas`: Convert to `OrderBookDeltas` and write to `order_book_deltas/` (default).
-    /// - `depth10`: Convert to `OrderBookDepth10` and write to `order_book_depths/`.
+    /// - `depth`: Convert to `OrderBookDepth` and write to `order_book_depths/`.
     pub book_snapshot_output: Option<BookSnapshotOutput>,
     /// If best bid/offer fields from Tardis `option_summary` messages should emit `QuoteTick`.
     pub extract_bbo_as_quotes: Option<bool>,
@@ -97,7 +103,7 @@ pub struct TardisReplayConfig {
 }
 
 /// Configuration for the Tardis data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -111,6 +117,8 @@ pub struct TardisDataClientConfig {
     /// Tardis API key for HTTP instrument fetching.
     /// Falls back to `TARDIS_API_KEY` env var if not set.
     pub api_key: Option<SecretString>,
+    /// The Tardis HTTP API base URL override.
+    pub tardis_http_url: Option<SecretString>,
     /// Tardis Machine Server WebSocket URL.
     /// Falls back to `TARDIS_MACHINE_WS_URL` env var if not set.
     pub tardis_ws_url: Option<SecretString>,
@@ -151,8 +159,59 @@ impl Default for TardisDataClientConfig {
     }
 }
 
+impl TardisReplayConfig {
+    /// Validates that configured selections contain no duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a selection repeats a value.
+    pub fn validate(&self) -> ConfigResult<()> {
+        validate_replay_options(&self.options)
+    }
+}
+
+impl TardisDataClientConfig {
+    /// Validates that configured selections contain no duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a selection repeats a value.
+    pub fn validate(&self) -> ConfigResult<()> {
+        validate_replay_options(&self.options)?;
+        check_unique_values("stream_options", &self.stream_options)?;
+
+        for (index, option) in self.stream_options.iter().enumerate() {
+            if let Some(symbols) = &option.symbols {
+                check_unique_values(format!("stream_options[{index}].symbols"), symbols)?;
+            }
+
+            check_unique_values(
+                format!("stream_options[{index}].data_types"),
+                &option.data_types,
+            )?;
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_replay_options(options: &[ReplayNormalizedRequestOptions]) -> ConfigResult<()> {
+    check_unique_values("options", options)?;
+
+    for (index, option) in options.iter().enumerate() {
+        if let Some(symbols) = &option.symbols {
+            check_unique_values(format!("options[{index}].symbols"), symbols)?;
+        }
+
+        check_unique_values(format!("options[{index}].data_types"), &option.data_types)?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use nautilus_common::config::ConfigError;
     use rstest::rstest;
 
     use super::*;
@@ -162,6 +221,7 @@ mod tests {
         let config = TardisDataClientConfig::default();
         assert!(config.api_key.is_none());
         assert!(config.tardis_ws_url.is_none());
+        assert!(config.tardis_http_url.is_none());
         assert!(config.proxy_url.is_none());
         assert!(config.normalize_symbols);
         assert!(matches!(
@@ -178,15 +238,17 @@ mod tests {
         let config = TardisDataClientConfig {
             api_key: Some("api-key-value".into()),
             tardis_ws_url: Some("wss://user:ws-secret@localhost".into()),
+            tardis_http_url: Some("https://user:http-secret@localhost".into()),
             proxy_url: Some("http://user:proxy-secret@localhost".into()),
             ..Default::default()
         };
 
         let formatted = format!("{config:?}");
 
-        assert_eq!(formatted.matches(REDACTED).count(), 3);
+        assert_eq!(formatted.matches(REDACTED).count(), 4);
         assert!(!formatted.contains("api-key-value"));
         assert!(!formatted.contains("ws-secret"));
+        assert!(!formatted.contains("http-secret"));
         assert!(!formatted.contains("proxy-secret"));
     }
 
@@ -208,14 +270,21 @@ mod tests {
     }
 
     #[rstest]
-    fn test_book_snapshot_output_serde_roundtrip_depth10() {
-        let json = serde_json::to_string(&BookSnapshotOutput::Depth10).unwrap();
-        assert_eq!(json, "\"depth10\"");
+    fn test_book_snapshot_output_serde_roundtrip_depth() {
+        let json = serde_json::to_string(&BookSnapshotOutput::Depth).unwrap();
+        assert_eq!(json, "\"depth\"");
 
         let deserialized: BookSnapshotOutput = serde_json::from_str(&json).unwrap();
-        assert!(matches!(deserialized, BookSnapshotOutput::Depth10));
+        assert!(matches!(deserialized, BookSnapshotOutput::Depth));
     }
 
+    #[rstest]
+    fn test_book_snapshot_output_accepts_legacy_depth10_spelling() {
+        let deserialized: BookSnapshotOutput = serde_json::from_str("\"depth10\"").unwrap();
+        assert!(matches!(deserialized, BookSnapshotOutput::Depth));
+    }
+
+    #[cfg(feature = "arrow")]
     #[rstest]
     fn test_parquet_compression_default_is_zstd() {
         assert!(matches!(
@@ -228,6 +297,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "arrow")]
     #[rstest]
     fn test_parquet_compression_serde_roundtrip() {
         let cases = [
@@ -253,7 +323,7 @@ mod tests {
         let config: TardisDataClientConfig = toml::from_str(
             r#"
 normalize_symbols = false
-book_snapshot_output = "depth10"
+book_snapshot_output = "depth"
 "#,
         )
         .unwrap();
@@ -261,7 +331,7 @@ book_snapshot_output = "depth10"
         assert!(!config.normalize_symbols);
         assert!(matches!(
             config.book_snapshot_output,
-            BookSnapshotOutput::Depth10
+            BookSnapshotOutput::Depth
         ));
         assert!(!config.extract_bbo_as_quotes);
         assert!(config.options.is_empty());
@@ -297,7 +367,7 @@ normalize_symbols = false
             "output_path": null,
             "options": [],
             "proxy_url": null,
-            "book_snapshot_output": "depth10",
+            "book_snapshot_output": "depth",
             "extract_bbo_as_quotes": true,
             "compression": "zstd"
         }"#;
@@ -306,9 +376,69 @@ normalize_symbols = false
 
         assert!(matches!(
             config.book_snapshot_output,
-            Some(BookSnapshotOutput::Depth10)
+            Some(BookSnapshotOutput::Depth)
         ));
         assert_eq!(config.extract_bbo_as_quotes, Some(true));
         assert!(matches!(config.compression, Some(ParquetCompression::Zstd)));
+    }
+
+    #[rstest]
+    #[case::replay_symbols(false, "symbols")]
+    #[case::replay_types(false, "data_types")]
+    #[case::replay_options(false, "options")]
+    #[case::stream_symbols(true, "symbols")]
+    #[case::stream_types(true, "data_types")]
+    #[case::stream_options(true, "stream_options")]
+    fn test_option_selection_duplicates(#[case] stream: bool, #[case] field: &str) {
+        let mut option = serde_json::json!({
+            "exchange": "binance-futures", "symbols": ["BTCUSDT"],
+            "dataTypes": ["trade"], "from": "2024-01-01", "to": "2024-01-02"
+        });
+
+        if stream {
+            option.as_object_mut().unwrap().remove("from");
+            option.as_object_mut().unwrap().remove("to");
+        }
+
+        match field {
+            "symbols" => option["symbols"] = serde_json::json!(["BTCUSDT", "ETHUSDT", "BTCUSDT"]),
+            "data_types" => option["dataTypes"] = serde_json::json!(["trade", "quote", "trade"]),
+            _ => {}
+        }
+
+        let mut options = vec![option.clone()];
+        if field == "options" || field == "stream_options" {
+            options.push(option);
+        }
+
+        let key = if stream { "stream_options" } else { "options" };
+        let mut input = serde_json::json!({});
+        input[key] = serde_json::json!(options);
+        let config: TardisDataClientConfig = serde_json::from_value(input.clone()).unwrap();
+
+        let expected_field = if field == key {
+            key.to_string()
+        } else {
+            format!("{key}[0].{field}")
+        };
+
+        let expected = Err(ConfigError::duplicate(expected_field, None));
+        let result = config.validate();
+
+        let replay_result = if stream {
+            None
+        } else {
+            Some(
+                serde_json::from_value::<TardisReplayConfig>(input)
+                    .unwrap()
+                    .validate(),
+            )
+        };
+
+        assert_eq!(result, expected);
+
+        if let Some(result) = replay_result {
+            assert_eq!(result, expected);
+        }
     }
 }

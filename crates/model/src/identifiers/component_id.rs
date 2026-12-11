@@ -29,7 +29,7 @@ use crate::identifiers::{ActorId, ExecAlgorithmId, StrategyId};
 
 /// Represents a valid component ID.
 #[repr(C)]
-#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -110,6 +110,7 @@ mod tests {
     #[rstest]
     fn test_string_reprs(component_risk_engine: ComponentId) {
         assert_eq!(component_risk_engine.as_str(), "RiskEngine");
+        assert_eq!(component_risk_engine.inner().as_str(), "RiskEngine");
         assert_eq!(format!("{component_risk_engine}"), "RiskEngine");
     }
 

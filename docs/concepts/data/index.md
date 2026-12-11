@@ -12,7 +12,7 @@ Each main built-in market data type has a dedicated guide to its fields, behavio
 | --------------------------------------------- | -------------------- | ---------------------------------------------------- |
 | [`OrderBookDelta`](order_book_delta.md)       | Order book           | Single incremental order book change.                |
 | [`OrderBookDeltas`](order_book_deltas.md)     | Order book           | Batch of related order book deltas.                  |
-| [`OrderBookDepth10`](order_book_depth10.md)   | Order book           | Fixed top 10 bid and ask levels.                     |
+| [`OrderBookDepth`](order_book_depth.md)       | Order book           | Variable-depth bid and ask snapshots.                |
 | [`QuoteTick`](quote_tick.md)                  | Top-of-book          | Best bid and ask prices and sizes.                   |
 | [`TradeTick`](trade_tick.md)                  | Trades               | Single venue trade or match event.                   |
 | [`Bar`](bar.md)                               | Aggregation          | OHLCV bar for a specific `BarType`.                  |
@@ -23,17 +23,19 @@ Each main built-in market data type has a dedicated guide to its fields, behavio
 | [`InstrumentStatus`](instrument_status.md)    | Instrument event     | Trading, quoting, and halt status changes.           |
 | [`InstrumentClose`](instrument_close.md)      | Instrument event     | Close, settlement, or other venue close price event. |
 
-When data flows over the message bus, topic-addressable data stays under the `data`
-root. Live streams use `data.<kind>...`; the data pipeline path uses
-`data.pipeline.<kind>...`. See [Message Bus](../message_bus.md#topic-hierarchy) for
-the topic hierarchy.
+Topic-addressable data on the message bus stays under the `data` root:
+
+- Live streams use `data.<kind>...`.
+- The data pipeline uses `data.pipeline.<kind>...`.
+
+See [Message Bus](../message_bus.md#topic-hierarchy) for the topic hierarchy.
 
 ## Order books
 
 A Rust `OrderBook` maintains state for one instrument in backtesting and live trading. NautilusTrader
 supports these book types:
 
-- `L3_MBO`: Level 3 market-by-order (MBO) data, keyed by order ID at every price level.
+- `L3_MBO`: Level 3 market-by-order (MBO) data, keyed by order ID at each price level.
 - `L2_MBP`: Level 2 market-by-price (MBP) data, aggregated by price level.
 - `L1_MBP`: Level 1 market-by-price (MBP) top-of-book data, also known as best bid and offer (BBO).
 
@@ -45,10 +47,10 @@ backtests.
 Each `OrderBookDelta` carries a `flags` field using `RecordFlag` bitmask values
 to signal event boundaries to the `DataEngine`:
 
-- `F_LAST`: Marks the final delta in a logical event group. When `buffer_deltas`
-  is enabled, the `DataEngine` accumulates deltas and only publishes to
-  subscribers when it encounters `F_LAST`. Every event group **must** end with
-  a delta that has `F_LAST` set.
+- `F_LAST`: Marks the final delta in a logical event group. When `buffer_deltas` is enabled, the `DataEngine`
+  accumulates deltas and only publishes to subscribers when it encounters `F_LAST`. Each event group **must**
+  end with a delta that has `F_LAST` set. `BacktestNode` also closes each replayed `OrderBookDeltas` batch at
+  this flag. See [order book delta replay](../backtesting/apis-and-runs.md#order-book-delta-replay).
 - `F_SNAPSHOT`: Marks deltas that belong to a snapshot (as opposed to an
   incremental update). Snapshot sequences begin with a `Clear` action followed
   by `Add` deltas reconstructing the full book state. The last delta in a
@@ -126,14 +128,14 @@ Information-driven bars adapt their sampling frequency to market activity rather
 intervals. They are based on the concept of **aggressor side** (whether the trade initiator was a
 buyer or seller) and come in two families: **imbalance** and **runs**.
 
-**Imbalance bars** close when the *net* buy/sell activity reaches a threshold. Each trade contributes
-a signed value: positive for buyer-initiated trades and negative for seller-initiated trades. The bar closes
-when the absolute imbalance reaches the configured step. This means that opposing trades cancel each
-other out, so imbalance bars form more slowly in balanced markets and faster during directional moves.
+**Imbalance bars** close when the absolute *net* buy/sell activity reaches the configured step.
+Each trade contributes a signed value: positive for buyer-initiated trades and negative for
+seller-initiated trades. Opposing trades cancel each other out, so these bars form more slowly in
+balanced markets and faster during directional moves.
 
 **Runs bars** close when *consecutive* activity from the same aggressor side reaches a threshold.
-Unlike imbalance bars, runs bars reset their counter when the aggressor side changes.
-This makes them sensitive to sustained one-sided pressure rather than net imbalance.
+They reset their counter when the aggressor side changes, making them sensitive to sustained
+one-sided pressure rather than net imbalance.
 
 Both families have three variants based on what is measured:
 
@@ -177,10 +179,11 @@ with their parent clock or calendar unit:
 - `MONTH` steps must divide 12 and may equal 12.
 
 Except for `12-MONTH`, use the next larger aggregation when the step equals a parent unit, such as
-`1-HOUR` instead of `60-MINUTE`. In this model, `DAY`, `WEEK`, `YEAR`, threshold,
-information-driven, and `RENKO` bars are not restricted by this fixed-subunit rule. Time
-aggregations must also convert to a duration and nanosecond interval, so an oversized `DAY`,
-`WEEK`, or `YEAR` step is rejected.
+`1-HOUR` instead of `60-MINUTE`.
+
+In this model, `DAY`, `WEEK`, `YEAR`, threshold, information-driven, and `RENKO` bars are not
+restricted by the fixed-subunit rule. Time aggregations must also convert to a duration and
+nanosecond interval, so an oversized `DAY`, `WEEK`, or `YEAR` step is rejected.
 
 Bar types can also be classified as either *standard* or *composite*:
 
@@ -325,7 +328,7 @@ These methods work together in a typical workflow:
 1. `subscribe_bars()` continues the stream with live bars.
 
 The request returns a correlation ID. Historical data arrives through `on_historical_bars()` as a
-`Sequence[Bar]`; live data arrives through `on_bar()` one bar at a time.
+`Sequence[Bar]`. Live data arrives through `on_bar()` one bar at a time.
 
 ```python
 from collections.abc import Sequence
@@ -373,18 +376,18 @@ self.register_indicator_for_bars(bar_type, self.ema)
 Bar aggregators track OHLC prices with the fixed-point `Price` type. The aggregation method
 determines the additional work for each update:
 
-- **Time bars** accumulate OHLCV state per update and use a timer to emit bars.
-- **Threshold bars** (tick, volume, value) add a counter or accumulator check per update.
+- **Time bars**: Accumulate OHLCV state per update and use a timer to emit bars.
+- **Threshold bars**: Tick, volume, and value bars add a counter or accumulator check per update.
   Volume and value bars may split a single large trade across multiple bars when it exceeds the
   remaining threshold.
-- **Information-driven bars** (imbalance, runs) track aggressor side and signed accumulation.
-- **Renko bars** are price-driven and can emit several bars from one large price move.
-- **Composite bars** process an aggregated source bar instead of each underlying tick.
+- **Information-driven bars**: Imbalance and runs bars track aggressor side and signed accumulation.
+- **Renko bars**: Price-driven bars can emit several bars from one large price move.
+- **Composite bars**: Process an aggregated source bar instead of each underlying tick.
 
 ### Time bar configuration
 
-Time bar behavior is controlled through `DataEngineConfig`. The following options
-apply to all time-based aggregation from milliseconds through years:
+`DataEngineConfig` controls time bar behavior. These options apply to all time-based aggregation
+from milliseconds through years:
 
 | Option                              | Type                        | Default     | Description                                                                                                                                                  |
 | :---------------------------------- | :-------------------------- | :---------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -394,6 +397,7 @@ apply to all time-based aggregation from milliseconds through years:
 | `time_bars_build_with_no_updates`   | `bool`                      | `True`      | When `True`, bars are emitted even if no market updates arrived during the interval.                                                                         |
 | `time_bars_origin_offset`           | `dict[BarAggregation, int]` | `{}`        | Maps aggregation types to nanosecond offsets that shift bar alignment.                                                                                       |
 | `time_bars_build_delay`             | `int`                       | `0`         | Delay in microseconds before building a bar. Useful in backtests to ensure data at bar boundary timestamps is processed before the timer fires.              |
+| `time_bars_time_zone`               | `str` or `None`             | `None`      | IANA time zone for daily and longer calendar boundaries, with UTC as the default.                                                                            |
 
 For example, an offset of `34_200_000_000_000` nanoseconds for `BarAggregation.DAY` aligns daily
 bar boundaries to 09:30 UTC.
@@ -407,6 +411,84 @@ config = DataEngineConfig(
     time_bars_skip_first_non_full_bar=True,
 )
 ```
+
+Set `time_bars_time_zone` to align daily, weekly, monthly, and yearly bars to a local calendar.
+For example, this configuration closes daily bars at 09:30 in New York across DST changes:
+
+```python
+from nautilus_trader.config import DataEngineConfig
+from nautilus_trader.model import BarAggregation
+
+config = DataEngineConfig(
+    time_bars_time_zone="America/New_York",
+    time_bars_origin_offset={BarAggregation.DAY: 34_200_000_000_000},
+)
+```
+
+#### Time-zone overrides
+
+For internally aggregated bars, override the engine's configured zone through request or
+subscription parameters:
+
+- On a subscription, pass `params={"time_zone": "UTC"}`.
+- On a historical aggregation request, include `"time_zone"` alongside the `"bar_types"` request
+  parameter.
+
+An explicit `"UTC"` overrides a non-UTC configuration. Subscriptions sharing a live bar type must
+use the same zone. Historical requests with `"update_subscriptions": True` also share that
+instance, so a different zone is rejected. Independent request aggregators can use another zone.
+
+#### Calendar boundaries
+
+Origin offsets apply to nominal local boundaries before DST resolution:
+
+- **DST gaps**: A boundary in a gap shifts forward by the gap.
+- **Repeated boundaries**: A repeated boundary uses its first occurrence.
+- **Month-end clamping**: Only the affected boundary is clamped. Later months keep the nominal origin.
+
+Build delay adds elapsed microseconds after each resolved boundary. Bar timestamps stay UTC UNIX nanoseconds,
+and periods shorter than a day keep UTC alignment. These calendar boundaries do not include exchange sessions,
+holidays, or early closes.
+
+#### Host clock interruptions
+
+**Keep the host clock synchronized** and avoid suspending it during live trading.
+Internally aggregated time bars close on timer dispatch using updates processed so far. A clock
+step or host resume can shift closes until the process restarts. Timestamps can stay on the
+scheduled grid. Overdue calendar bars can carry off-grid timestamps.
+
+1. **Pause trading.** Shut down the [live node](../live.md#live-node-lifecycle) gracefully. Verify
+   clock synchronization.
+1. **Assess impact.** Check affected bars against trusted source data and inspect strategy state.
+1. **Set up the buffer.** If rebuilding, prepare a separate consumer before restart to capture complete
+   bars from the restarted subscription.
+1. **Start a new process with orders disabled.** Keep buffered bars and historical requests away
+   from affected strategies until replay. Both can update a stopped strategy's indicators.
+1. **Rebuild in isolation.** Use a separate cache and backing store, trusted source `ts_init`
+   values, and full interval coverage.
+
+   | Rebuild condition                               | Adjustment                                                                |
+   | ----------------------------------------------- | ------------------------------------------------------------------------- |
+   | Clock wrong at startup                          | Rebuild the whole run                                                     |
+   | Empty bars enabled or partial first bar skipped | Include earlier input to establish a prior close                          |
+   | Live boundaries shifted                         | Rebuild the full warm-up on the live grid and replace overlapping history |
+
+1. **Match boundaries.** In an independent historical request, the first input's `ts_init` anchors
+   the rebuild. Verify that rebuilt boundaries match the restarted subscription.
+1. **Close the final rebuilt bar.** Include an input with `ts_init` at or after the last scheduled close plus any
+   build delay.
+1. **Set replay boundaries.** Keep fully covered rebuilt bars before the first fully covered buffered
+   live interval. Use trusted history before the retained rebuilt bars and buffered bars from that live
+   interval onward. Verify one bar per expected interval across the full warm-up and handoff.
+1. **Verify the handoff.** Use source dispatch and timer close records to check that each source update
+   contributes to exactly one bar. If you cannot verify the handoff, warm up from fully covered live bars alone.
+1. **Reset for replay.** Reset affected indicators and restored strategy state. Keep direct delivery off.
+1. **Replay once, in order.** Update registered indicators and run the strategy's per-bar logic before
+   advancing.
+1. **Preserve lookback.** Carry replay history forward with live bars to cover the strategy's lookback.
+   During replay and live delivery, serve bar-cache reads from fully covered history through the bar being handled.
+1. **Enable orders.** Keep delivery on the same consumer and let the buffer catch up. Confirm live
+   delivery and strategy and indicator readiness first.
 
 ## Timestamps
 
@@ -456,8 +538,8 @@ event time, while `ts_init` usually records local object initialization after re
 
 ### Other notes and considerations
 
-- For data from external sources, `ts_init` is usually the local receipt or normalization time,
-  but clock skew means it is not guaranteed to be greater than or equal to `ts_event`.
+- For data from external sources, `ts_init` is usually the local receipt or normalization time. Clock skew
+  means that `ts_init` is not guaranteed to be greater than or equal to `ts_event`.
 - For data created within NautilusTrader, `ts_init` and `ts_event` can match.
 - Some types with `ts_init` do not have `ts_event` because:
   - The initialization of an object happens at the same time as the event itself.
@@ -465,18 +547,21 @@ event time, while `ts_init` usually records local object initialization after re
 
 #### Persisted data
 
-The `ts_init` field preserves the original initialization timestamp. For venue data this is
-typically receipt time; for internally created data it is the creation time of that object.
+The `ts_init` field preserves the original initialization timestamp. For venue data this is typically receipt
+time. For internally created data it is the creation time of that object.
 
 ## Data flow
 
-From the `DataEngine` onward, data follows the same pathway regardless of
-[environment context](../architecture.md#environment-contexts) (backtest, sandbox,
-live). In live and sandbox modes a venue adapter creates a normalized data
-object and sends it through a channel; in backtests the engine feeds data
-directly. Either way the `DataEngine` stores it in the `Cache` (for cached
-types) and publishes it on the `MessageBus` to subscribed handlers.
-For a step-by-step trace with a sequence diagram, see
+From the `DataEngine` onward, data follows the same pathway in each
+[environment context](../architecture.md#environment-contexts): backtest, sandbox, and live. The entry path
+differs:
+
+- In live and sandbox modes, a venue adapter creates a normalized data object and sends it through
+  a channel.
+- In backtests, the engine feeds data directly.
+
+In each environment, the `DataEngine` stores cached types in the `Cache` and publishes data on the
+`MessageBus` to subscribed handlers. For a step-by-step trace with a sequence diagram, see
 [Data flow: life of a quote tick](../architecture.md#data-flow-life-of-a-quote-tick).
 
 See [Custom data](#custom-data) to define and publish another data type.
@@ -492,10 +577,10 @@ writing them to a catalog. The conversion path depends on the source:
 
 ### Data loaders
 
-Data loaders are specific to a source format. For example, Binance order book CSV data differs from
+Data loaders are specific to a source format: Binance order book CSV data differs from
 [Databento Binary Encoding (DBN)](https://databento.com/docs/knowledge-base/new-users/dbn-encoding/getting-started-with-dbn).
 
-For example, `load_binance_order_book_deltas(...)` reads Binance depth CSV files into a normalized
+`load_binance_order_book_deltas(...)` reads Binance depth CSV files into a normalized
 DataFrame. Convert those rows into `OrderBookDelta` objects with the instrument's price and size
 precision. See the [tutorials](../../tutorials/) for complete catalog and backtest workflows.
 
@@ -503,13 +588,13 @@ precision. See the [tutorials](../../tutorials/) for complete catalog and backte
 
 The PyO3 persistence module provides these wranglers for schema-compatible Arrow IPC streams:
 
-| Wrangler                       | Constructor identity               | Return type              |
-| ------------------------------ | ---------------------------------- | ------------------------ |
-| `OrderBookDeltaDataWrangler`   | Instrument ID and both precisions. | `list[OrderBookDelta]`   |
-| `OrderBookDepth10DataWrangler` | Instrument ID and both precisions. | `list[OrderBookDepth10]` |
-| `QuoteTickDataWrangler`        | Instrument ID and both precisions. | `list[QuoteTick]`        |
-| `TradeTickDataWrangler`        | Instrument ID and both precisions. | `list[TradeTick]`        |
-| `BarDataWrangler`              | Bar type and both precisions.      | `list[Bar]`              |
+| Wrangler                     | Constructor identity               | Return type            |
+| ---------------------------- | ---------------------------------- | ---------------------- |
+| `OrderBookDeltaDataWrangler` | Instrument ID and both precisions. | `list[OrderBookDelta]` |
+| `OrderBookDepthDataWrangler` | Instrument ID and both precisions. | `list[OrderBookDepth]` |
+| `QuoteTickDataWrangler`      | Instrument ID and both precisions. | `list[QuoteTick]`      |
+| `TradeTickDataWrangler`      | Instrument ID and both precisions. | `list[TradeTick]`      |
+| `BarDataWrangler`            | Bar type and both precisions.      | `list[Bar]`            |
 
 Each constructor takes the identity as a string, followed by `price_precision` and
 `size_precision`. Pass the complete Arrow IPC stream as `bytes` to
@@ -517,8 +602,8 @@ Each constructor takes the identity as a string, followed by `price_precision` a
 
 ### Fixed-point precision and raw values
 
-NautilusTrader uses fixed-point arithmetic for `Price` and `Quantity`. Raw values must match the
-scale for their declared precision.
+NautilusTrader uses fixed-point arithmetic for `Price` and `Quantity`. Raw values must match their
+declared precision.
 
 #### Raw value requirements
 
@@ -526,21 +611,40 @@ When constructing `Price` or `Quantity` with `from_raw()`, use a raw value from:
 
 - The `.raw` field of an existing value, such as `price.raw`.
 - NautilusTrader fixed-point conversion functions.
-- Values from Nautilus-produced Arrow data.
 
-:::warning[Unvalidated raw values]
-For a precision below `FIXED_PRECISION`, the raw value must be divisible by
-`10^(FIXED_PRECISION - precision)`. Construction does not reject an invalid multiple, which can
-produce an incorrect value.
+Catalog price and size columns for fixed-point market data use `Decimal128(38, 16)`. Decoded values are
+decimals: use `Price.from_decimal` or `Quantity.from_decimal`. Physical mantissas use the storage scale,
+which can differ from the model's raw integer scale. Use `from_raw()` only for integers at the active model scale.
+
+**Decimal construction**: `from_decimal()` infers precision up to the supported maximum and rounds excess
+fractional digits half to even. Use `from_decimal_dp()` to choose precision explicitly. Unsupported explicit
+precision and out-of-range values still produce errors.
+
+:::warning[Invalid raw values]
+For precision below `FIXED_PRECISION`, the raw value must be divisible by
+`10^(FIXED_PRECISION - precision)`. Raw construction rejects extra fractional digits without rounding:
+
+- **Rust**: `from_raw` panics; `from_raw_checked` returns an error.
+- **Python**: Raises `ValueError`.
+
 :::
 
-#### Legacy raw value correction
+#### Arithmetic and price adjustments
 
-Older catalog writers could introduce floating-point errors by calculating raw values with
-`int(value * FIXED_SCALAR)`. Arrow decoding corrects affected price and quantity values to the
-nearest valid scale multiple for their precision while leaving sentinel values unchanged. These
-catalogs therefore remain readable without migration. The correction adds a small amount of work
-during Arrow decoding.
+These operations can retain raw digits beyond the declared precision:
+
+- **Quantity multiplication (Rust)**: Retains the maximum operand precision.
+- **Continuous-future spread adjustments**: Retain the original price precision.
+
+Arrow can write quantities and adjusted bars with these extra digits, but strict decoding rejects them.
+Before raw reconstruction, serialization, or persistence, explicitly rescale to sufficient precision or round
+the raw values.
+
+#### Legacy raw values
+
+Older catalog writers could introduce floating-point errors with `int(value * FIXED_SCALAR)`. Legacy catalogs
+require explicit migration before runtime queries. Migration does not round raw values; built-in rows with
+extra digits fail. Regenerate affected data or correct its precision or scaling before migration.
 
 ### Transformation pipeline
 
@@ -569,599 +673,56 @@ decimal or string input rather than routing discrete values through binary float
 ## Data catalog
 
 The data catalog stores NautilusTrader data in [Parquet](https://parquet.apache.org) files for
-backtesting, live trading, and research.
-
-### Overview and architecture
-
-`ParquetDataCatalog` is the Python interface to the Rust catalog and DataFusion query engine.
-The Rust model and persistence crates define the Arrow schemas for built-in data. Registered custom
-data supplies its schema and encode/decode handlers at runtime.
-
-Parquet provides compressed columnar storage and cross-language access. The catalog stores these
-files under one root without requiring a separate database service. A local path or object-store
-URI selects the storage backend.
-
-### Initializing
-
-Pass a local path or URI as the first constructor argument:
-
-```python
-from pathlib import Path
-
-from nautilus_trader.persistence import ParquetDataCatalog
-
-
-CATALOG_PATH = Path.cwd() / "catalog"
-catalog = ParquetDataCatalog(str(CATALOG_PATH))
-```
-
-### Filesystem protocols and storage options
-
-The catalog accepts the storage protocols supported by its Rust object-store backend.
-
-#### Supported filesystem protocols
-
-| Storage              | URI schemes        | Common option keys                                                        |
-| -------------------- | ------------------ | ------------------------------------------------------------------------- |
-| Local filesystem     | Plain path, `file` | None.                                                                     |
-| Amazon S3            | `s3`               | `region`, `access_key_id`, `secret_access_key`, `endpoint_url`.           |
-| Google Cloud Storage | `gs`, `gcs`        | `service_account_path`, `service_account_key`, `application_credentials`. |
-| Azure Blob Storage   | `az`, `abfs`       | `account_name`, `account_key`, `sas_token`.                               |
-| HTTP or WebDAV       | `http`, `https`    | None.                                                                     |
-
-Pass credentials and other backend settings through `storage_options`:
-
-```python
-catalog = ParquetDataCatalog(
-    "s3://my-bucket/nautilus-data/",
-    storage_options={
-        "access_key_id": "your-key",
-        "secret_access_key": "your-secret",
-        "region": "us-east-1",
-    },
-)
-
-azure_catalog = ParquetDataCatalog(
-    "abfs://container@account.dfs.core.windows.net/nautilus-data/",
-    storage_options={"account_key": "your-account-key"},
-)
-```
-
-### Writing data
-
-Use the writer for the concrete data type. Instrument definitions and custom data have separate
-writers.
-
-```python
-catalog.write_instruments([instrument])
-catalog.write_quote_ticks(quote_ticks)
-
-catalog.write_trade_ticks(
-    trade_ticks,
-    start=1704067200000000000,
-    end=1704153600000000000,
-)
-
-catalog.write_bars(bars, skip_disjoint_check=True)
-```
-
-The built-in market-data writers are:
-
-- `write_quote_ticks`
-- `write_trade_ticks`
-- `write_order_book_deltas`
-- `write_order_book_depths`
-- `write_bars`
-- `write_mark_price_updates`
-- `write_index_price_updates`
-- `write_option_greeks`
-
-Each writer accepts optional `start` and `end` overrides as UNIX nanoseconds. The data in one call
-must have one identity, such as one instrument ID or bar type, and must be ordered by `ts_init`.
-
-### File naming and data organization
-
-The catalog names files from their timestamp range with the pattern
-`{start_timestamp}_{end_timestamp}.parquet`. It converts each ISO 8601 timestamp to a filename-safe
-form by replacing `:` and `.` with `-`.
-
-Built-in data is organized in directories by data type and identifier. For instrument IDs and bar
-types, the catalog removes `/` and replaces `^` with `_` when creating the URI-safe directory name:
-
-```text
-catalog/
-├── data/
-│   ├── quotes/
-│   │   └── EURUSD.SIM/
-│   │       └── 2024-01-01T00-00-00-000000000Z_2024-01-01T23-59-59-999999999Z.parquet
-│   └── trades/
-│       └── BTCUSD.BINANCE/
-│           └── 2024-01-01T00-00-00-000000000Z_2024-01-01T23-59-59-999999999Z.parquet
-```
-
-Custom data uses `data/custom/<type_name>/` with optional identifier path segments.
-
-:::warning[Overlapping writes]
-By default, overlapping writes raise an `OSError` to maintain data integrity.
-Set `skip_disjoint_check=True` only when the overlap is intentional.
-:::
-
-### Reading data
-
-Use a typed query when the expected return type is known. `start` and `end` are UNIX nanoseconds:
-
-```python
-quotes = catalog.query_quote_ticks(
-    identifiers=["EUR/USD.SIM"],
-    start=1704067200000000000,
-    end=1704153600000000000,
-)
-
-trades = catalog.query_trade_ticks(
-    identifiers=["BTC/USD.BINANCE"],
-    start=1704067200000000000,
-    end=1704153600000000000,
-)
-```
-
-### `BacktestDataConfig`: backtest data
-
-`BacktestDataConfig` defines the catalog data that a `BacktestNode` loads for one run.
-
-#### Core parameters
-
-- `data_type` is one of `QuoteTick`, `TradeTick`, `Bar`, `OrderBookDelta`, `OrderBookDepth10`,
-  `MarkPriceUpdate`, `IndexPriceUpdate`, `FundingRateUpdate`, `InstrumentStatus`, `OptionGreeks`, or
-  `InstrumentClose`.
-- `catalog_path` identifies the catalog root.
-- One of `instrument_id`, `instrument_ids`, or `bar_types` is required.
-- `start_time` and `end_time` are optional UNIX nanosecond bounds.
-- `filter_expr` is an optional DataFusion SQL predicate.
-- `catalog_fs_protocol` prefixes `catalog_path` for remote storage.
-- `catalog_fs_rust_storage_options` supplies the Rust backend options. If it is unset,
-  `BacktestNode` falls back to `catalog_fs_storage_options`.
-- For bars, `bar_spec` combines with the instrument ID to select an `EXTERNAL` bar type. Explicit
-  `bar_types` can select internal, external, or composite bars.
-- `optimize_file_loading` registers whole directories when possible.
-
-#### Basic usage examples
-
-```python
-from nautilus_trader.config import BacktestDataConfig
-from nautilus_trader.model import BarAggregation
-from nautilus_trader.model import BarSpecification
-from nautilus_trader.model import InstrumentId
-from nautilus_trader.model import PriceType
-
-quote_data = BacktestDataConfig(
-    data_type="QuoteTick",
-    catalog_path="/path/to/catalog",
-    instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
-    start_time=1704067200000000000,
-    end_time=1704153600000000000,
-)
-
-trade_data = BacktestDataConfig(
-    data_type="TradeTick",
-    catalog_path="/path/to/catalog",
-    instrument_ids=[
-        InstrumentId.from_str("BTC/USD.BINANCE"),
-        InstrumentId.from_str("ETH/USD.BINANCE"),
-    ],
-)
-
-bar_data = BacktestDataConfig(
-    data_type="Bar",
-    catalog_path="/path/to/catalog",
-    instrument_id=InstrumentId.from_str("AAPL.NASDAQ"),
-    bar_spec=BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST),
-)
-```
-
-This bar config selects `AAPL.NASDAQ-5-MINUTE-LAST-EXTERNAL`.
-
-#### Cloud storage and filtering
-
-```python
-book_data = BacktestDataConfig(
-    data_type="OrderBookDelta",
-    catalog_path="my-bucket/nautilus-data",
-    catalog_fs_protocol="s3",
-    catalog_fs_rust_storage_options={
-        "access_key_id": "your-access-key",
-        "secret_access_key": "your-secret-key",
-        "region": "us-east-1",
-    },
-    instrument_id=InstrumentId.from_str("BTC/USD.COINBASE"),
-    filter_expr="ts_init >= 1704067200000000000",
-)
-```
-
-#### Integration with BacktestRunConfig
-
-Pass the data configurations to `BacktestRunConfig`:
-
-```python
-from nautilus_trader.config import BacktestDataConfig
-from nautilus_trader.config import BacktestRunConfig
-from nautilus_trader.config import BacktestVenueConfig
-from nautilus_trader.model import AccountType
-from nautilus_trader.model import BookType
-from nautilus_trader.model import InstrumentId
-from nautilus_trader.model import OmsType
-
-data_configs = [
-    BacktestDataConfig(
-        data_type="QuoteTick",
-        catalog_path="/path/to/catalog",
-        instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
-    ),
-]
-
-run_config = BacktestRunConfig(
-    venues=[
-        BacktestVenueConfig(
-            name="SIM",
-            oms_type=OmsType.HEDGING,
-            account_type=AccountType.MARGIN,
-            book_type=BookType.L1_MBP,
-            starting_balances=["1_000_000 USD"],
-        ),
-    ],
-    data=data_configs,
-    start=1704067200000000000,
-    end=1704153600000000000,
-)
-```
-
-#### Data loading process
-
-When a backtest runs, the `BacktestNode` processes each `BacktestDataConfig`:
-
-1. Create a `ParquetDataCatalog` from the configuration.
-1. Load the required instrument definitions while building the engine.
-1. Build and run a DataFusion query from the configuration fields.
-1. Sort merged data by `ts_init` and add it to the backtest engine.
-
-### Direct catalog access
-
-Use `ParquetDataCatalog` to query or write a catalog directly. Use `BacktestDataConfig` when a
-`BacktestNode` should load catalog data for a run. `LiveNodeConfig` has no counterpart for loading
-catalog data; request historical data through a configured data client or query the catalog
-directly. Its `streaming` field configures feather writing only.
-
-### Querying and filtering
-
-The generic query takes a catalog directory name such as `quotes`, `trades`, or `bars`. Use it when
-you need the `files` or `optimize_file_loading` controls:
-
-```python
-catalog.query(
-    data_type="quotes",
-    identifiers=["EUR/USD.SIM"],
-    start=1704067200000000000,
-    end=1704153600000000000,
-    where_clause="ts_event <= ts_init",
-    files=None,
-)
-```
-
-Typed methods such as `query_quote_ticks`, `query_trade_ticks`, and `query_bars` return the concrete
-model type. `query_custom_data` resolves custom decoders through the runtime registry. `query`, the
-typed market-data query methods, and `query_custom_data` use UNIX nanosecond time bounds and accept
-a DataFusion SQL `where_clause`.
-
-:::warning[Time-zone database mismatch]
-With the current `Cargo.lock`, DataFusion SQL temporal functions resolve named time zones with the
-transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operations use Jiff 0.2.35
-with its bundled IANA 2026c database. Zone results can differ when zone rules change or historical
-data is corrected after 2025b until DataFusion migrates.
-
-If RustSec files unmaintained advisories for `chrono` or `chrono-tz`, maintain matching documented
-ignores in `.cargo/audit.toml` and `deny.toml` until DataFusion migrates.
-:::
-
-### Catalog operations
-
-Catalog operations rename, consolidate, or delete data files.
-
-#### Reset file names
-
-Reset Parquet file names to match their content timestamps so filename-based filtering remains
-accurate. `reset_all_file_names()` processes the entire catalog; `reset_data_file_names(...)`
-targets a data path. Supply an instrument ID for data types partitioned by instrument. Without one,
-the operation recursively reads the type directory and moves the renamed files into that directory.
-
-```python
-catalog.reset_all_file_names()
-catalog.reset_data_file_names("quotes", "EUR/USD.SIM")
-catalog.reset_data_file_names("trades", "BTC/USD.BINANCE")
-```
-
-#### Consolidate catalog
-
-Combine small Parquet files to reduce file count and query overhead.
-With no bounds, `consolidate_catalog()` processes each leaf data directory in the catalog.
-`consolidate_data(...)` operates on one directory; supply an instrument ID for data types
-partitioned by instrument.
-
-```python
-catalog.consolidate_catalog()
-
-catalog.consolidate_catalog(
-    start=1704067200000000000,
-    end=1704153600000000000,
-    ensure_contiguous_files=True,
-)
-
-catalog.consolidate_data(
-    "quotes",
-    instrument_id="EUR/USD.SIM",
-    start=1704067200000000000,
-    end=1706745600000000000,
-)
-```
-
-#### Consolidate catalog by period
-
-Split data files into fixed periods. Durations and time bounds use nanoseconds. Both methods accept
-optional bounds. Supply an identifier to the data-type method for data partitioned by instrument.
-
-The catalog-wide method processes quotes, trades, order book deltas, order book depths, bars, index
-prices, mark prices, instrument closes, and registered custom types. It logs a warning and skips
-other types.
-
-```python
-DAY_NS = 86_400_000_000_000
-HOUR_NS = 3_600_000_000_000
-
-catalog.consolidate_catalog_by_period(period_nanos=DAY_NS)
-
-catalog.consolidate_catalog_by_period(
-    period_nanos=HOUR_NS,
-    start=1704067200000000000,
-    end=1704153600000000000,
-)
-
-catalog.consolidate_data_by_period(
-    type_name="quotes",
-    identifier="EUR/USD.SIM",
-    period_nanos=HOUR_NS,
-)
-
-catalog.consolidate_data_by_period(
-    type_name="trades",
-    identifier="EUR/USD.SIM",
-    period_nanos=HOUR_NS,
-    start=1704067200000000000,
-    end=1706745600000000000,
-)
-```
-
-#### Delete data range
-
-Delete data within a time range, optionally limited to one data type and instrument. Omitting
-`start` extends the range to the beginning; omitting `end` extends it to the end. For
-`delete_data_range(...)`, omitting both bounds removes all matching data. Supply an instrument ID
-for data partitioned by instrument.
-
-`delete_data_range(...)` supports quotes, trades, bars, order book deltas, order book depth 10, and
-registered custom types. Pass `order_book_depth10` for order book depth 10 and `custom/<TypeName>`
-for custom data, such as `custom/MarketTickPython`.
-
-`delete_catalog_range(...)` continues after unsupported directories, logs a warning, and leaves
-their data unchanged. It also skips order book depth directories because their stored path name
-differs from the direct method's type name. Use `delete_data_range(...)` when you need to confirm
-that the requested type is supported.
-
-```python
-catalog.delete_catalog_range(
-    start=1704067200000000000,
-    end=1704153600000000000,
-)
-
-catalog.delete_catalog_range(end=1704067200000000000)
-
-catalog.delete_data_range(
-    type_name="quotes",
-    instrument_id="BTC/USD.BINANCE",
-)
-
-catalog.delete_data_range(
-    type_name="trades",
-    instrument_id="EUR/USD.SIM",
-    start=1704067200000000000,
-    end=1706745600000000000,
-)
-```
-
-:::danger[Permanent data removal]
-Delete operations cannot be undone. The catalog splits partially overlapping files to preserve data
-outside the range.
-:::
-
-### Feather streaming and conversion
-
-The Python API exposes `StreamingFeatherWriter` for direct streaming and accepts `StreamingConfig`
-through `BacktestEngineConfig` when running a `BacktestNode`. The node owns the writer lifecycle and
-writes each run below `<catalog_path>/backtest/<instance_id>`. Use
-`ParquetDataCatalog.convert_stream_to_data()` to convert a completed Feather stream to Parquet.
+backtesting, live trading, and research. See the [data catalog guide](catalog.md) for
+initialization, storage options, writing, querying, and file operations.
 
 ## Data migrations
 
 The `nautilus_model` crate defines the internal data format. NautilusTrader serializes these models
 as Arrow record batches and stores them in Parquet files.
 
-Use the migration utilities when changing
-[precision modes](../../getting_started/installation.md#precision-mode) or schemas.
-
-### Migration tools
-
-The `nautilus_persistence` crate provides two utilities:
-
-#### `to-json`
-
-`to-json` converts Parquet files to JSON and preserves their metadata:
-
-- Creates two files:
-
-  - `<input>.json`: Deserialized data.
-  - `<input>.metadata.json`: Schema metadata and row group configuration.
-
-- Automatically detects data type from filename:
-
-  - `OrderBookDelta`: File name contains `deltas` or `order_book_delta`.
-  - `QuoteTick`: File name contains `quotes` or `quote_tick`.
-  - `TradeTick`: File name contains `trades` or `trade_tick`.
-  - `Bar`: File name contains `bars`.
-
-#### `to-parquet`
-
-`to-parquet` converts JSON back to Parquet:
-
-- Reads both the data JSON and metadata JSON files.
-- Preserves row group sizes from original metadata.
-- Uses ZSTD compression.
-- Creates `<input>.parquet`.
-
-### Migration process
-
-These examples use trade data. Run each command from `crates/persistence`.
-
-#### Migrating from standard-precision (64-bit) to high-precision (128-bit)
-
-Convert a standard-precision schema to a high-precision schema:
-
-:::note
-For catalogs that used the `Int64` and `UInt64` Arrow data types for prices and sizes, build the
-initial `to-json` conversion from
-[commit `e284162`](https://github.com/nautechsystems/nautilus_trader/commit/e284162cf27a3222115aeb5d10d599c8cf09cf50).
-:::
-
-1. Convert standard-precision Parquet to JSON:
-
-   ```bash
-   cargo run --features python --bin to-json -- trades.parquet
-   ```
-
-   This creates `trades.json` and `trades.metadata.json`.
-
-1. Convert the JSON to high-precision Parquet:
-
-   ```bash
-   cargo run --features "python high-precision" --bin to-parquet -- trades.json
-   ```
-
-   This creates `trades.parquet` with the high-precision schema.
-
-#### Migrating schema changes
-
-Convert data from one schema version to another:
-
-1. Convert the old-schema Parquet file to JSON:
-
-   For a high-precision source, replace `--features python` with
-   `--features "python high-precision"`.
-
-   ```bash
-   cargo run --features python --bin to-json -- trades.parquet
-   ```
-
-   This creates `trades.json` and `trades.metadata.json`.
-
-1. Switch to the new schema version:
-
-   ```bash
-   git checkout <new-version>
-   ```
-
-1. Convert the JSON to Parquet with the new schema:
-
-   ```bash
-   cargo run --features "python high-precision" --bin to-parquet -- trades.json
-   ```
-
-   This creates `trades.parquet` with the new schema.
-
-### Best practices
-
-- Test migrations with a small dataset first.
-- Back up the original files.
-- Verify data integrity after migration.
-- Perform migrations in a staging environment before applying them to production data.
+Use `nautilus catalog migrate-parquet` to rewrite a catalog written with an earlier schema or
+[precision mode](../../getting_started/installation.md#precision-mode) into the current Arrow format.
+See [Migrate a Parquet catalog](../../how_to/migrate_parquet_catalog.md) for the dry run, remote
+storage options, and the migration report.
 
 ## Custom data
 
-Custom payloads use `DataType` for identity and routing and `CustomData` as the common wrapper.
-Pure Python payloads can use the fallback wrapper without registration for in-process routing.
-Register a type before reconstructing it from JSON or using Arrow, Parquet, or Feather persistence.
-Same-binary Rust types can register native handlers; live-only Rust types may omit Arrow support.
-Every Python payload wrapped in `CustomData`, including an unregistered in-process payload, must
-expose `ts_event` and `ts_init` as UNIX nanosecond timestamps.
+Custom payloads use `DataType` for identity and routing and `CustomData` as the common wrapper:
+
+- **Python payloads**: Pure Python payloads can use the fallback wrapper without registration for in-process
+  routing. Each Python payload wrapped in `CustomData`, including an unregistered in-process payload, must
+  expose `ts_event` and `ts_init` as UNIX nanosecond timestamps.
+- **Registration**: Register a type before reconstructing it from JSON or using Arrow, Parquet,
+  or Feather persistence.
+- **Rust payloads**: Same-binary Rust types can register native handlers. Live-only Rust types may omit Arrow
+  support.
 
 See [Custom data](../custom_data.md) for the registry, wrapper, and persistence architecture.
 
 ### Pure Python catalog example
 
-A Python class used with the catalog supplies timestamps, JSON callbacks, an Arrow schema, and
-Arrow batch callbacks. Register it once during startup:
+A Python class used with the catalog supplies timestamps, JSON callbacks, an Arrow schema, and Arrow batch
+callbacks. `@customdataclass` generates the serialization methods and schema from the class annotations. It
+also supplies `ts_event` and `ts_init`. Pass them to the constructor without declaring them as dataclass
+fields.
+
+Register the class once during startup:
 
 ```python
-import json
-from dataclasses import asdict
-from dataclasses import dataclass
-from typing import ClassVar
-
-import pyarrow as pa
-
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
+from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import register_custom_data_class
+from nautilus_trader.model.custom import customdataclass
 from nautilus_trader.persistence import ParquetDataCatalog
 
 
-@dataclass
+@customdataclass()
 class MarketTickPython:
-    _schema: ClassVar[pa.Schema] = pa.schema(
-        {
-            "symbol": pa.string(),
-            "price": pa.float64(),
-            "volume": pa.int64(),
-            "ts_event": pa.uint64(),
-            "ts_init": pa.uint64(),
-        },
-    )
-
     symbol: str = ""
     price: float = 0.0
     volume: int = 0
-    ts_event: int = 0
-    ts_init: int = 0
-
-    @classmethod
-    def type_name_static(cls) -> str:
-        return cls.__name__
-
-    def to_json(self) -> str:
-        return json.dumps(asdict(self))
-
-    @classmethod
-    def from_json(cls, data: dict) -> "MarketTickPython":
-        return cls(**data)
-
-    def encode_record_batch_py(self, items: list) -> pa.RecordBatch:
-        return pa.RecordBatch.from_pylist(
-            [asdict(item) for item in items],
-            schema=self._schema,
-        )
-
-    @classmethod
-    def decode_record_batch_py(
-        cls,
-        metadata: dict,
-        batch: pa.RecordBatch,
-    ) -> list["MarketTickPython"]:
-        return [cls(**row) for row in batch.to_pylist()]
 
 
 register_custom_data_class(MarketTickPython)
@@ -1176,11 +737,25 @@ wrapped = [
 ]
 
 catalog.write_custom_data(wrapped)
-result = catalog.query_custom_data("MarketTickPython")
+result = catalog.query_custom_data(NautilusDataType.Custom("MarketTickPython"))
 ticks = [item.data for item in result]
 ```
 
-The registered Arrow schema must contain `ts_init`, which the catalog uses for time filtering.
+A hand-written class can supply the same surface itself: `ts_event` and `ts_init`,
+`type_name_static()`, `to_json()`, `from_json()`, `encode_record_batch_py()`, and
+`decode_record_batch_py()`.
+
+**Arrow schema requirements**:
+
+- Registration reads the schema from a `_schema` class attribute, falling back to an
+  `arrow_schema_py()` class method. `encode_record_batch_py` must produce batches matching it.
+- The schema must contain `ts_init`, which the catalog uses for time filtering.
+- Any `ts_event` or `ts_init` fields must use `timestamp("ns", tz="UTC")`.
+
+If `ts_init` is missing or either timestamp field has the wrong type, `write_custom_data` raises
+rather than writing a file that cannot be queried.
+
+Convert files written earlier with integer timestamps using `nautilus catalog migrate-parquet`.
 Custom writes must be in ascending `ts_init` order.
 
 `BacktestDataConfig` accepts built-in catalog data types, not arbitrary custom types. To replay the
@@ -1213,13 +788,16 @@ def on_data(self, data: CustomData) -> None:
         tick = data.data
 ```
 
-`publish_data` derives the message-bus topic from its `data_type` argument, including that
-argument's metadata. This argument can override the `CustomData` wrapper's own `data_type`; use the
-same value for both unless the override is intentional.
+`publish_data` derives the message-bus topic from its `data_type` argument, including that argument's
+metadata. This argument can override the `CustomData` wrapper's own `data_type`. Use the same value for both
+unless the override is intentional.
 
-`on_data` receives all subscribed custom data, so inspect `data_type` before using `.data`. With no
-`client_id`, `subscribe_data` installs only the local message-bus subscription. Supplying a
-`client_id` also sends the subscription request to that data client.
+`on_data` receives all subscribed custom data, so inspect `data_type` before using `.data`.
+
+For `subscribe_data`:
+
+- Without `client_id`, it installs only the local message-bus subscription.
+- With `client_id`, it also sends the subscription request to that data client.
 
 ### Cache storage
 

@@ -48,7 +48,7 @@ alloy::sol! {
 /// of the typed action; `action` may be `None`. The `action` JSON value is only
 /// consumed as a fallback when `action_bytes` is `None` (kept for ad-hoc test
 /// payloads built via `json!`).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SignRequest {
     pub action: Option<Value>,         // Fallback when action_bytes is None
     pub action_bytes: Option<Vec<u8>>, // Pre-serialized MessagePack (preferred)
@@ -60,7 +60,7 @@ pub struct SignRequest {
 }
 
 /// Bundle containing signature for Hyperliquid requests.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SignatureBundle {
     pub signature: HyperliquidSignature,
 }
@@ -169,16 +169,15 @@ impl HyperliquidEip712Signer {
 
         let timestamp = request.time_nonce.as_millis() as u64;
         hasher.update(timestamp.to_be_bytes());
-
         if let Some(vault_addr) = request.vault_address {
-            hasher.update([1u8]);
+            hasher.update([1_u8]);
             hasher.update(vault_addr.as_bytes());
         } else {
-            hasher.update([0u8]);
+            hasher.update([0_u8]);
         }
 
         if let Some(expires_after) = request.expires_after {
-            hasher.update([0u8]);
+            hasher.update([0_u8]);
             hasher.update(expires_after.to_be_bytes());
         }
 
@@ -196,7 +195,7 @@ impl HyperliquidEip712Signer {
         let r = signature.r();
         let s = signature.s();
         let v = signature.v();
-        let v_byte = if v { 28u8 } else { 27u8 };
+        let v_byte = if v { 28_u8 } else { 27_u8 };
 
         Ok(HyperliquidSignature::new(
             format!("0x{r:064x}"),
@@ -244,7 +243,7 @@ mod tests {
                 "amount": "100.000"
             })),
             action_bytes: None,
-            time_nonce: TimeNonce::from_millis(1640995200000),
+            time_nonce: TimeNonce::from_millis(1_640_995_200_000),
             action_type: HyperliquidActionType::L1,
             is_testnet: false,
             vault_address: None,
@@ -272,7 +271,7 @@ mod tests {
         let request = SignRequest {
             action: None,
             action_bytes: None,
-            time_nonce: TimeNonce::from_millis(1640995200000),
+            time_nonce: TimeNonce::from_millis(1_640_995_200_000),
             action_type: HyperliquidActionType::L1,
             is_testnet: false,
             vault_address: None,
@@ -346,6 +345,77 @@ mod tests {
     }
 
     #[rstest]
+    #[case("limit")]
+    #[case("trigger")]
+    #[case("batch_modify")]
+    fn test_order_decimal_signing_matches_python_sdk(
+        #[case] case_name: &str,
+        #[values(false, true)] is_testnet: bool,
+    ) {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/order_decimal_signing.json"))
+                .unwrap();
+        let case = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == case_name)
+            .unwrap();
+        let action: HyperliquidExchangeAction =
+            serde_json::from_value(case["input"].clone()).unwrap();
+        let action_bytes = rmp_serde::to_vec_named(&action).unwrap();
+        let key = EvmPrivateKey::new(
+            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        )
+        .unwrap();
+        let signer = HyperliquidEip712Signer::new(&key).unwrap();
+
+        let request = SignRequest {
+            action: None,
+            action_bytes: Some(action_bytes.clone()),
+            time_nonce: TimeNonce::from_millis(i128::from(fixture["nonce"].as_u64().unwrap())),
+            action_type: HyperliquidActionType::L1,
+            is_testnet,
+            vault_address: None,
+            expires_after: None,
+        };
+
+        let connection_id = signer.compute_connection_id(&request).unwrap();
+        let signature = signer.sign_l1_action(&request).unwrap();
+
+        let expected_signature = &case[if is_testnet {
+            "testnet_signature"
+        } else {
+            "mainnet_signature"
+        }];
+
+        let expected_r = format!(
+            "0x{:0>64}",
+            expected_signature["r"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x")
+        );
+        let expected_s = format!(
+            "0x{:0>64}",
+            expected_signature["s"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x")
+        );
+
+        assert_eq!(serde_json::to_value(&action).unwrap(), case["action"]);
+        assert_eq!(hex::encode(action_bytes), case["msgpack"].as_str().unwrap());
+        assert_eq!(
+            hex::encode(connection_id),
+            case["connection_id"].as_str().unwrap()
+        );
+        assert_eq!(signature.r.expose_secret(), expected_r);
+        assert_eq!(signature.s.expose_secret(), expected_s);
+        assert_eq!(signature.v, expected_signature["v"].as_u64().unwrap());
+    }
+
+    #[rstest]
     fn test_sign_user_signed_returns_error() {
         let private_key = EvmPrivateKey::new(
             "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
@@ -356,7 +426,7 @@ mod tests {
         let request = SignRequest {
             action: Some(json!({"type": "order"})),
             action_bytes: None,
-            time_nonce: TimeNonce::from_millis(1640995200000),
+            time_nonce: TimeNonce::from_millis(1_640_995_200_000),
             action_type: HyperliquidActionType::UserSigned,
             is_testnet: false,
             vault_address: None,
@@ -439,7 +509,7 @@ mod tests {
         let request = SignRequest {
             action: None,
             action_bytes: Some(action_bytes),
-            time_nonce: TimeNonce::from_millis(1640995200000),
+            time_nonce: TimeNonce::from_millis(1_640_995_200_000),
             action_type: HyperliquidActionType::L1,
             is_testnet: true, // source = "b"
             vault_address: None,
@@ -527,14 +597,14 @@ mod tests {
         let without_expiry = SignRequest {
             action: None,
             action_bytes: Some(action_bytes),
-            time_nonce: TimeNonce::from_millis(1640995200000),
+            time_nonce: TimeNonce::from_millis(1_640_995_200_000),
             action_type: HyperliquidActionType::L1,
             is_testnet: true,
             vault_address: None,
             expires_after: None,
         };
         let with_expiry = SignRequest {
-            expires_after: Some(1640995260000),
+            expires_after: Some(1_640_995_260_000),
             ..without_expiry.clone()
         };
 
@@ -576,7 +646,7 @@ mod tests {
         let request = SignRequest {
             action: None,
             action_bytes: Some(action_bytes),
-            time_nonce: TimeNonce::from_millis(1640995200000),
+            time_nonce: TimeNonce::from_millis(1_640_995_200_000),
             action_type: HyperliquidActionType::L1,
             is_testnet: true,
             vault_address: Some(
@@ -757,7 +827,7 @@ mod tests {
         let request = SignRequest {
             action: None,
             action_bytes: Some(action_bytes),
-            time_nonce: TimeNonce::from_millis(1733833200000), // Dec 10, 2024
+            time_nonce: TimeNonce::from_millis(1_733_833_200_000), // Dec 10, 2024
             action_type: HyperliquidActionType::L1,
             is_testnet: true, // source = "b"
             vault_address: None,

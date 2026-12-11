@@ -29,7 +29,10 @@ use nautilus_common::{
     live::runner::replace_data_event_sender,
     messages::{
         DataEvent, DataResponse,
-        data::{RequestBars, RequestBookSnapshot, RequestFundingRates, RequestTrades},
+        data::{
+            RequestBars, RequestBookSnapshot, RequestFundingRates, RequestInstruments,
+            RequestTrades,
+        },
     },
     testing::wait_until_async,
 };
@@ -234,10 +237,7 @@ async fn create_dydx_data_client(
         Some(retry_config),
     )
     .unwrap();
-    let instruments = http_client
-        .request_instruments(None, None, None)
-        .await
-        .unwrap();
+    let instruments = http_client.request_instruments(None).await.unwrap();
     http_client.cache_instruments(instruments);
 
     let ws_client = DydxWebSocketClient::new_public_with_cache(
@@ -327,7 +327,7 @@ async fn test_data_client_request_trades_sends_empty_response_on_error() {
     match recv_data_response(&mut rx).await {
         DataResponse::Trades(response) => {
             assert_eq!(response.correlation_id, request_id);
-            assert_eq!(response.instrument_id, instrument_id);
+            assert_eq!(response.instrument_ids, vec![instrument_id]);
             assert!(response.data.is_empty());
         }
         response => panic!("Expected trades response, was {response:?}"),
@@ -396,12 +396,64 @@ async fn test_data_client_request_funding_rates_sends_empty_response_on_error() 
 
 #[rstest]
 #[tokio::test]
+async fn test_reset_cancels_pending_instrument_request() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (seen, gate) = (Arc::clone(&entered), Arc::clone(&release));
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let router = Router::new().route(
+        "/v4/perpetualMarkets",
+        get(move || {
+            let (seen, gate, called) = (Arc::clone(&seen), Arc::clone(&gate), Arc::clone(&called));
+            async move {
+                if called.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    seen.notify_one();
+                    gate.notified().await;
+                }
+
+                axum::Json(load_test_instruments())
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (mut client, mut events) = create_dydx_data_client(addr).await;
+    let request_id = UUID4::new();
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            Some(*DYDX_CLIENT_ID),
+            Some(client.venue()),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+
+    client.reset().unwrap();
+    release.notify_one();
+    client.disconnect().await.unwrap();
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    server.abort();
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_request_instruments_returns_all_active_markets() {
     let (addr, _state) = start_test_server().await.unwrap();
     let base_url = format!("http://{addr}");
 
     let client = DydxHttpClient::new(Some(base_url), 30, None, DydxNetwork::Mainnet, None).unwrap();
-    let instruments = client.request_instruments(None, None, None).await.unwrap();
+    let instruments = client.request_instruments(None).await.unwrap();
 
     // All active markets from fixture (BTC-USD, ETH-USD, SOL-USD)
     assert_eq!(instruments.len(), 3);
@@ -426,7 +478,7 @@ async fn test_instrument_properties_btc() {
     let base_url = format!("http://{addr}");
 
     let client = DydxHttpClient::new(Some(base_url), 30, None, DydxNetwork::Mainnet, None).unwrap();
-    let instruments = client.request_instruments(None, None, None).await.unwrap();
+    let instruments = client.request_instruments(None).await.unwrap();
 
     let btc = instruments
         .iter()
@@ -446,7 +498,7 @@ async fn test_instrument_properties_eth() {
     let base_url = format!("http://{addr}");
 
     let client = DydxHttpClient::new(Some(base_url), 30, None, DydxNetwork::Mainnet, None).unwrap();
-    let instruments = client.request_instruments(None, None, None).await.unwrap();
+    let instruments = client.request_instruments(None).await.unwrap();
 
     let eth = instruments
         .iter()
@@ -464,7 +516,7 @@ async fn test_instrument_caching() {
     let base_url = format!("http://{addr}");
 
     let client = DydxHttpClient::new(Some(base_url), 30, None, DydxNetwork::Mainnet, None).unwrap();
-    let instruments = client.request_instruments(None, None, None).await.unwrap();
+    let instruments = client.request_instruments(None).await.unwrap();
 
     // Cache instruments
     client.cache_instruments(instruments);
@@ -483,7 +535,7 @@ async fn test_cache_single_instrument() {
     let base_url = format!("http://{addr}");
 
     let client = DydxHttpClient::new(Some(base_url), 30, None, DydxNetwork::Mainnet, None).unwrap();
-    let instruments = client.request_instruments(None, None, None).await.unwrap();
+    let instruments = client.request_instruments(None).await.unwrap();
 
     let btc = instruments
         .into_iter()
@@ -664,7 +716,7 @@ async fn test_empty_instruments_response() {
     let base_url = format!("http://{addr}");
     let client = DydxHttpClient::new(Some(base_url), 5, None, DydxNetwork::Mainnet, None).unwrap();
 
-    let instruments = client.request_instruments(None, None, None).await.unwrap();
+    let instruments = client.request_instruments(None).await.unwrap();
     assert!(instruments.is_empty());
 }
 
@@ -680,7 +732,7 @@ async fn test_network_error() {
     )
     .unwrap();
 
-    let result = client.request_instruments(None, None, None).await;
+    let result = client.request_instruments(None).await;
     assert!(result.is_err());
 }
 
@@ -717,7 +769,7 @@ async fn test_server_error_500() {
     )
     .unwrap();
 
-    let result = client.request_instruments(None, None, None).await;
+    let result = client.request_instruments(None).await;
     assert!(result.is_err());
 }
 
@@ -754,7 +806,7 @@ async fn test_server_error_429_rate_limit() {
     )
     .unwrap();
 
-    let result = client.request_instruments(None, None, None).await;
+    let result = client.request_instruments(None).await;
     assert!(result.is_err());
 }
 
@@ -779,7 +831,7 @@ async fn test_malformed_json_response() {
     let base_url = format!("http://{addr}");
     let client = DydxHttpClient::new(Some(base_url), 5, None, DydxNetwork::Mainnet, None).unwrap();
 
-    let result = client.request_instruments(None, None, None).await;
+    let result = client.request_instruments(None).await;
     assert!(result.is_err());
 }
 

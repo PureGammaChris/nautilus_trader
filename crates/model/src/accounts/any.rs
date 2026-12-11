@@ -28,6 +28,7 @@ use crate::{
     accounts::{Account, BettingAccount, CashAccount, MarginAccount, WalletAccount},
     enums::{AccountType, LiquiditySide},
     events::{AccountState, OrderFilled},
+    fees::MakerTakerFeeRates,
     identifiers::AccountId,
     instruments::InstrumentAny,
     position::Position,
@@ -35,7 +36,7 @@ use crate::{
 };
 
 /// Represents any account type, so accounts can be held in one collection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[enum_dispatch(Account)]
 pub enum AccountAny {
     /// A margin account holding leveraged positions.
@@ -72,7 +73,20 @@ impl AccountAny {
 
     #[must_use]
     pub fn events(&self) -> Vec<AccountState> {
-        Account::events(self)
+        self.events_ref().to_vec()
+    }
+
+    /// Borrows the retained account state events in application order.
+    #[must_use]
+    pub fn events_ref(&self) -> &[AccountState] {
+        let base = match self {
+            Self::Margin(account) => &account.base,
+            Self::Cash(account) => &account.base,
+            Self::Betting(account) => &account.base,
+            Self::Wallet(account) => &account.base,
+        };
+
+        base.events.as_slice()
     }
 
     /// Applies an account state event to update the account.
@@ -123,7 +137,6 @@ impl AccountAny {
         };
 
         let mut account = Self::from_state_checked(init_event.clone())?;
-
         for event in remaining_events {
             account.apply(event.clone())?;
         }
@@ -152,6 +165,7 @@ impl AccountAny {
         last_qty: Quantity,
         last_px: Price,
         liquidity_side: LiquiditySide,
+        fee_rates: MakerTakerFeeRates,
         use_quote_for_inverse: Option<bool>,
     ) -> anyhow::Result<Money> {
         Account::calculate_commission(
@@ -160,6 +174,7 @@ impl AccountAny {
             last_qty,
             last_px,
             liquidity_side,
+            fee_rates,
             use_quote_for_inverse,
         )
     }
@@ -210,6 +225,9 @@ impl PartialEq for AccountAny {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use nautilus_core::{UUID4, UnixNanos};
     use rstest::rstest;
     use rust_decimal::Decimal;
 
@@ -276,6 +294,43 @@ mod tests {
     }
 
     #[rstest]
+    #[case::cash(cash_account_state())]
+    #[case::margin(margin_account_state())]
+    #[case::betting(betting_account_state())]
+    #[case::wallet(wallet_account_state())]
+    fn test_delegated_state_accessors(#[case] first: AccountState) {
+        let mut account = AccountAny::try_from_state(first.clone()).unwrap();
+        let mut last = first.clone();
+        last.event_id = UUID4::new();
+        last.ts_event = UnixNanos::from(42);
+        account.apply(last.clone()).unwrap();
+        let balance = last.balances[0];
+
+        assert_eq!(account.last_event(), Some(last.clone()));
+        assert_eq!(account.events_ref(), &[first.clone(), last.clone()]);
+        assert_eq!(account.events_ref()[1].ts_event, last.ts_event);
+        assert_eq!(account.events(), vec![first, last.clone()]);
+        assert_eq!(account.base_currency(), last.base_currency);
+        assert_eq!(
+            account.balances_locked().get(&balance.currency),
+            Some(&balance.locked)
+        );
+        assert_eq!(account.balances().get(&balance.currency), Some(&balance));
+    }
+
+    #[rstest]
+    fn test_equality_compares_account_ids(cash_account_state: AccountState) {
+        let account = AccountAny::try_from_state(cash_account_state.clone()).unwrap();
+        let same = AccountAny::try_from_state(cash_account_state.clone()).unwrap();
+        let mut other_state = cash_account_state;
+        other_state.account_id = AccountId::from("OTHER-001");
+        let other = AccountAny::try_from_state(other_state).unwrap();
+
+        assert_eq!(account, same);
+        assert_ne!(account, other);
+    }
+
+    #[rstest]
     fn test_from_events_single_margin_event(margin_account_state: AccountState) {
         let result = AccountAny::from_events(&[margin_account_state]);
         assert!(result.is_ok());
@@ -294,13 +349,13 @@ mod tests {
         let commission = Money::from_decimal(Decimal::new(135, 2), currency).unwrap();
         let mut account = AccountAny::try_from_state(state.clone()).unwrap();
         account.apply(state).unwrap();
-
         let base = match &mut account {
             AccountAny::Margin(account) => &mut account.base,
             AccountAny::Cash(account) => &mut account.base,
             AccountAny::Betting(account) => &mut account.base,
             AccountAny::Wallet(account) => &mut account.base,
         };
+
         base.calculate_account_state = true;
         base.commissions.insert(currency, commission);
 
@@ -330,16 +385,16 @@ mod tests {
 
         let cloned = account.clone_without_events();
         let mut expected = account.clone();
-
         match &mut expected {
-            AccountAny::Margin(account) => account.base.events.clear(),
-            AccountAny::Cash(account) => account.base.events.clear(),
-            AccountAny::Betting(account) => account.base.events.clear(),
-            AccountAny::Wallet(account) => account.base.events.clear(),
+            AccountAny::Margin(account) => account.base.events = Arc::default(),
+            AccountAny::Cash(account) => account.base.events = Arc::default(),
+            AccountAny::Betting(account) => account.base.events = Arc::default(),
+            AccountAny::Wallet(account) => account.base.events = Arc::default(),
         }
 
         assert_eq!(account.event_count(), 2);
         assert_eq!(cloned.event_count(), 0);
+
         match (&account, &cloned) {
             (AccountAny::Margin(source), AccountAny::Margin(cloned)) => {
                 assert_eq!(cloned.margin_model().name(), source.margin_model().name());
@@ -357,6 +412,7 @@ mod tests {
             }
             _ => panic!("cloned account variant changed"),
         }
+
         assert_eq!(
             serde_json::to_value(&cloned).unwrap(),
             serde_json::to_value(&expected).unwrap()
@@ -457,6 +513,7 @@ mod tests {
             AccountAny::Betting(_) => "Betting",
             AccountAny::Wallet(_) => "Wallet",
         };
+
         assert_eq!(variant, expected_variant);
         assert_eq!(account.event_count(), 1);
     }

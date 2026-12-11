@@ -15,10 +15,14 @@
 
 //! Python bindings for fee model types.
 
+use std::collections::HashMap;
+
 use nautilus_core::python::{
     clone_py_object, to_pynotimplemented_err, to_pyruntime_err, to_pytype_err,
 };
 use nautilus_model::{
+    fees::MakerTakerFeeRates,
+    identifiers::InstrumentId,
     instruments::InstrumentAny,
     orders::OrderAny,
     python::{
@@ -313,10 +317,27 @@ fn resolve_fixed_fee_charge_commission_once(
     reason = "`Self` breaks pyo3-stub-gen derive for subclass pyclasses"
 )]
 impl MakerTakerFeeModel {
+    /// Creates a new `MakerTakerFeeModel` with explicit default rates.
+    ///
+    /// Negative maker rates represent rebates where the venue supports them.
+    /// Use `Self.set_override` for exact per-instrument rates.
     #[new]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
-    fn py_new() -> PyClassInitializer<MakerTakerFeeModel> {
-        PyClassInitializer::from(PyFeeModel).add_subclass(MakerTakerFeeModel)
+    #[pyo3(signature = (maker_rate, taker_rate, overrides=None))]
+    fn py_new(
+        maker_rate: Decimal,
+        taker_rate: Decimal,
+        overrides: Option<HashMap<InstrumentId, (Decimal, Decimal)>>,
+    ) -> PyClassInitializer<MakerTakerFeeModel> {
+        let mut model = MakerTakerFeeModel::new(maker_rate, taker_rate);
+
+        if let Some(overrides) = overrides {
+            for (instrument_id, (maker, taker)) in overrides {
+                model.set_override(instrument_id, MakerTakerFeeRates::new(maker, taker));
+            }
+        }
+
+        PyClassInitializer::from(PyFeeModel).add_subclass(model)
     }
 
     fn __repr__(&self) -> String {
@@ -377,7 +398,7 @@ impl PerContractFeeModel {
 impl ProbabilityPriceFeeModel {
     /// Fee model for probability-priced outcome shares.
     ///
-    /// Applies `qty * fee_rate * p * (1 - p)` using the instrument's maker or
+    /// Applies `qty * fee_rate * p * (1 - p)` using the account-owned maker or
     /// taker fee rate. This matches venues that represent outcome shares as
     /// `InstrumentAny.BinaryOption` instruments quoted on a `[0, 1]`
     /// probability scale.
@@ -387,8 +408,21 @@ impl ProbabilityPriceFeeModel {
     /// core execution layer.
     #[new]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
-    fn py_new() -> PyClassInitializer<ProbabilityPriceFeeModel> {
-        PyClassInitializer::from(PyFeeModel).add_subclass(ProbabilityPriceFeeModel)
+    #[pyo3(signature = (maker_rate, taker_rate, overrides=None))]
+    fn py_new(
+        maker_rate: Decimal,
+        taker_rate: Decimal,
+        overrides: Option<HashMap<InstrumentId, (Decimal, Decimal)>>,
+    ) -> PyClassInitializer<ProbabilityPriceFeeModel> {
+        let mut model = ProbabilityPriceFeeModel::new(maker_rate, taker_rate);
+
+        if let Some(overrides) = overrides {
+            for (instrument_id, (maker, taker)) in overrides {
+                model.set_override(instrument_id, MakerTakerFeeRates::new(maker, taker));
+            }
+        }
+
+        PyClassInitializer::from(PyFeeModel).add_subclass(model)
     }
 
     fn __repr__(&self) -> String {
@@ -413,20 +447,30 @@ impl ProbabilityPriceFeeModel {
     reason = "`Self` breaks pyo3-stub-gen derive for subclass pyclasses"
 )]
 impl CappedOptionFeeModel {
-    /// Creates a new `CappedOptionFeeModel` instance.
+    /// Creates a new `CappedOptionFeeModel` instance with explicit rates.
     ///
     /// # Errors
     ///
     /// Returns an error if any supplied rate is negative.
     #[new]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
-    #[pyo3(signature = (maker_rate=None, taker_rate=None, cap_rate=None))]
+    #[pyo3(signature = (maker_rate, taker_rate, cap_rate=None, overrides=None))]
     fn py_new(
-        maker_rate: Option<Decimal>,
-        taker_rate: Option<Decimal>,
+        maker_rate: Decimal,
+        taker_rate: Decimal,
         cap_rate: Option<Decimal>,
+        overrides: Option<HashMap<InstrumentId, (Decimal, Decimal)>>,
     ) -> PyResult<PyClassInitializer<CappedOptionFeeModel>> {
-        let model = Self::new(maker_rate, taker_rate, cap_rate).map_err(to_pyruntime_err)?;
+        let mut model = Self::new(maker_rate, taker_rate, cap_rate).map_err(to_pyruntime_err)?;
+
+        if let Some(overrides) = overrides {
+            for (instrument_id, (maker, taker)) in overrides {
+                model
+                    .set_override(instrument_id, MakerTakerFeeRates::new(maker, taker))
+                    .map_err(to_pyruntime_err)?;
+            }
+        }
+
         Ok(PyClassInitializer::from(PyFeeModel).add_subclass(model))
     }
 
@@ -472,19 +516,29 @@ impl CappedOptionFeeModel {
     reason = "`Self` breaks pyo3-stub-gen derive for subclass pyclasses"
 )]
 impl TieredNotionalOptionFeeModel {
-    /// Creates a new `TieredNotionalOptionFeeModel` instance.
+    /// Creates a new `TieredNotionalOptionFeeModel` instance with explicit rates.
     ///
     /// # Errors
     ///
     /// Returns an error if any supplied rate is negative.
     #[new]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
-    #[pyo3(signature = (maker_rate=None, taker_rate=None))]
+    #[pyo3(signature = (maker_rate, taker_rate, overrides=None))]
     fn py_new(
-        maker_rate: Option<Decimal>,
-        taker_rate: Option<Decimal>,
+        maker_rate: Decimal,
+        taker_rate: Decimal,
+        overrides: Option<HashMap<InstrumentId, (Decimal, Decimal)>>,
     ) -> PyResult<PyClassInitializer<TieredNotionalOptionFeeModel>> {
-        let model = Self::new(maker_rate, taker_rate).map_err(to_pyruntime_err)?;
+        let mut model = Self::new(maker_rate, taker_rate).map_err(to_pyruntime_err)?;
+
+        if let Some(overrides) = overrides {
+            for (instrument_id, (maker, taker)) in overrides {
+                model
+                    .set_override(instrument_id, MakerTakerFeeRates::new(maker, taker))
+                    .map_err(to_pyruntime_err)?;
+            }
+        }
+
         Ok(PyClassInitializer::from(PyFeeModel).add_subclass(model))
     }
 
@@ -585,7 +639,7 @@ mod tests {
     use nautilus_model::{
         enums::{OrderSide, OrderType},
         instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
-        orders::{OrderAny, builder::OrderTestBuilder},
+        orders::{Order, OrderAny, builder::OrderTestBuilder},
     };
     use pyo3::{IntoPyObjectExt, ffi::c_str, types::PyDict};
     use rstest::rstest;
@@ -617,6 +671,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(commission, expected_commission);
+            assert_callback_args(&model, &order, &instrument);
         });
     }
 
@@ -644,6 +699,7 @@ mod tests {
             assert!(original.bind(py).is(&model));
             assert!(retained.bind(py).is(&model));
             assert_eq!(commission, expected_commission);
+            assert_callback_args(&model, &order, &instrument);
         });
     }
 
@@ -676,8 +732,10 @@ mod tests {
                 .eval(
                     c_str!(
                         "type('CustomFeeModel', (FeeModel,), {\
+                            'calls': [], \
                             'get_commission': \
-                                lambda self, order, fill_quantity, fill_px, instrument: self.commission\
+                                lambda self, order, fill_quantity, fill_px, instrument: \
+                                    self.calls.append((str(order.client_order_id), fill_quantity, fill_px, str(instrument.id))) or self.commission\
                         })()"
                     ),
                     None,
@@ -701,6 +759,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(commission, expected_commission);
+            assert_callback_args(&model, &order, &instrument);
         });
     }
 
@@ -718,10 +777,12 @@ mod tests {
                 .eval(
                     c_str!(
                         "type('CustomFeeModel', (FeeModel,), {\
+                            'calls': [], \
                             'get_commission': \
                                 lambda self, order, fill_quantity, fill_px, instrument: self.base_commission, \
                             'get_commission_with_context': \
-                                lambda self, order, fill_quantity, fill_px, instrument, underlying_px=None: self.context_commission\
+                                lambda self, order, fill_quantity, fill_px, instrument, underlying_px=None: \
+                                    self.calls.append((str(order.client_order_id), fill_quantity, fill_px, str(instrument.id), underlying_px)) or self.context_commission\
                         })()"
                     ),
                     None,
@@ -754,6 +815,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(commission, expected_commission);
+            assert_context_callback_args(&model, &order, &instrument);
         });
     }
 
@@ -797,6 +859,45 @@ mod tests {
         });
     }
 
+    fn assert_callback_args(
+        model: &Bound<'_, PyAny>,
+        order: &OrderAny,
+        instrument: &InstrumentAny,
+    ) {
+        let calls: Vec<(String, Quantity, Price, String)> =
+            model.getattr("calls").unwrap().extract().unwrap();
+
+        assert_eq!(
+            calls,
+            vec![(
+                order.client_order_id().to_string(),
+                Quantity::from(100_000),
+                Price::from("0.80000"),
+                instrument.id().to_string(),
+            )]
+        );
+    }
+
+    fn assert_context_callback_args(
+        model: &Bound<'_, PyAny>,
+        order: &OrderAny,
+        instrument: &InstrumentAny,
+    ) {
+        let calls: Vec<(String, Quantity, Price, String, Option<Price>)> =
+            model.getattr("calls").unwrap().extract().unwrap();
+
+        assert_eq!(
+            calls,
+            vec![(
+                order.client_order_id().to_string(),
+                Quantity::from(100_000),
+                Price::from("0.80000"),
+                instrument.id().to_string(),
+                Some(Price::from("0.70000")),
+            )]
+        );
+    }
+
     fn commission_inputs() -> (InstrumentAny, OrderAny) {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         let order = OrderTestBuilder::new(OrderType::Market)
@@ -817,8 +918,10 @@ mod tests {
             .eval(
                 c_str!(
                     "type('CustomFeeModel', (FeeModel,), {\
+                        'calls': [], \
                         'get_commission': \
-                            lambda self, order, fill_quantity, fill_px, instrument: self.commission\
+                            lambda self, order, fill_quantity, fill_px, instrument: \
+                                self.calls.append((str(order.client_order_id), fill_quantity, fill_px, str(instrument.id))) or self.commission\
                     })()"
                 ),
                 None,

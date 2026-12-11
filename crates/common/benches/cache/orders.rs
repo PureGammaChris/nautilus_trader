@@ -15,11 +15,20 @@
 
 use std::{hint::black_box, time::Duration};
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nautilus_common::cache::Cache;
 use nautilus_model::{
-    identifiers::{InstrumentId, Venue},
-    orders::{OrderAny, stubs::create_order_list_sample},
+    enums::{OmsType, OrderSide, OrderType},
+    events::OrderEventAny,
+    identifiers::{ClientOrderId, InstrumentId, PositionId, TradeId, Venue},
+    instruments::{InstrumentAny, stubs::audusd_sim},
+    orders::{
+        Order, OrderAny,
+        builder::OrderTestBuilder,
+        stubs::{TestOrderEventStubs, create_order_list_sample},
+    },
+    position::Position,
+    types::Quantity,
 };
 
 fn cache_order_querying_venue_instrument(
@@ -40,24 +49,44 @@ fn cache_orders_processing(orders: &[OrderAny]) {
 fn bench_order_indexing(c: &mut Criterion) {
     // Create 100k orders list and add it to the cache
     let all_orders = create_order_list_sample(5, 100, 200);
+    let venue = Venue::from("VENUE-1");
+    let instrument = InstrumentId::from("SYMBOL-1.VENUE-1");
+    let mut expected_venue: Vec<_> = all_orders
+        .iter()
+        .filter(|order| order.instrument_id().venue == venue)
+        .map(|order| order.client_order_id())
+        .collect();
+    let mut expected_instrument: Vec<_> = all_orders
+        .iter()
+        .filter(|order| order.instrument_id() == instrument)
+        .map(|order| order.client_order_id())
+        .collect();
+    expected_venue.sort();
+    expected_instrument.sort();
+    assert_eq!(expected_venue.len(), 20_000);
+    assert_eq!(expected_instrument.len(), 200);
+
     let mut cache = Cache::default();
     for order in all_orders {
         cache.add_order(order, None, None, false).unwrap();
     }
 
-    let venue = Venue::from("VENUE-1");
-    let instrument = InstrumentId::from("SYMBOL-1.VENUE-1");
+    for (venue_filter, instrument_filter, expected) in [
+        (Some(&venue), None, &expected_venue),
+        (None, Some(&instrument), &expected_instrument),
+        (Some(&venue), Some(&instrument), &expected_instrument),
+    ] {
+        let actual: Vec<_> = cache
+            .orders(venue_filter, instrument_filter, None, None, None)
+            .iter()
+            .map(|order| order.client_order_id())
+            .collect();
+        assert_eq!(&actual, expected);
+    }
 
-    assert_eq!(
-        cache.orders(Some(&venue), None, None, None, None).len(),
-        20_000
-    );
-    assert_eq!(
-        cache
-            .orders(Some(&venue), Some(&instrument), None, None, None)
-            .len(),
-        200,
-    );
+    c.bench_function("Cache query by instrument (200 orders)", |b| {
+        b.iter(|| black_box(&cache).orders(None, Some(black_box(&instrument)), None, None, None));
+    });
 
     c.bench_function("Cache query by venue", |b| {
         b.iter(|| {
@@ -83,7 +112,6 @@ fn bench_order_indexing(c: &mut Criterion) {
 fn bench_order_processing(c: &mut Criterion) {
     // Generate list with 100k orders which we slice per test (5 * 100 * 200 = 100k)
     let all_orders = create_order_list_sample(5, 100, 200);
-
     c.bench_function("Cache order processing one order", |b| {
         b.iter(|| cache_orders_processing(black_box(&all_orders[..1])));
     });
@@ -97,6 +125,7 @@ fn bench_order_processing(c: &mut Criterion) {
     large.bench_function("100k orders", |b| {
         b.iter(|| cache_orders_processing(black_box(&all_orders)));
     });
+
     large.finish();
 }
 
@@ -124,10 +153,87 @@ fn bench_order_query_small(c: &mut Criterion) {
     group.finish();
 }
 
+fn position_for_purge(fill_count: u64) -> Position {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(fill_count))
+        .build();
+
+    let OrderEventAny::Filled(mut fill) = TestOrderEventStubs::filled(
+        &order,
+        &instrument,
+        Some(TradeId::from("T-0")),
+        Some(PositionId::from("P-PURGE")),
+        None,
+        Some(Quantity::from(1)),
+        None,
+        None,
+        None,
+        None,
+    ) else {
+        unreachable!();
+    };
+
+    let mut position = Position::new(&instrument, fill.clone());
+    for index in 1..fill_count {
+        fill.trade_id = TradeId::from(format!("T-{index}").as_str());
+        fill.ts_event = index.into();
+        position.apply(&fill);
+    }
+
+    fill.trade_id = TradeId::from("T-CLOSE");
+    fill.client_order_id = ClientOrderId::from("O-CLOSE");
+    fill.order_side = OrderSide::Sell;
+    fill.last_qty = position.quantity;
+    fill.ts_event = fill_count.into();
+    position.apply(&fill);
+    assert!(position.is_closed());
+
+    position
+}
+
+fn bench_position_purge(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cache_position_purge");
+
+    for fill_count in [1_u64, 128, 10_000] {
+        let position = position_for_purge(fill_count);
+        let position_id = position.id;
+
+        group.throughput(Throughput::Elements(position.events.len() as u64));
+        group.bench_function(BenchmarkId::from_parameter(fill_count), |b| {
+            b.iter_batched_ref(
+                || {
+                    let mut cache = Cache::default();
+                    cache
+                        .add_position_without_order(&position, OmsType::Netting)
+                        .unwrap();
+                    cache.update_position(&position).unwrap();
+                    assert_eq!(
+                        cache.positions_closed_count(None, None, None, None, None),
+                        1
+                    );
+                    cache
+                },
+                |cache| {
+                    // Timing includes final destruction of the cached position and its history
+                    cache.purge_position(black_box(position_id), false).unwrap();
+                    assert!(!cache.position_exists(&position_id));
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_order_indexing,
     bench_order_processing,
     bench_order_query_small,
+    bench_position_purge,
 );
 criterion_main!(benches);

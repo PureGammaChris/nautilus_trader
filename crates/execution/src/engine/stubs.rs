@@ -20,13 +20,14 @@ use std::{
 
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, CacheView},
     clients::ExecutionClient,
-    clock::{Clock, TestClock},
+    clock::{Clock, VirtualClock},
     messages::execution::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ModifyOrder,
         QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
     },
+    msgbus::{InstrumentSubscription, TypedHandler},
 };
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
@@ -35,7 +36,9 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
-    instruments::InstrumentAny,
+    instruments::{Instrument, InstrumentAny},
+    orders::OrderAny,
+    reports::FillReport,
     types::{AccountBalance, MarginBalance},
 };
 
@@ -54,6 +57,7 @@ pub struct StubExecutionClient {
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
     received_instruments: Rc<RefCell<Vec<InstrumentAny>>>,
+    instrument_subscription: Option<Rc<InstrumentSubscription>>,
     start_count: Rc<Cell<usize>>,
     stop_count: Rc<Cell<usize>>,
     reset_count: Rc<Cell<usize>>,
@@ -64,6 +68,8 @@ pub struct StubExecutionClient {
     queried_account_ids: Rc<RefCell<Vec<AccountId>>>,
     registered_external_order_ids: Rc<RefCell<Vec<ClientOrderId>>>,
     handles_all_order_venues: bool,
+    settles_contract_expirations: bool,
+    allows_reconciliation_overfill: bool,
     submit_order_error: Option<String>,
     submit_order_list_error: Option<String>,
 }
@@ -84,9 +90,10 @@ impl StubExecutionClient {
             venue,
             oms_type,
             is_connected: false,
-            clock: clock.unwrap_or_else(|| Rc::new(RefCell::new(TestClock::new()))),
+            clock: clock.unwrap_or_else(|| Rc::new(RefCell::new(VirtualClock::new()))),
             cache: Rc::new(RefCell::new(Cache::new(None, None))),
             received_instruments: Rc::new(RefCell::new(Vec::new())),
+            instrument_subscription: None,
             start_count: Rc::new(Cell::new(0)),
             stop_count: Rc::new(Cell::new(0)),
             reset_count: Rc::new(Cell::new(0)),
@@ -97,6 +104,8 @@ impl StubExecutionClient {
             queried_account_ids: Rc::new(RefCell::new(Vec::new())),
             registered_external_order_ids: Rc::new(RefCell::new(Vec::new())),
             handles_all_order_venues: false,
+            settles_contract_expirations: false,
+            allows_reconciliation_overfill: false,
             submit_order_error: None,
             submit_order_list_error: None,
         }
@@ -106,6 +115,46 @@ impl StubExecutionClient {
     #[must_use]
     pub fn with_handles_all_order_venues(mut self) -> Self {
         self.handles_all_order_venues = true;
+        self
+    }
+
+    /// Subscribes the stub to instrument updates for its live routing tests.
+    #[must_use]
+    pub fn with_instrument_subscription(mut self, cache: CacheView) -> Self {
+        let received = Rc::clone(&self.received_instruments);
+        let client_id = self.client_id;
+        let native_venue = self.venue;
+        let handles_all = self.handles_all_order_venues;
+
+        let handler = TypedHandler::from(move |instrument: &InstrumentAny| {
+            let venue = instrument.id().venue;
+            if venue == native_venue || {
+                let cache = cache.borrow();
+                cache.client_id_for_venue(&venue) == Some(&client_id)
+                    && (handles_all || cache.client_route_for_venue(&venue).is_some())
+            } {
+                received.borrow_mut().push(instrument.clone());
+            }
+        });
+
+        self.instrument_subscription = Some(Rc::new(InstrumentSubscription::new(
+            "data.instrument.*".into(),
+            handler,
+        )));
+        self
+    }
+
+    /// Configures this stub as a venue that settles expiring contracts itself.
+    #[must_use]
+    pub fn with_settles_contract_expirations(mut self) -> Self {
+        self.settles_contract_expirations = true;
+        self
+    }
+
+    /// Configures this stub to allow a reconciliation quantity raise before an overfill.
+    #[must_use]
+    pub fn with_allows_reconciliation_overfill(mut self) -> Self {
+        self.allows_reconciliation_overfill = true;
         self
     }
 
@@ -205,6 +254,14 @@ impl ExecutionClient for StubExecutionClient {
 
     fn handles_order_venue(&self, venue: Venue) -> bool {
         self.handles_all_order_venues || self.venue == venue
+    }
+
+    fn settles_contract_expirations(&self) -> bool {
+        self.settles_contract_expirations
+    }
+
+    fn allows_reconciliation_overfill(&self, _order: &OrderAny, _report: &FillReport) -> bool {
+        self.allows_reconciliation_overfill
     }
 
     fn oms_type(&self) -> OmsType {

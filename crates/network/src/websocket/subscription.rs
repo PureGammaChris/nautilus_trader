@@ -59,7 +59,7 @@ pub(crate) static CHANNEL_LEVEL_MARKER: LazyLock<Ustr> = LazyLock::new(|| Ustr::
 /// let mut confirmed = state.confirmed();
 /// confirmed.clear();
 /// ```
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SubscriptionSnapshot(AHashMap<Ustr, AHashSet<Ustr>>);
 
 impl Deref for SubscriptionSnapshot {
@@ -187,6 +187,7 @@ impl SubscriptionState {
         {
             return true;
         }
+
         false
     }
 
@@ -398,7 +399,9 @@ impl SubscriptionState {
         reason = "callers use this for side effects"
     )]
     pub fn remove_reference(&self, topic: &str) -> bool {
-        let topic_ustr = Ustr::from(topic);
+        let Some(topic_ustr) = Ustr::from_existing(topic) else {
+            return false;
+        };
 
         // Use entry API to atomically decrement and remove if zero
         // This prevents race where another thread adds a reference between the check and remove
@@ -406,7 +409,6 @@ impl SubscriptionState {
             self.reference_counts.entry(topic_ustr)
         {
             let current = entry.get().get();
-
             if current == 1 {
                 entry.remove();
                 return true;
@@ -424,7 +426,10 @@ impl SubscriptionState {
     /// Returns 0 if the topic has no references.
     #[must_use]
     pub fn get_reference_count(&self, topic: &str) -> usize {
-        let topic_ustr = Ustr::from(topic);
+        let Some(topic_ustr) = Ustr::from_existing(topic) else {
+            return 0;
+        };
+
         self.reference_counts
             .get(&topic_ustr)
             .map_or(0, |count| count.get())
@@ -501,11 +506,13 @@ fn track_topic(map: &DashMap<Ustr, AHashSet<Ustr>>, channel: &str, symbol: Optio
 ///
 /// Removes the entire channel entry if no subscriptions remain after removal.
 fn untrack_topic(map: &DashMap<Ustr, AHashSet<Ustr>>, channel: &str, symbol: Option<&str>) {
-    let symbol = topic_symbol(symbol);
+    let Some((channel, symbol)) = existing_topic(channel, symbol) else {
+        return;
+    };
 
     // Use entry API to atomically remove symbol and check if empty
     // This prevents race conditions where another thread adds a symbol between operations
-    if let dashmap::mapref::entry::Entry::Occupied(mut entry) = map.entry(Ustr::from(channel)) {
+    if let dashmap::mapref::entry::Entry::Occupied(mut entry) = map.entry(channel) {
         entry.get_mut().remove(&symbol);
         if entry.get().is_empty() {
             entry.remove();
@@ -515,9 +522,23 @@ fn untrack_topic(map: &DashMap<Ustr, AHashSet<Ustr>>, channel: &str, symbol: Opt
 
 /// Checks if a topic exists in the given map.
 fn is_tracked(map: &DashMap<Ustr, AHashSet<Ustr>>, channel: &str, symbol: Option<&str>) -> bool {
-    let symbol = topic_symbol(symbol);
-    map.get(&Ustr::from(channel))
+    let Some((channel, symbol)) = existing_topic(channel, symbol) else {
+        return false;
+    };
+
+    map.get(&channel)
         .is_some_and(|entry| entry.contains(&symbol))
+}
+
+fn existing_topic(channel: &str, symbol: Option<&str>) -> Option<(Ustr, Ustr)> {
+    let channel = Ustr::from_existing(channel)?;
+
+    let symbol = match symbol {
+        Some(symbol) => Ustr::from_existing(symbol)?,
+        None => *CHANNEL_LEVEL_MARKER,
+    };
+
+    Some((channel, symbol))
 }
 
 fn topic_symbol(symbol: Option<&str>) -> Ustr {
@@ -705,7 +726,7 @@ mod tests {
 
         for topic in &special_topics {
             assert!(
-                all_topics.contains(&(*topic).to_string()),
+                all_topics.iter().any(|i| i == (*topic)),
                 "Missing topic: {topic}"
             );
         }
@@ -719,7 +740,7 @@ mod tests {
         state.mark_subscribe("channel.symbol.extra");
         state.confirm_subscribe("channel.symbol.extra");
         let topics = state.all_topics();
-        assert!(topics.contains(&"channel.symbol.extra".to_string()));
+        assert!(topics.iter().any(|i| i == "channel.symbol.extra"));
 
         // Topic with leading delimiter (empty channel, symbol is "channel")
         state.mark_subscribe(".channel");
@@ -740,10 +761,10 @@ mod tests {
         // Verify all are retrievable (note: "channel." becomes "channel")
         let all = state.all_topics();
         assert_eq!(all.len(), 4);
-        assert!(all.contains(&"channel.symbol.extra".to_string()));
-        assert!(all.contains(&".channel".to_string()));
-        assert!(all.contains(&"channel".to_string())); // "channel." treated as channel-level
-        assert!(all.contains(&"tickers".to_string()));
+        assert!(all.iter().any(|i| i == "channel.symbol.extra"));
+        assert!(all.iter().any(|i| i == ".channel"));
+        assert!(all.iter().any(|i| i == "channel")); // "channel." treated as channel-level
+        assert!(all.iter().any(|i| i == "tickers"));
     }
 
     #[rstest]
@@ -1094,7 +1115,7 @@ mod tests {
         // Topic available for reconnect
         let all = state.all_topics();
         assert_eq!(all.len(), 1);
-        assert!(all.contains(&"tickers.BTCUSDT".to_string()));
+        assert!(all.iter().any(|i| i == "tickers.BTCUSDT"));
     }
 
     #[rstest]
@@ -1137,7 +1158,7 @@ mod tests {
         // Topic should be in all_topics (for reconnect)
         let all = state.all_topics();
         assert_eq!(all.len(), 1);
-        assert!(all.contains(&"tickers.BTCUSDT".to_string()));
+        assert!(all.iter().any(|i| i == "tickers.BTCUSDT"));
     }
 
     #[rstest]
@@ -1228,6 +1249,107 @@ mod tests {
             usize::MAX,
             "late subscribe confirmation restored the unsubscribe intent"
         );
+    }
+
+    #[rstest]
+    #[case::unknown_components(false, false, true)]
+    #[case::known_channel(true, false, true)]
+    #[case::known_symbol(false, true, true)]
+    #[case::channel_only(false, false, false)]
+    #[case::interned_untracked_pair(true, true, true)]
+    fn test_unknown_acknowledgments_do_not_intern(
+        #[values("confirm_subscribe", "confirm_unsubscribe", "mark_failure")] operation: &str,
+        #[case] channel_known: bool,
+        #[case] symbol_known: bool,
+        #[case] has_symbol: bool,
+    ) {
+        let state = SubscriptionState::new('.');
+        state.mark_subscribe("cache_confirmed.active");
+        state.confirm_subscribe("cache_confirmed.active");
+        state.mark_subscribe("cache_pending.waiting");
+        state.mark_unsubscribe("cache_cancelled.leaving");
+        state.add_reference("cache_confirmed.active");
+        state.add_reference("cache_confirmed.active");
+        let confirmed = state.confirmed();
+        let pending_subscribe = state.pending_subscribe();
+        let pending_unsubscribe = state.pending_unsubscribe();
+        let desired = snapshot(&state.desired);
+        let prefix = format!("unknown_ack_{operation}_{channel_known}_{symbol_known}_{has_symbol}");
+
+        let channel = if channel_known {
+            "cache_confirmed".to_string()
+        } else {
+            format!("{prefix}_channel")
+        };
+
+        let symbol = if symbol_known {
+            "waiting".to_string()
+        } else {
+            format!("{prefix}_symbol")
+        };
+
+        let topic = if has_symbol {
+            format!("{channel}.{symbol}")
+        } else {
+            channel.clone()
+        };
+
+        let channel_before = Ustr::from_existing(&channel);
+        let symbol_before = Ustr::from_existing(&symbol);
+        assert_eq!(channel_before.is_some(), channel_known);
+        assert_eq!(symbol_before.is_some(), symbol_known);
+
+        apply_op(&state, operation, &topic);
+
+        assert_eq!(Ustr::from_existing(&channel), channel_before);
+        assert_eq!(Ustr::from_existing(&symbol), symbol_before);
+        assert_eq!(state.confirmed(), confirmed);
+        assert_eq!(state.pending_subscribe(), pending_subscribe);
+        assert_eq!(state.pending_unsubscribe(), pending_unsubscribe);
+        assert_eq!(snapshot(&state.desired), desired);
+        assert_eq!(state.reference_counts.len(), 1);
+        assert_eq!(state.get_reference_count("cache_confirmed.active"), 2);
+    }
+
+    #[rstest]
+    fn test_unknown_reference_operations_do_not_intern(#[values(false, true)] remove: bool) {
+        let state = SubscriptionState::new('.');
+        let topic = format!("unknown_reference_lookup_{remove}");
+        assert_eq!(Ustr::from_existing(&topic), None);
+
+        if remove {
+            assert!(!state.remove_reference(&topic));
+        } else {
+            assert_eq!(state.get_reference_count(&topic), 0);
+        }
+
+        assert_eq!(Ustr::from_existing(&topic), None);
+        assert!(state.is_empty());
+        assert!(state.reference_counts.is_empty());
+    }
+
+    #[rstest]
+    fn test_untrack_unknown_topic_does_not_intern(#[values(false, true)] channel_known: bool) {
+        let state = SubscriptionState::new('.');
+        state.mark_subscribe("untrack_known.retained");
+        let pending = state.pending_subscribe();
+
+        let channel = if channel_known {
+            "untrack_known".to_string()
+        } else {
+            "untrack_unknown_channel".to_string()
+        };
+
+        let symbol = format!("untrack_unknown_symbol_{channel_known}");
+        let channel_before = Ustr::from_existing(&channel);
+        assert_eq!(channel_before.is_some(), channel_known);
+        assert_eq!(Ustr::from_existing(&symbol), None);
+
+        untrack_topic(&state.pending_subscribe, &channel, Some(&symbol));
+
+        assert_eq!(Ustr::from_existing(&channel), channel_before);
+        assert_eq!(Ustr::from_existing(&symbol), None);
+        assert_eq!(state.pending_subscribe(), pending);
     }
 
     #[rstest]
@@ -1337,9 +1459,9 @@ mod tests {
         // Simulate disconnect - topics should be available for resubscription
         let topics_to_resubscribe = state.all_topics();
         assert_eq!(topics_to_resubscribe.len(), 3);
-        assert!(topics_to_resubscribe.contains(&"tickers.BTCUSDT".to_string()));
-        assert!(topics_to_resubscribe.contains(&"tickers.ETHUSDT".to_string()));
-        assert!(topics_to_resubscribe.contains(&"orderbook".to_string()));
+        assert!(topics_to_resubscribe.iter().any(|i| i == "tickers.BTCUSDT"));
+        assert!(topics_to_resubscribe.iter().any(|i| i == "tickers.ETHUSDT"));
+        assert!(topics_to_resubscribe.iter().any(|i| i == "orderbook"));
 
         // On reconnect, mark all as pending again
         for topic in &topics_to_resubscribe {
@@ -1379,9 +1501,9 @@ mod tests {
         assert_eq!(state.len(), 1); // Only confirmed.BTCUSDT
         let all = state.all_topics();
         assert_eq!(all.len(), 2); // confirmed + pending_subscribe (not pending_unsubscribe)
-        assert!(all.contains(&"confirmed.BTCUSDT".to_string()));
-        assert!(all.contains(&"pending.ETHUSDT".to_string()));
-        assert!(!all.contains(&"cancelled.XRPUSDT".to_string())); // Should NOT be included
+        assert!(all.iter().any(|i| i == "confirmed.BTCUSDT"));
+        assert!(all.iter().any(|i| i == "pending.ETHUSDT"));
+        assert!(!all.iter().any(|i| i == "cancelled.XRPUSDT")); // Should NOT be included
 
         // Simulate disconnect and reconnect
         let topics_to_resubscribe = state.reset_after_reconnect();
@@ -1414,9 +1536,9 @@ mod tests {
         assert_eq!(state.len(), 2); // Both confirmed
         let final_topics = state.all_topics();
         assert_eq!(final_topics.len(), 2);
-        assert!(final_topics.contains(&"confirmed.BTCUSDT".to_string()));
-        assert!(final_topics.contains(&"pending.ETHUSDT".to_string()));
-        assert!(!final_topics.contains(&"cancelled.XRPUSDT".to_string()));
+        assert!(final_topics.iter().any(|i| i == "confirmed.BTCUSDT"));
+        assert!(final_topics.iter().any(|i| i == "pending.ETHUSDT"));
+        assert!(!final_topics.iter().any(|i| i == "cancelled.XRPUSDT"));
     }
 
     #[rstest]
@@ -1503,6 +1625,7 @@ mod tests {
                     state_clone.add_reference(topic);
                 }
             });
+
             handles.push(handle);
         }
 
@@ -1582,6 +1705,7 @@ mod tests {
                 state_clone.mark_subscribe("tickers.BTCUSDT");
                 state_clone.confirm_subscribe("tickers.BTCUSDT");
             });
+
             handles.push(handle);
         }
 
@@ -1616,6 +1740,7 @@ mod tests {
                 // Remove 1 reference (should still have 1 remaining)
                 state_clone.remove_reference(&topic);
             });
+
             handles.push(handle);
         }
 
@@ -1670,6 +1795,7 @@ mod tests {
                 // Confirm topic2
                 state_clone.confirm_subscribe(&topic2);
             });
+
             handles.push(handle);
         }
 
@@ -1678,6 +1804,7 @@ mod tests {
         }
 
         let actual = state.all_topics().into_iter().collect::<AHashSet<_>>();
+
         let expected = (0..50)
             .flat_map(|i| {
                 let topic2 = format!("channel.SYMBOL{}", i + 100);
@@ -1721,6 +1848,7 @@ mod tests {
                 // Subscribe ACK arrives
                 state_clone.confirm_subscribe(&topic);
             });
+
             handles.push(handle);
         }
 
@@ -1755,6 +1883,7 @@ mod tests {
                     state_clone.confirm_subscribe(&topic); // Re-confirm after retry
                 }
             });
+
             handles.push(handle);
         }
 
@@ -1931,7 +2060,7 @@ mod tests {
 
         use super::*;
 
-        #[derive(Debug, Clone)]
+        #[derive(Clone, Debug)]
         enum Operation {
             MarkSubscribe(String),
             ConfirmSubscribe(String),
@@ -1943,7 +2072,7 @@ mod tests {
             Clear,
         }
 
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum ModelState {
             Confirmed,
             PendingSubscribe,
@@ -2042,6 +2171,7 @@ mod tests {
                     .map(|(topic, _state)| topic.clone())
                     .collect::<AHashSet<_>>()
             };
+
             let confirmed = state
                 .topics_from_map(&state.confirmed)
                 .into_iter()
@@ -2113,7 +2243,7 @@ mod tests {
                 for op in &ops {
                     match op {
                         Operation::AddReference(topic) => {
-                            let count = expected.entry(topic.clone()).or_insert(0usize);
+                            let count = expected.entry(topic.clone()).or_insert(0_usize);
                             let should_subscribe = *count == 0;
                             *count += 1;
                             prop_assert_eq!(state.add_reference(topic), should_subscribe);
@@ -2138,7 +2268,7 @@ mod tests {
                 }
             }
 
-            /// Property: all_topics() always equals confirmed ∪ pending_subscribe.
+            /// Property: `all_topics()` is the union of `confirmed` and `pending_subscribe`
             #[rstest]
             fn prop_all_topics_is_union(
                 operations in prop::collection::vec(operation_strategy(), 1..50)
@@ -2164,7 +2294,7 @@ mod tests {
                 }
             }
 
-            /// Property: clear() resets to empty state.
+            /// Property: `clear()` resets to empty state
             #[rstest]
             fn prop_clear_resets_completely(
                 operations in prop::collection::vec(operation_strategy(), 1..30)

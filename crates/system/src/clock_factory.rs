@@ -22,7 +22,7 @@ use std::{
 };
 
 use nautilus_common::{
-    clock::{Clock, TestClock},
+    clock::{Clock, VirtualClock},
     enums::Environment,
 };
 
@@ -59,7 +59,7 @@ impl ClockFactory {
     #[must_use]
     pub fn for_environment(environment: Environment) -> Self {
         match environment {
-            Environment::Backtest => Self::new(|| Rc::new(RefCell::new(TestClock::new()))),
+            Environment::Backtest => Self::new(|| Rc::new(RefCell::new(VirtualClock::new()))),
             Environment::Live | Environment::Sandbox => Self::live_default(),
         }
     }
@@ -71,9 +71,24 @@ impl ClockFactory {
     }
 
     /// Build a fresh component clock instance.
+    ///
+    /// Virtual clocks start at the primary clock's current time when it exists.
     #[must_use]
     pub fn create_component_clock(&self) -> Rc<RefCell<dyn Clock>> {
-        (self.create_clock)()
+        let clock = (self.create_clock)();
+
+        if let Some(primary) = self.clock.get() {
+            let now = primary.borrow().timestamp_ns();
+            if let Some(clock) = clock
+                .borrow_mut()
+                .as_any_mut()
+                .downcast_mut::<VirtualClock>()
+            {
+                clock.set_time(now);
+            }
+        }
+
+        clock
     }
 
     #[cfg(feature = "live")]
@@ -113,11 +128,11 @@ mod tests {
 
     #[rstest]
     fn test_clock_memoizes_primary_clock() {
-        let calls = Rc::new(Cell::new(0usize));
+        let calls = Rc::new(Cell::new(0_usize));
         let calls_in_factory = calls.clone();
         let factory = ClockFactory::new(move || {
             calls_in_factory.set(calls_in_factory.get() + 1);
-            Rc::new(RefCell::new(TestClock::new()))
+            Rc::new(RefCell::new(VirtualClock::new()))
         });
 
         let first = factory.clock();
@@ -138,11 +153,36 @@ mod tests {
     }
 
     #[rstest]
+    fn test_component_clock_starts_at_primary_time() {
+        let factory = ClockFactory::test_default();
+        let primary = factory.clock();
+        primary
+            .borrow_mut()
+            .as_any_mut()
+            .downcast_mut::<VirtualClock>()
+            .unwrap()
+            .set_time(42_u64.into());
+        let first = factory.create_component_clock();
+        primary
+            .borrow_mut()
+            .as_any_mut()
+            .downcast_mut::<VirtualClock>()
+            .unwrap()
+            .set_time(84_u64.into());
+        let second = factory.create_component_clock();
+
+        assert_eq!(first.borrow().timestamp_ns().as_u64(), 42);
+        assert_eq!(second.borrow().timestamp_ns().as_u64(), 84);
+        assert!(!Rc::ptr_eq(&primary, &first));
+        assert!(!Rc::ptr_eq(&first, &second));
+    }
+
+    #[rstest]
     fn test_for_environment_backtest_uses_test_clock() {
         let factory = ClockFactory::for_environment(Environment::Backtest);
         let clock = factory.clock();
 
-        assert!(clock.borrow_mut().as_any_mut().is::<TestClock>());
+        assert!(clock.borrow_mut().as_any_mut().is::<VirtualClock>());
     }
 
     #[rstest]
@@ -150,6 +190,6 @@ mod tests {
         let factory = ClockFactory::test_default();
         let clock = factory.clock();
 
-        assert!(clock.borrow_mut().as_any_mut().is::<TestClock>());
+        assert!(clock.borrow_mut().as_any_mut().is::<VirtualClock>());
     }
 }

@@ -36,9 +36,11 @@ use crate::defi::{
     },
     pool_analysis::{
         compare::{PoolProfilerComparison, compare_pool_profiler, compare_pool_profiler_detailed},
+        error::{PoolEventKind, PoolProfilerError},
         profiler::PoolProfiler,
         quote::SwapQuote,
-        size_estimator::slippage_for_size_bps,
+        size_estimator::{estimate_max_size_for_impact, slippage_for_size_bps},
+        snapshot::PoolSnapshot,
     },
     stubs::{arbitrum, uniswap_v3},
     tick_map::{
@@ -49,7 +51,9 @@ use crate::defi::{
             expand_to_18_decimals, get_amounts_for_liquidity,
         },
         tick::PoolTick,
-        tick_math::{get_sqrt_ratio_at_tick, get_tick_at_sqrt_ratio},
+        tick_math::{
+            MAX_SQRT_RATIO, MIN_SQRT_RATIO, get_sqrt_ratio_at_tick, get_tick_at_sqrt_ratio,
+        },
     },
 };
 
@@ -80,13 +84,15 @@ pub fn pool_definition(
 ) -> Pool {
     let arbitrum = arbitrum();
     let dex = uniswap_v3();
+
     let weth = Token::new(
-        arbitrum.clone(),
+        Arc::clone(&arbitrum),
         address!("0x37a645648dF29205C6261289983FB04ECD70b4B3"),
         "Wrapped Ether".to_string(),
         "WETH".to_string(),
         18,
     );
+
     let coin_anime = Token::new(
         arbitrum,
         address!("0x37a645648dF29205C6261289983FB04ECD70b4B3"),
@@ -94,6 +100,7 @@ pub fn pool_definition(
         "ANIME".to_string(),
         18,
     );
+
     let pool_address = address!("0xBBf3209130dF7d19356d72Eb8a193e2D9Ec5c234");
 
     let mut pool = Pool::new(
@@ -141,6 +148,7 @@ fn create_mint_event(
         liquidity,
         true,
     );
+
     PoolLiquidityUpdate::new(
         arbitrum(),
         uniswap_v3(),
@@ -177,6 +185,7 @@ fn create_burn_event(
         liquidity,
         false,
     );
+
     PoolLiquidityUpdate::new(
         arbitrum(),
         uniswap_v3(),
@@ -206,6 +215,7 @@ fn create_collect_event(
     amount1: u128,
 ) -> PoolFeeCollect {
     let pool_definition = pool_definition(None, None, None);
+
     PoolFeeCollect::new(
         arbitrum(),
         uniswap_v3(),
@@ -230,6 +240,7 @@ fn create_fee_protocol_update(
     fee_protocol1_new: u32,
 ) -> PoolFeeProtocolUpdate {
     let pool_definition = pool_definition(None, None, None);
+
     PoolFeeProtocolUpdate::new(
         arbitrum(),
         uniswap_v3(),
@@ -257,6 +268,7 @@ fn create_pancakeswap_fee_protocol_update(
 
 fn create_flash_event(paid0: U256, paid1: U256) -> PoolFlash {
     let pool_definition = pool_definition(None, None, None);
+
     PoolFlash::new(
         arbitrum(),
         uniswap_v3(),
@@ -279,6 +291,7 @@ fn create_flash_event(paid0: U256, paid1: U256) -> PoolFlash {
 
 fn create_fee_protocol_collect(amount0: u128, amount1: u128) -> PoolFeeProtocolCollect {
     let pool_definition = pool_definition(None, None, None);
+
     PoolFeeProtocolCollect::new(
         arbitrum(),
         uniswap_v3(),
@@ -356,7 +369,6 @@ fn test_initialize_already_initialized(mut profiler: PoolProfiler) {
     let price_sqrt_ratio = U160::from_str("511495728837967332084595714").unwrap();
 
     let err = profiler.initialize(price_sqrt_ratio).unwrap_err();
-
     match err {
         PoolProfilerError::AlreadyInitialized {
             instrument_id,
@@ -396,7 +408,6 @@ fn test_initialize_returns_initial_tick_mismatch() {
     assert_ne!(expected_initial_tick, expected_calculated_tick);
 
     let err = profiler.initialize(mismatched_sqrt_price).unwrap_err();
-
     match err {
         PoolProfilerError::InitialTickMismatch {
             instrument_id,
@@ -481,6 +492,7 @@ fn test_if_pool_process_fails_if_outside_tick_bounds(mut profiler: PoolProfiler)
 
     // Create mint event manually to avoid calling get_amounts_for_liquidity with invalid ticks
     let pool_definition = pool_definition(None, None, None);
+
     let mint_event = PoolLiquidityUpdate::new(
         arbitrum(),
         uniswap_v3(),
@@ -501,12 +513,53 @@ fn test_if_pool_process_fails_if_outside_tick_bounds(mut profiler: PoolProfiler)
         UnixNanos::default(),
         UnixNanos::default(),
     );
+
     let result = profiler.process(&DexPoolData::LiquidityUpdate(mint_event));
     assert!(result.is_err());
     assert_eq!(
         result.err().unwrap().to_string(),
         format!("Invalid tick bounds for {invalid_tick_lower} and {invalid_tick_upper}").as_str(),
     );
+}
+
+#[rstest]
+#[case::same_position(-60, 60, lp_address(), -60)]
+#[case::lower_boundary(-60, 120, user_address(), -60)]
+#[case::upper_boundary(-120, 60, user_address(), 60)]
+fn test_execute_mint_exceeds_tick_limit_leaves_state_unchanged(
+    #[case] lower: i32,
+    #[case] upper: i32,
+    #[case] owner: Address,
+    #[case] full_tick: i32,
+) {
+    let price = encode_sqrt_ratio_x96(1, 1);
+    let pool = Arc::new(pool_definition(Some(3000), Some(60), Some(price)));
+    let mut profiler = PoolProfiler::new(pool);
+    profiler.initialize(price).unwrap();
+    let max_liquidity = profiler.tick_map.max_liquidity_per_tick;
+    profiler
+        .execute_mint(
+            lp_address(),
+            create_block_position(),
+            -60,
+            60,
+            max_liquidity,
+        )
+        .unwrap();
+    let before = profiler.clone();
+
+    let e = profiler
+        .execute_mint(owner, create_block_position(), lower, upper, 1)
+        .unwrap_err();
+
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "Liquidity {} exceeds maximum per tick {max_liquidity} at tick {full_tick}",
+            max_liquidity + 1,
+        )
+    );
+    assert_profiler_unchanged(&profiler, &before);
 }
 
 #[rstest]
@@ -521,7 +574,7 @@ fn test_execute_mint_equivalence() {
 
     let tick_lower = -240;
     let tick_upper = 0;
-    let liquidity = 10000u128;
+    let liquidity = 10000_u128;
     let recipient = lp_address();
     let block = create_block_position();
 
@@ -618,8 +671,8 @@ fn test_execute_burn_equivalence() {
 
     let tick_lower = -240;
     let tick_upper = 0;
-    let initial_liquidity = 20000u128;
-    let burn_liquidity = 10000u128;
+    let initial_liquidity = 20000_u128;
+    let burn_liquidity = 10000_u128;
     let recipient = lp_address();
     let block = create_block_position();
 
@@ -738,7 +791,7 @@ fn test_execute_swap_equivalence() {
     // Set up initial liquidity in both profilers
     let min_tick = PoolTick::get_min_tick(TICK_SPACING);
     let max_tick = PoolTick::get_max_tick(TICK_SPACING);
-    let initial_liquidity = 10000u128;
+    let initial_liquidity = 10000_u128;
     let mint_event = create_mint_event(lp_address(), min_tick, max_tick, initial_liquidity);
 
     profiler1
@@ -749,7 +802,7 @@ fn test_execute_swap_equivalence() {
         .unwrap();
 
     // Parameters for the swap
-    let amount0_in = U256::from(1000u32);
+    let amount0_in = U256::from(1000_u32);
 
     // Method 1: Use swap quoting to create a swap quote and then apply it
     let swap_quote = profiler1.swap_exact_in(amount0_in, true, None).unwrap();
@@ -819,7 +872,7 @@ fn test_process_swap_snaps_sqrt_price_to_event() {
         .unwrap();
 
     let swap_quote = profiler
-        .swap_exact_in(U256::from(1000u32), true, None)
+        .swap_exact_in(U256::from(1000_u32), true, None)
         .unwrap();
     let mut swap_event = swap_quote.to_swap_event(
         arbitrum(),
@@ -831,7 +884,7 @@ fn test_process_swap_snaps_sqrt_price_to_event() {
         user_address(),
         user_address(),
     );
-    let event_sqrt_price = swap_event.sqrt_price_x96 - U160::from(1u8);
+    let event_sqrt_price = swap_event.sqrt_price_x96 - U160::from(1_u8);
     assert_eq!(get_tick_at_sqrt_ratio(event_sqrt_price), swap_event.tick);
 
     swap_event.sqrt_price_x96 = event_sqrt_price;
@@ -841,10 +894,13 @@ fn test_process_swap_snaps_sqrt_price_to_event() {
     } else {
         swap_event.amount1
     };
+
     let simulated_quote = profiler
-        .simulate_swap_through_ticks(amount_specified, zero_for_one, event_sqrt_price, false)
+        .simulate_swap_through_ticks(amount_specified, zero_for_one, event_sqrt_price, true)
         .unwrap();
     assert_ne!(simulated_quote.sqrt_price_after_x96, event_sqrt_price);
+    assert_eq!(simulated_quote.tick_after, swap_event.tick);
+    assert_eq!(simulated_quote.liquidity_after, swap_event.liquidity);
 
     profiler.process(&DexPoolData::Swap(swap_event)).unwrap();
 
@@ -874,10 +930,6 @@ fn test_process_swap_mismatch_does_not_mutate_simulated_crossed_tick() {
         )))
         .unwrap();
 
-    let stale_tick_before = *drifted_profiler
-        .get_tick(stale_upper_tick)
-        .expect("stale upper tick should exist");
-
     let swap_quote = actual_profiler
         .swap_exact_in(U256::from(expand_to_18_decimals(1)), true, None)
         .unwrap();
@@ -906,50 +958,251 @@ fn test_process_swap_mismatch_does_not_mutate_simulated_crossed_tick() {
     );
     assert_ne!(drifted_quote.liquidity_after, swap_event.liquidity);
 
-    let fee_growth_global_1_before = drifted_profiler.state.fee_growth_global_1;
-    let protocol_fees_token0_before = drifted_profiler.state.protocol_fees_token0;
-    let protocol_fees_token1_before = drifted_profiler.state.protocol_fees_token1;
+    // Replay drift must fail before changing the tick partition or fee accounting
+    let before = drifted_profiler.clone();
+    let e = drifted_profiler
+        .process(&DexPoolData::Swap(swap_event.clone()))
+        .unwrap_err();
+    assert_swap_replay_error(&e, &before, &swap_event, &drifted_quote);
+    assert_profiler_unchanged(&drifted_profiler, &before);
+}
 
-    drifted_profiler
-        .process(&DexPoolData::Swap(swap_event))
+fn assert_profiler_unchanged(actual: &PoolProfiler, before: &PoolProfiler) {
+    assert_eq!(actual.state, before.state);
+    assert_eq!(actual.analytics, before.analytics);
+    assert_eq!(actual.tick_map.liquidity, before.tick_map.liquidity);
+    assert_eq!(
+        actual.tick_map.get_all_ticks(),
+        before.tick_map.get_all_ticks()
+    );
+    let mut actual_ticks = actual.get_active_tick_values();
+    let mut before_ticks = before.get_active_tick_values();
+    actual_ticks.sort_unstable();
+    before_ticks.sort_unstable();
+    assert_eq!(actual_ticks, before_ticks);
+
+    for (owner, lower, upper) in before.get_all_position_keys() {
+        assert_eq!(
+            actual.get_position(&owner, lower, upper),
+            before.get_position(&owner, lower, upper)
+        );
+    }
+
+    assert_eq!(
+        actual.get_all_positions().len(),
+        before.get_all_positions().len()
+    );
+    assert_eq!(actual.last_processed_event, before.last_processed_event);
+    assert_eq!(actual.last_processed_ts, before.last_processed_ts);
+    assert_eq!(actual.is_initialized, before.is_initialized);
+}
+
+#[rstest]
+#[case::upward(0, "10", Some(60), false, true)]
+#[case::upward_beyond(0, "10", Some(120), false, true)]
+#[case::downward(0, "10", Some(-61), false, true)]
+#[case::downward_endpoint(60, "1", Some(59), false, true)]
+#[case::lower_endpoint(0, "10", Some(-60), false, false)]
+#[case::same_partition(0, "10", Some(30), false, false)]
+#[case::liquidity_only(0, "10", None, true, false)]
+fn test_process_swap_anchor_partition(
+    #[case] initial_tick: i32,
+    #[case] amount: &str,
+    #[case] event_tick: Option<i32>,
+    #[case] liquidity_mismatch: bool,
+    #[case] reject: bool,
+) {
+    let price = get_sqrt_ratio_at_tick(initial_tick);
+    let mut profiler = PoolProfiler::new(Arc::new(pool_definition(None, None, Some(price))));
+    profiler.initialize(price).unwrap();
+    for (lower, upper) in [(-120, -60), (-60, 60), (60, 120)] {
+        profiler
+            .process_mint(&create_mint_event(lp_address(), lower, upper, 100_000))
+            .unwrap();
+    }
+
+    assert_eq!(profiler.get_tick(-60).unwrap().liquidity_net, 0);
+    assert_eq!(profiler.get_tick(60).unwrap().liquidity_net, 0);
+    profiler.tick_map.get_tick_or_init(15);
+
+    let quote = profiler
+        .simulate_swap_through_ticks(
+            I256::from_str(amount).unwrap(),
+            false,
+            get_sqrt_ratio_at_tick(initial_tick + 30),
+            true,
+        )
         .unwrap();
+    assert!(quote.crossed_ticks.is_empty());
+    assert!((initial_tick..initial_tick + 60).contains(&quote.tick_after));
 
-    let stale_tick_after = drifted_profiler
-        .get_tick(stale_upper_tick)
-        .expect("stale upper tick should remain");
-    assert_eq!(
-        stale_tick_after.fee_growth_outside_0,
-        stale_tick_before.fee_growth_outside_0
+    if initial_tick == 60 {
+        assert_eq!(quote.tick_after, 60);
+    }
+
+    let mut event = quote.to_swap_event(
+        arbitrum(),
+        uniswap_v3(),
+        profiler.pool.pool_identifier,
+        create_block_position(),
+        UnixNanos::from(123),
+        UnixNanos::default(),
+        user_address(),
+        user_address(),
     );
-    assert_eq!(
-        stale_tick_after.fee_growth_outside_1,
-        stale_tick_before.fee_growth_outside_1
+    event.tick = event_tick.unwrap_or(quote.tick_after);
+    if liquidity_mismatch {
+        event.liquidity += 1;
+    }
+
+    let before = profiler.clone();
+    let result = profiler.process_swap(&event);
+    if reject {
+        let e = result.unwrap_err();
+        assert_swap_replay_error(&e, &before, &event, &quote);
+        assert_profiler_unchanged(&profiler, &before);
+    } else {
+        result.unwrap();
+        assert_eq!(profiler.state.current_tick, event.tick);
+        assert_eq!(profiler.tick_map.liquidity, event.liquidity);
+        assert_eq!(
+            profiler.analytics.total_swaps,
+            before.analytics.total_swaps + 1
+        );
+    }
+}
+
+fn assert_swap_replay_error(
+    e: &anyhow::Error,
+    before: &PoolProfiler,
+    event: &PoolSwap,
+    quote: &SwapQuote,
+) {
+    let typed = e
+        .downcast_ref::<PoolProfilerError>()
+        .expect("expected PoolProfilerError");
+    let location = typed.location().expect("expected event location");
+    assert_eq!(location.instrument_id, before.pool.instrument_id);
+    assert_eq!(location.pool_identifier, before.pool.pool_identifier);
+    assert_eq!(location.block, event.block);
+    assert_eq!(location.transaction_index, event.transaction_index);
+    assert_eq!(location.log_index, event.log_index);
+    assert_eq!(location.event_kind, PoolEventKind::Swap);
+    let expected_boundary = before
+        .get_active_tick_values()
+        .into_iter()
+        .filter(|&tick| (quote.tick_after >= tick) != (event.tick >= tick))
+        .min();
+
+    match typed {
+        PoolProfilerError::SwapReplayMismatch {
+            simulated_tick,
+            event_tick,
+            simulated_liquidity,
+            event_liquidity,
+            simulated_crossed_tick_count,
+            anchoring_crossed_tick,
+            ..
+        } => {
+            assert_eq!(*simulated_tick, quote.tick_after);
+            assert_eq!(*event_tick, event.tick);
+            assert_eq!(*simulated_liquidity, quote.liquidity_after);
+            assert_eq!(*event_liquidity, event.liquidity);
+            assert_eq!(*simulated_crossed_tick_count, quote.crossed_ticks.len());
+            assert_eq!(*anchoring_crossed_tick, expected_boundary);
+        }
+        other => panic!("expected SwapReplayMismatch, was {other:?}"),
+    }
+
+    let display = typed.to_string();
+
+    for field in [
+        location.to_string(),
+        format!("simulated_tick={}", quote.tick_after),
+        format!("event_tick={}", event.tick),
+        format!("simulated_liquidity={}", quote.liquidity_after),
+        format!("event_liquidity={}", event.liquidity),
+        format!("simulated_crossed_tick_count={}", quote.crossed_ticks.len()),
+        format!("anchoring_crossed_tick={expected_boundary:?}"),
+    ] {
+        assert!(display.contains(&field), "missing {field} in {display}");
+    }
+}
+
+#[rstest]
+#[case::tick_only(true, false)]
+#[case::liquidity_only(false, true)]
+#[case::both(true, true)]
+#[case::matching(false, false)]
+fn test_process_swap_crossed_tick_mismatch(
+    #[case] tick_mismatch: bool,
+    #[case] liquidity_mismatch: bool,
+) {
+    let price = get_sqrt_ratio_at_tick(0);
+    let mut profiler = PoolProfiler::new(Arc::new(pool_definition(None, None, Some(price))));
+    profiler.initialize(price).unwrap();
+    for (lower, upper) in [(-120, 120), (-60, 60)] {
+        profiler
+            .process_mint(&create_mint_event(lp_address(), lower, upper, 1_000_000))
+            .unwrap();
+    }
+
+    profiler
+        .process_fee_protocol_update(&create_fee_protocol_update(6, 0))
+        .unwrap();
+    let quote = profiler
+        .simulate_swap_through_ticks(
+            I256::from_str("10000").unwrap(),
+            true,
+            get_sqrt_ratio_at_tick(-90),
+            true,
+        )
+        .unwrap();
+    assert!(!quote.crossed_ticks.is_empty());
+    assert!(quote.protocol_fee > U256::ZERO);
+    let mut event = quote.to_swap_event(
+        arbitrum(),
+        uniswap_v3(),
+        profiler.pool.pool_identifier,
+        create_block_position(),
+        UnixNanos::from(123),
+        UnixNanos::default(),
+        user_address(),
+        user_address(),
     );
-    assert_eq!(drifted_profiler.state.current_tick, swap_quote.tick_after);
-    assert_eq!(
-        drifted_profiler.state.price_sqrt_ratio_x96,
-        swap_quote.sqrt_price_after_x96
-    );
-    assert_eq!(
-        drifted_profiler.state.fee_growth_global_0,
-        drifted_quote.fee_growth_global_after
-    );
-    assert_eq!(
-        drifted_profiler.state.fee_growth_global_1,
-        fee_growth_global_1_before
-    );
-    assert_eq!(
-        drifted_profiler.state.protocol_fees_token0,
-        protocol_fees_token0_before + drifted_quote.protocol_fee
-    );
-    assert_eq!(
-        drifted_profiler.state.protocol_fees_token1,
-        protocol_fees_token1_before
-    );
-    assert_eq!(
-        drifted_profiler.tick_map.liquidity,
-        swap_quote.liquidity_after
-    );
+
+    if tick_mismatch {
+        event.tick += 1;
+    }
+
+    if liquidity_mismatch {
+        event.liquidity += 1;
+    }
+
+    let replay_quote = profiler
+        .simulate_swap_through_ticks(event.amount0, true, event.sqrt_price_x96, true)
+        .unwrap();
+    assert!(!replay_quote.crossed_ticks.is_empty());
+    let before = profiler.clone();
+    let result = profiler.process(&DexPoolData::Swap(event.clone()));
+    if tick_mismatch || liquidity_mismatch {
+        let e = result.unwrap_err();
+        assert_swap_replay_error(&e, &before, &event, &replay_quote);
+        assert_profiler_unchanged(&profiler, &before);
+    } else {
+        result.unwrap();
+        let mut expected = before;
+        expected.apply_swap_quote(&replay_quote);
+        expected.analytics.liquidity_utilization_rate = expected.liquidity_utilization_rate();
+        assert_eq!(profiler.state, expected.state);
+        assert_eq!(profiler.analytics, expected.analytics);
+        assert_eq!(
+            profiler.tick_map.get_all_ticks(),
+            expected.tick_map.get_all_ticks()
+        );
+        assert_eq!(profiler.tick_map.liquidity, expected.tick_map.liquidity);
+        assert_eq!(profiler.last_processed_ts, Some(event.ts_event));
+    }
 }
 
 #[rstest]
@@ -997,8 +1250,8 @@ fn test_set_fee_protocol_changes_flash_fee_split(mut profiler: PoolProfiler) {
     // With fee_protocol unset (0), a flash accrues no protocol fees.
     profiler
         .process(&DexPoolData::Flash(create_flash_event(
-            U256::from(100u32),
-            U256::from(100u32),
+            U256::from(100_u32),
+            U256::from(100_u32),
         )))
         .unwrap();
     assert_eq!(profiler.state.protocol_fees_token0, U256::ZERO);
@@ -1015,12 +1268,12 @@ fn test_set_fee_protocol_changes_flash_fee_split(mut profiler: PoolProfiler) {
     // An identical flash now accrues paid/4 to each protocol-fee balance.
     profiler
         .process(&DexPoolData::Flash(create_flash_event(
-            U256::from(100u32),
-            U256::from(100u32),
+            U256::from(100_u32),
+            U256::from(100_u32),
         )))
         .unwrap();
-    assert_eq!(profiler.state.protocol_fees_token0, U256::from(25u32));
-    assert_eq!(profiler.state.protocol_fees_token1, U256::from(25u32));
+    assert_eq!(profiler.state.protocol_fees_token0, U256::from(25_u32));
+    assert_eq!(profiler.state.protocol_fees_token1, U256::from(25_u32));
 }
 
 #[rstest]
@@ -1098,8 +1351,8 @@ fn test_pancakeswap_default_fee_protocol_changes_flash_fee_split() {
         .unwrap();
     profiler
         .process(&DexPoolData::Flash(create_flash_event(
-            U256::from(1_000u32),
-            U256::from(1_000u32),
+            U256::from(1_000_u32),
+            U256::from(1_000_u32),
         )))
         .unwrap();
 
@@ -1107,8 +1360,8 @@ fn test_pancakeswap_default_fee_protocol_changes_flash_fee_split() {
 
     assert_eq!(profiler.state.fee_protocol0_basis_points, Some(3_400));
     assert_eq!(profiler.state.fee_protocol1_basis_points, Some(3_400));
-    assert_eq!(profiler.state.protocol_fees_token0, U256::from(340u32));
-    assert_eq!(profiler.state.protocol_fees_token1, U256::from(340u32));
+    assert_eq!(profiler.state.protocol_fees_token0, U256::from(340_u32));
+    assert_eq!(profiler.state.protocol_fees_token1, U256::from(340_u32));
     assert_eq!(snapshot.state.fee_protocol0_basis_points, Some(3_400));
     assert_eq!(snapshot.state.fee_protocol1_basis_points, Some(3_400));
 }
@@ -1134,13 +1387,13 @@ fn test_pancakeswap_set_fee_protocol_changes_flash_fee_split(mut profiler: PoolP
 
     profiler
         .process(&DexPoolData::Flash(create_flash_event(
-            U256::from(1_000u32),
-            U256::from(1_000u32),
+            U256::from(1_000_u32),
+            U256::from(1_000_u32),
         )))
         .unwrap();
 
-    assert_eq!(profiler.state.protocol_fees_token0, U256::from(320u32));
-    assert_eq!(profiler.state.protocol_fees_token1, U256::from(400u32));
+    assert_eq!(profiler.state.protocol_fees_token0, U256::from(320_u32));
+    assert_eq!(profiler.state.protocol_fees_token1, U256::from(400_u32));
 }
 
 #[rstest]
@@ -1162,20 +1415,20 @@ fn test_pancakeswap_snapshot_restore_preserves_fee_model_for_replay(mut profiler
         .unwrap();
 
     let snapshot = profiler.extract_snapshot().unwrap();
-    let mut restored = PoolProfiler::new(profiler.pool.clone());
+    let mut restored = PoolProfiler::new(Arc::clone(&profiler.pool));
     restored.restore_from_snapshot(snapshot).unwrap();
     restored
         .process(&DexPoolData::Flash(create_flash_event(
-            U256::from(1_000u32),
-            U256::from(1_000u32),
+            U256::from(1_000_u32),
+            U256::from(1_000_u32),
         )))
         .unwrap();
 
     assert_eq!(restored.state.fee_protocol, 0);
     assert_eq!(restored.state.fee_protocol0_basis_points, Some(3_200));
     assert_eq!(restored.state.fee_protocol1_basis_points, Some(4_000));
-    assert_eq!(restored.state.protocol_fees_token0, U256::from(320u32));
-    assert_eq!(restored.state.protocol_fees_token1, U256::from(400u32));
+    assert_eq!(restored.state.protocol_fees_token0, U256::from(320_u32));
+    assert_eq!(restored.state.protocol_fees_token1, U256::from(400_u32));
 }
 
 #[rstest]
@@ -1199,12 +1452,12 @@ fn test_fee_protocol_collect_decrements_accrued_balances(mut profiler: PoolProfi
         .unwrap();
     profiler
         .process(&DexPoolData::Flash(create_flash_event(
-            U256::from(100u32),
-            U256::from(100u32),
+            U256::from(100_u32),
+            U256::from(100_u32),
         )))
         .unwrap();
-    assert_eq!(profiler.state.protocol_fees_token0, U256::from(25u32));
-    assert_eq!(profiler.state.protocol_fees_token1, U256::from(25u32));
+    assert_eq!(profiler.state.protocol_fees_token0, U256::from(25_u32));
+    assert_eq!(profiler.state.protocol_fees_token1, U256::from(25_u32));
 
     // A CollectProtocol withdrawal decrements each balance by the withdrawn amount, leaving the
     // on-chain remainder. Asymmetric amounts catch a token0/token1 swap.
@@ -1213,8 +1466,8 @@ fn test_fee_protocol_collect_decrements_accrued_balances(mut profiler: PoolProfi
             create_fee_protocol_collect(20, 24),
         ))
         .unwrap();
-    assert_eq!(profiler.state.protocol_fees_token0, U256::from(5u32));
-    assert_eq!(profiler.state.protocol_fees_token1, U256::from(1u32));
+    assert_eq!(profiler.state.protocol_fees_token0, U256::from(5_u32));
+    assert_eq!(profiler.state.protocol_fees_token1, U256::from(1_u32));
 
     // A withdrawal larger than the tracked balance saturates to zero rather than underflowing.
     profiler
@@ -1255,7 +1508,7 @@ fn test_compare_pool_profiler_reports_sqrt_only_mismatch(mut profiler: PoolProfi
         .unwrap();
 
     let mut snapshot = profiler.extract_snapshot().unwrap();
-    snapshot.state.price_sqrt_ratio_x96 += U160::from(1u8);
+    snapshot.state.price_sqrt_ratio_x96 += U160::from(1_u8);
     assert_eq!(
         get_tick_at_sqrt_ratio(snapshot.state.price_sqrt_ratio_x96),
         profiler.state.current_tick
@@ -1311,11 +1564,11 @@ fn test_compare_pool_profiler_reports_protocol_fees_only_mismatch(
     // rounding during replay accrual, while all structural state still matches.
     let mut snapshot = profiler.extract_snapshot().unwrap();
     if bump_token0 {
-        snapshot.state.protocol_fees_token0 += U256::from(1u8);
+        snapshot.state.protocol_fees_token0 += U256::from(1_u8);
     }
 
     if bump_token1 {
-        snapshot.state.protocol_fees_token1 += U256::from(1u8);
+        snapshot.state.protocol_fees_token1 += U256::from(1_u8);
     }
 
     assert_eq!(
@@ -1344,6 +1597,72 @@ fn test_compare_pool_profiler_reports_structural_mismatch(mut profiler: PoolProf
         PoolProfilerComparison::Mismatch
     );
     assert!(!PoolProfilerComparison::Mismatch.is_valid_for_snapshot());
+}
+
+#[rstest]
+#[case::current_tick(|snapshot: &mut PoolSnapshot| snapshot.state.current_tick += 1, PoolProfilerComparison::Mismatch)]
+#[case::tick_net(|snapshot: &mut PoolSnapshot| snapshot.ticks[0].liquidity_net += 1, PoolProfilerComparison::Mismatch)]
+#[case::tick_gross(|snapshot: &mut PoolSnapshot| snapshot.ticks[0].liquidity_gross += 1, PoolProfilerComparison::Mismatch)]
+#[case::tick_missing(|snapshot: &mut PoolSnapshot| snapshot.ticks[0].value += 1, PoolProfilerComparison::Mismatch)]
+#[case::position_liquidity(|snapshot: &mut PoolSnapshot| snapshot.positions[0].liquidity += 1, PoolProfilerComparison::Mismatch)]
+#[case::position_missing(|snapshot: &mut PoolSnapshot| snapshot.positions[0].tick_upper -= 1, PoolProfilerComparison::Mismatch)]
+#[case::fee_share_token0(
+    |snapshot: &mut PoolSnapshot| snapshot.state.fee_protocol0_basis_points = Some(3_200),
+    PoolProfilerComparison::FeeProtocolMismatch
+)]
+#[case::fee_share_token1(
+    |snapshot: &mut PoolSnapshot| snapshot.state.fee_protocol1_basis_points = Some(4_000),
+    PoolProfilerComparison::FeeProtocolMismatch
+)]
+#[case::sqrt_precedes_fees(
+    |snapshot: &mut PoolSnapshot| {
+        snapshot.state.price_sqrt_ratio_x96 += U160::from(1_u8);
+        snapshot.state.fee_protocol = 68;
+        snapshot.state.protocol_fees_token0 += U256::from(1_u8);
+    },
+    PoolProfilerComparison::SqrtPriceMismatch
+)]
+#[case::fee_protocol_precedes_balances(
+    |snapshot: &mut PoolSnapshot| {
+        snapshot.state.fee_protocol = 68;
+        snapshot.state.protocol_fees_token0 += U256::from(1_u8);
+    },
+    PoolProfilerComparison::FeeProtocolMismatch
+)]
+#[case::state_precedes_sqrt(
+    |snapshot: &mut PoolSnapshot| {
+        snapshot.state.current_tick += 1;
+        snapshot.state.price_sqrt_ratio_x96 += U160::from(1_u8);
+    },
+    PoolProfilerComparison::Mismatch
+)]
+#[case::ticks_precede_nonstructural_mismatches(
+    |snapshot: &mut PoolSnapshot| {
+        snapshot.ticks[0].liquidity_net += 1;
+        snapshot.state.price_sqrt_ratio_x96 += U160::from(1_u8);
+        snapshot.state.fee_protocol = 68;
+        snapshot.state.protocol_fees_token0 += U256::from(1_u8);
+    },
+    PoolProfilerComparison::Mismatch
+)]
+fn test_compare_pool_profiler_classifies_snapshot_mismatches(
+    mut profiler: PoolProfiler,
+    #[case] change: fn(&mut PoolSnapshot),
+    #[case] expected: PoolProfilerComparison,
+) {
+    let min_tick = PoolTick::get_min_tick(TICK_SPACING);
+    let max_tick = PoolTick::get_max_tick(TICK_SPACING);
+    let mint_event = create_mint_event(lp_address(), min_tick, max_tick, 10_000);
+    profiler
+        .process(&DexPoolData::LiquidityUpdate(mint_event))
+        .unwrap();
+    let mut snapshot = profiler.extract_snapshot().unwrap();
+    change(&mut snapshot);
+
+    assert_eq!(
+        compare_pool_profiler_detailed(&profiler, &snapshot),
+        expected
+    );
 }
 
 #[rstest]
@@ -1466,6 +1785,69 @@ fn empty_low_fee_pool_profiler() -> PoolProfiler {
 }
 
 #[rstest]
+fn test_liquidity_utilization_rate_partial_history_replay() {
+    let price = encode_sqrt_ratio_x96(1, 1);
+    let pool = Arc::new(pool_definition(Some(3000), Some(60), Some(price)));
+    let mut canonical = PoolProfiler::new(pool.clone());
+    canonical.initialize(price).unwrap();
+    canonical
+        .execute_mint(
+            lp_address(),
+            create_block_position(),
+            -60,
+            60,
+            1_000_000_000_000_000_000,
+        )
+        .unwrap();
+    let recent_mint = canonical
+        .execute_mint(user_address(), create_block_position(), -60, 60, 1)
+        .unwrap();
+    let swap = canonical
+        .execute_swap(
+            user_address(),
+            user_address(),
+            create_block_position(),
+            true,
+            I256::ONE,
+            MIN_SQRT_RATIO + U160::from(1),
+        )
+        .unwrap();
+    let mut partial = PoolProfiler::new(pool);
+    partial.initialize(price).unwrap();
+    partial.process_mint(&recent_mint).unwrap();
+    partial.process_swap(&swap).unwrap();
+
+    assert_eq!(canonical.liquidity_utilization_rate(), 1.0);
+    assert_eq!(swap.amount0, I256::ONE);
+    assert_eq!(swap.amount1, I256::ZERO);
+    assert_eq!(partial.get_active_liquidity(), 1_000_000_000_000_000_001);
+    assert_eq!(partial.get_total_liquidity(), U256::ONE);
+    assert_eq!(
+        partial.liquidity_utilization_rate(),
+        1_000_000_000_000_000_000.0
+    );
+    assert_eq!(
+        partial.analytics.liquidity_utilization_rate,
+        1_000_000_000_000_000_000.0
+    );
+    assert_eq!(partial.analytics.total_swaps, 1);
+    assert_eq!(partial.state.current_tick, swap.tick);
+    assert_eq!(partial.state.price_sqrt_ratio_x96, swap.sqrt_price_x96);
+
+    canonical
+        .execute_mint(
+            lp_address(),
+            create_block_position(),
+            60,
+            120,
+            2_000_000_000_000_000_000,
+        )
+        .unwrap();
+
+    assert_eq!(canonical.liquidity_utilization_rate(), 0.333_333);
+}
+
+#[rstest]
 fn test_uni_pool_profiler_initial_state(uni_pool_profiler: PoolProfiler) {
     assert_eq!(uni_pool_profiler.state.current_tick, -23028);
     assert_eq!(uni_pool_profiler.get_active_tick_count(), 2);
@@ -1476,8 +1858,8 @@ fn test_uni_pool_profiler_initial_state(uni_pool_profiler: PoolProfiler) {
         .get_position(&lp_address(), min_tick, max_tick)
         .expect("Position should exist");
     assert_eq!(position.liquidity, 3161);
-    assert_eq!(position.total_amount0_deposited, U256::from(9996u32));
-    assert_eq!(position.total_amount1_deposited, U256::from(1000u32));
+    assert_eq!(position.total_amount0_deposited, U256::from(9996_u32));
+    assert_eq!(position.total_amount1_deposited, U256::from(1000_u32));
     assert_eq!(uni_pool_profiler.get_active_liquidity(), 3161);
     assert_eq!(
         uni_pool_profiler.get_active_liquidity(),
@@ -1540,7 +1922,7 @@ fn test_max_tick_with_high_leverage(mut uni_pool_profiler: PoolProfiler) {
     let max_tick = PoolTick::get_max_tick(TICK_SPACING);
     let lower_tick = max_tick - (TICK_SPACING);
     let upper_tick = max_tick;
-    let liquidity = U256::from(2u128).pow(U256::from(102u128)).to::<u128>();
+    let liquidity = U256::from(2_u128).pow(U256::from(102_u128)).to::<u128>();
 
     let mint_event = create_mint_event(lp_address(), lower_tick, upper_tick, liquidity);
     uni_pool_profiler
@@ -1589,7 +1971,7 @@ fn test_minting_works_for_max_tick(mut uni_pool_profiler: PoolProfiler) {
     assert_eq!(position.liquidity, liquidity);
     assert_eq!(position.tick_lower, lower_tick);
     assert_eq!(position.tick_upper, upper_tick);
-    assert_eq!(position.total_amount0_deposited, U256::from(31549u32));
+    assert_eq!(position.total_amount0_deposited, U256::from(31549_u32));
     assert_eq!(position.total_amount1_deposited, U256::ZERO);
     // We touched max_tick once more, so it updated two times, but -22980 tick only once
     assert!(
@@ -1634,6 +2016,7 @@ fn test_if_removing_of_liquidity_works_after_mint(mut uni_pool_profiler: PoolPro
     assert_eq!(uni_pool_profiler.analytics.total_burns, 1);
     assert_eq!(uni_pool_profiler.analytics.total_fee_collects, 0);
     assert_eq!(uni_pool_profiler.analytics.total_swaps, 0);
+
     // Lets inspect the state before fee collect
     if let Some(position) = uni_pool_profiler.get_position(&lp_address(), lower_tick, upper_tick) {
         let (amount0, amount1) =
@@ -1830,17 +2213,16 @@ fn test_if_we_correctly_add_and_remove_liquidity_gross_after_every_updates(
 
 #[rstest]
 fn test_burn_uninitialized_position(mut uni_pool_profiler: PoolProfiler) {
-    // Try to burn a position that was never minted
     let burn_event = create_burn_event(lp_address(), -240, 0, 100);
+    let before = uni_pool_profiler.clone();
 
     let result = uni_pool_profiler.process(&DexPoolData::LiquidityUpdate(burn_event));
 
-    // Should fail because position doesn't exist (will be init with 0 liquidity) and trying to burn > 0
-    assert!(result.is_err());
     assert_eq!(
         result.unwrap_err().to_string(),
         "Position liquidity 0 is less than the requested burn amount of 100",
     );
+    assert_profiler_unchanged(&uni_pool_profiler, &before);
 }
 
 #[rstest]
@@ -1928,6 +2310,60 @@ fn test_position_fee_growth_and_tokens_owed_after_swaps(mut uni_pool_profiler: P
     );
     assert_eq!(position_after.tokens_owed_0, 3, "tokens owed 0 after burn");
     assert_eq!(position_after.tokens_owed_1, 0, "tokens owed 1 after burn");
+}
+
+#[rstest]
+fn test_position_fees_accrue_on_liquidity_before_update(mut uni_pool_profiler: PoolProfiler) {
+    let lower_tick = PoolTick::get_min_tick(TICK_SPACING) + TICK_SPACING;
+    let upper_tick = PoolTick::get_max_tick(TICK_SPACING) - TICK_SPACING;
+    let liquidity = expand_to_18_decimals(1);
+    let mint_event = create_mint_event(other_address(), lower_tick, upper_tick, liquidity);
+    uni_pool_profiler
+        .process(&DexPoolData::LiquidityUpdate(mint_event))
+        .unwrap();
+    uni_pool_profiler.apply_swap_quote(
+        &uni_pool_profiler
+            .swap_exact_in(U256::from(liquidity) / U256::from(10), true, None)
+            .unwrap(),
+    );
+    uni_pool_profiler.apply_swap_quote(
+        &uni_pool_profiler
+            .swap_exact_in(U256::from(liquidity) / U256::from(100), false, None)
+            .unwrap(),
+    );
+
+    // A new position must not earn fees accrued before it existed
+    let late_mint = create_mint_event(lp_address(), lower_tick, upper_tick, liquidity);
+    uni_pool_profiler
+        .process(&DexPoolData::LiquidityUpdate(late_mint))
+        .unwrap();
+
+    // A full burn must keep the fees earned on the liquidity it removes
+    let full_burn = create_burn_event(other_address(), lower_tick, upper_tick, liquidity);
+    let burn_amount0 = FullMath::truncate_to_u128(full_burn.amount0);
+    let burn_amount1 = FullMath::truncate_to_u128(full_burn.amount1);
+    uni_pool_profiler
+        .process(&DexPoolData::LiquidityUpdate(full_burn))
+        .unwrap();
+
+    let late_position = uni_pool_profiler
+        .get_position(&lp_address(), lower_tick, upper_tick)
+        .expect("late position should exist");
+    let burned_position = uni_pool_profiler
+        .get_position(&other_address(), lower_tick, upper_tick)
+        .expect("burned position should keep tokens owed");
+    assert_eq!(late_position.liquidity, liquidity);
+    assert_eq!(late_position.tokens_owed_0, 0);
+    assert_eq!(late_position.tokens_owed_1, 0);
+    assert_eq!(burned_position.liquidity, 0);
+    assert_eq!(
+        burned_position.tokens_owed_0,
+        burn_amount0 + 299_999_999_999_999
+    );
+    assert_eq!(
+        burned_position.tokens_owed_1,
+        burn_amount1 + 29_999_999_999_999
+    );
 }
 
 #[rstest]
@@ -2130,7 +2566,7 @@ fn test_mint_below_current_price_when_really_high_leverage(mut uni_pool_profiler
     // https://github.com/Uniswap/v3-core/blob/main/test/UniswapV3Pool.spec.ts#L435
     let lower_tick = PoolTick::get_min_tick(TICK_SPACING);
     let upper_tick = lower_tick + TICK_SPACING;
-    let liquidity = U256::from(2u128).pow(U256::from(102u128)).to::<u128>();
+    let liquidity = U256::from(2_u128).pow(U256::from(102_u128)).to::<u128>();
 
     let mint_event = create_mint_event(lp_address(), lower_tick, upper_tick, liquidity);
     uni_pool_profiler
@@ -2602,8 +3038,8 @@ fn test_flash_increases_fee_growth_by_expected_amount(mut medium_fee_pool_profil
             user_address(),
             other_address(),
             create_block_position(),
-            U256::from(1001u32),
-            U256::from(2002u32),
+            U256::from(1001_u32),
+            U256::from(2002_u32),
         )
         .unwrap();
 
@@ -2639,7 +3075,7 @@ fn test_swap_crossing_tick_down_activates_position(mut uni_pool_profiler: PoolPr
     // Tick spacing is 60, so ticks must be multiples of 60
     let upper_tick = -23040; // Just below current tick -23028
     let lower_tick = PoolTick::get_min_tick(TICK_SPACING);
-    let position_liquidity = 50000u128;
+    let position_liquidity = 50000_u128;
 
     let mint_event = create_mint_event(lp_address(), lower_tick, upper_tick, position_liquidity);
     uni_pool_profiler
@@ -2705,7 +3141,7 @@ fn test_swap_crossing_tick_up_activates_position(mut uni_pool_profiler: PoolProf
     // Tick spacing is 60, so ticks must be multiples of 60
     let lower_tick = -22980;
     let upper_tick = PoolTick::get_max_tick(TICK_SPACING);
-    let position_liquidity = 40000u128;
+    let position_liquidity = 40000_u128;
 
     let mint_event = create_mint_event(lp_address(), lower_tick, upper_tick, position_liquidity);
     uni_pool_profiler
@@ -2765,7 +3201,7 @@ fn test_swap_crossing_tick_up_activates_position(mut uni_pool_profiler: PoolProf
 // ----------- SWAP TESTING ----------
 // https://github.com/Uniswap/v3-core/blob/main/test/UniswapV3Pool.swaps.spec.ts
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct Position {
     tick_lower: i32,
     tick_upper: i32,
@@ -2781,7 +3217,7 @@ struct PoolTestCase {
     tests: Vec<(SwapTestCase, ExpectedSwapResult)>,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Clone, Copy, Debug)]
 pub enum SwapTestCase {
     SwapExact0For1 {
         amount0: U256,
@@ -2917,6 +3353,157 @@ fn pool_high_fee_1on1_price_2e18_max_liquidity() -> PoolTestCase {
                     tick_after: -8043,
                 },
             ),
+            (
+                swap_exact_1_for_0_1e18(),
+                ExpectedSwapResult {
+                    amount0_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount1_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount0_delta: I256::from_str("-662207357859531772").unwrap(),
+                    amount1_delta: I256::from_str("1000000000000000000").unwrap(),
+                    execution_price: "1.5101".to_string(),
+                    fee_growth_global_0: U256::ZERO,
+                    fee_growth_global_1: U256::from_str("1701411834604692317316873037158841057")
+                        .unwrap(),
+                    pool_price_before: "1.0000".to_string(),
+                    pool_price_after: "2.2350".to_string(),
+                    tick_before: 0,
+                    tick_after: 8042,
+                },
+            ),
+            (
+                swap_0_for_exact_1_1e18(),
+                ExpectedSwapResult {
+                    amount0_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount1_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount0_delta: I256::from_str("2020202020202020203").unwrap(),
+                    amount1_delta: I256::from_str("-1000000000000000000").unwrap(),
+                    execution_price: "0.49499".to_string(),
+                    fee_growth_global_0: U256::from_str("3437195625464025050172418213103875650")
+                        .unwrap(),
+                    fee_growth_global_1: U256::ZERO,
+                    pool_price_before: "1.0000".to_string(),
+                    pool_price_after: "0.2500".to_string(),
+                    tick_before: 0,
+                    tick_after: -13864,
+                },
+            ),
+            (
+                swap_1_for_exact_0_1e18(),
+                ExpectedSwapResult {
+                    amount0_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount1_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount0_delta: I256::from_str("-1000000000000000000").unwrap(),
+                    amount1_delta: I256::from_str("2020202020202020203").unwrap(),
+                    execution_price: "2.0202".to_string(),
+                    fee_growth_global_0: U256::ZERO,
+                    fee_growth_global_1: U256::from_str("3437195625464025050172418213103875650")
+                        .unwrap(),
+                    pool_price_before: "1.0000".to_string(),
+                    pool_price_after: "4.0000".to_string(),
+                    tick_before: 0,
+                    tick_after: 13863,
+                },
+            ),
+            (
+                swap_exact_0_for_1_1e18_to_price_0_5(),
+                ExpectedSwapResult {
+                    amount0_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount1_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount0_delta: I256::from_str("836795075501202120").unwrap(),
+                    amount1_delta: I256::from_str("-585786437626904951").unwrap(),
+                    execution_price: "0.70003".to_string(),
+                    fee_growth_global_0: U256::from_str("1423733044596672457631004491657125052")
+                        .unwrap(),
+                    fee_growth_global_1: U256::ZERO,
+                    pool_price_before: "1.0000".to_string(),
+                    pool_price_after: "0.5000".to_string(),
+                    tick_before: 0,
+                    tick_after: -6932,
+                },
+            ),
+            (
+                swap_exact_1_for_0_1e18_to_price_2(),
+                ExpectedSwapResult {
+                    amount0_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount1_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount0_delta: I256::from_str("-585786437626904951").unwrap(),
+                    amount1_delta: I256::from_str("836795075501202120").unwrap(),
+                    execution_price: "1.42849".to_string(),
+                    fee_growth_global_0: U256::ZERO,
+                    fee_growth_global_1: U256::from_str("1423733044596672457631004491657125052")
+                        .unwrap(),
+                    pool_price_before: "1.0000".to_string(),
+                    pool_price_after: "2.0000".to_string(),
+                    tick_before: 0,
+                    tick_after: 6931,
+                },
+            ),
+            (
+                swap_0_for_exact_1_small_amount(),
+                ExpectedSwapResult {
+                    amount0_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount1_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount0_delta: I256::from_str("1012").unwrap(),
+                    amount1_delta: I256::from_str("-1000").unwrap(),
+                    execution_price: "0.98814".to_string(),
+                    fee_growth_global_0: U256::from_str("1871553018065161549048").unwrap(),
+                    fee_growth_global_1: U256::ZERO,
+                    pool_price_before: "1.0000".to_string(),
+                    pool_price_after: "1.0000".to_string(),
+                    tick_before: 0,
+                    tick_after: -1,
+                },
+            ),
+            (
+                swap_1_for_exact_0_small_amount(),
+                ExpectedSwapResult {
+                    amount0_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount1_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount0_delta: I256::from_str("-1000").unwrap(),
+                    amount1_delta: I256::from_str("1012").unwrap(),
+                    execution_price: "1.012".to_string(),
+                    fee_growth_global_0: U256::ZERO,
+                    fee_growth_global_1: U256::from_str("1871553018065161549048").unwrap(),
+                    pool_price_before: "1.0000".to_string(),
+                    pool_price_after: "1.0000".to_string(),
+                    tick_before: 0,
+                    tick_after: 0,
+                },
+            ),
+            (
+                swap_to_lower_price_0_4(),
+                ExpectedSwapResult {
+                    amount0_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount1_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount0_delta: I256::from_str("1174017838553918518").unwrap(),
+                    amount1_delta: I256::from_str("-735088935932648267").unwrap(),
+                    execution_price: "0.62613".to_string(),
+                    fee_growth_global_0: U256::from_str("1997487844552658120479227965844634309")
+                        .unwrap(),
+                    fee_growth_global_1: U256::ZERO,
+                    pool_price_before: "1.0000".to_string(),
+                    pool_price_after: "0.4000".to_string(),
+                    tick_before: 0,
+                    tick_after: -9164,
+                },
+            ),
+            (
+                swap_to_higher_price_2_5(),
+                ExpectedSwapResult {
+                    amount0_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount1_before: U256::from_str("2000000000000000000").unwrap(),
+                    amount0_delta: I256::from_str("-735088935932648267").unwrap(),
+                    amount1_delta: I256::from_str("1174017838553918518").unwrap(),
+                    execution_price: "1.5971".to_string(),
+                    fee_growth_global_0: U256::ZERO,
+                    fee_growth_global_1: U256::from_str("1997487844552658120479227965844634309")
+                        .unwrap(),
+                    pool_price_before: "1.0000".to_string(),
+                    pool_price_after: "2.5000".to_string(),
+                    tick_before: 0,
+                    tick_after: 9163,
+                },
+            ),
         ],
     }
 }
@@ -2945,6 +3532,76 @@ fn swap_exact_1_for_0_small_amount() -> SwapTestCase {
     }
 }
 
+/// Swap exactly 1.0000 token1 for token0
+fn swap_exact_1_for_0_1e18() -> SwapTestCase {
+    SwapTestCase::SwapExact1For0 {
+        amount1: U256::from(expand_to_18_decimals(1)),
+        sqrt_price_limit: None,
+    }
+}
+
+/// Swap token0 for exactly 1.0000 token1
+fn swap_0_for_exact_1_1e18() -> SwapTestCase {
+    SwapTestCase::Swap0ForExact1 {
+        amount1: U256::from(expand_to_18_decimals(1)),
+        sqrt_price_limit: None,
+    }
+}
+
+/// Swap token1 for exactly 1.0000 token0
+fn swap_1_for_exact_0_1e18() -> SwapTestCase {
+    SwapTestCase::Swap1ForExact0 {
+        amount0: U256::from(expand_to_18_decimals(1)),
+        sqrt_price_limit: None,
+    }
+}
+
+/// Swap exactly 1.0000 token0 for token1 to price 0.50000
+fn swap_exact_0_for_1_1e18_to_price_0_5() -> SwapTestCase {
+    SwapTestCase::SwapExact0For1 {
+        amount0: U256::from(expand_to_18_decimals(1)),
+        sqrt_price_limit: Some(encode_sqrt_ratio_x96(50, 100)),
+    }
+}
+
+/// Swap exactly 1.0000 token1 for token0 to price 2.0000
+fn swap_exact_1_for_0_1e18_to_price_2() -> SwapTestCase {
+    SwapTestCase::SwapExact1For0 {
+        amount1: U256::from(expand_to_18_decimals(1)),
+        sqrt_price_limit: Some(encode_sqrt_ratio_x96(200, 100)),
+    }
+}
+
+/// Swap token0 for exactly 0.0000000000000010000 token1
+fn swap_0_for_exact_1_small_amount() -> SwapTestCase {
+    SwapTestCase::Swap0ForExact1 {
+        amount1: U256::from(1000),
+        sqrt_price_limit: None,
+    }
+}
+
+/// Swap token1 for exactly 0.0000000000000010000 token0
+fn swap_1_for_exact_0_small_amount() -> SwapTestCase {
+    SwapTestCase::Swap1ForExact0 {
+        amount0: U256::from(1000),
+        sqrt_price_limit: None,
+    }
+}
+
+/// Swap token0 for token1 to price 0.40000
+fn swap_to_lower_price_0_4() -> SwapTestCase {
+    SwapTestCase::SwapToLowerPrice {
+        sqrt_price_limit: encode_sqrt_ratio_x96(2, 5),
+    }
+}
+
+/// Swap token1 for token0 to price 2.5000
+fn swap_to_higher_price_2_5() -> SwapTestCase {
+    SwapTestCase::SwapToHigherPrice {
+        sqrt_price_limit: encode_sqrt_ratio_x96(5, 2),
+    }
+}
+
 fn get_execution_price_string(amount0: I256, amount1: I256) -> String {
     // Convert to Decimal for precise division, mimicking JavaScript Decimal behavior
     let amount1_decimal = Decimal::from_str(&amount1.to_string()).unwrap();
@@ -2965,21 +3622,22 @@ fn format_price(sqrt_price_x96: U160) -> String {
     // Square the price and divide by 2^192
     // (sqrtPrice / 2^96)^2 = sqrtPrice^2 / 2^192
     let price_squared = sqrt_price * sqrt_price;
-    let divisor = U256::from(1u128) << 192;
+    let divisor = U256::from(1_u128) << 192;
 
     // Get integer and fractional parts
     let integer_part = price_squared / divisor;
     let remainder = price_squared % divisor;
 
     // Calculate 5 decimal places for rounding to 4
-    let decimal_part = (remainder * U256::from(100_000_u64) + divisor / U256::from(2u64)) / divisor;
+    let decimal_part =
+        (remainder * U256::from(100_000_u64) + divisor / U256::from(2_u64)) / divisor;
 
     // Round to 4 decimal places
-    let rounded_decimal = decimal_part / U256::from(10u64);
+    let rounded_decimal = decimal_part / U256::from(10_u64);
 
     // Handle carry from rounding
-    if rounded_decimal >= U256::from(10000u64) {
-        format!("{}.0000", integer_part + U256::from(1u64))
+    if rounded_decimal >= U256::from(10000_u64) {
+        format!("{}.0000", integer_part + U256::from(1_u64))
     } else {
         format!("{integer_part}.{rounded_decimal:04}")
     }
@@ -3065,6 +3723,142 @@ fn test_swaps_for_pool_high_fee_1on1_price_2e18_max_liquidity() {
 }
 
 #[rstest]
+#[case::zero_for_one(
+    true,
+    encode_sqrt_ratio_x96(50, 100),
+    "836795075501202120",
+    "-585786437626904951"
+)]
+#[case::one_for_zero(
+    false,
+    encode_sqrt_ratio_x96(200, 100),
+    "-585786437626904951",
+    "836795075501202120"
+)]
+fn test_exact_output_stopped_by_price_limit_quotes_partial_fill_and_rejects_exact_out(
+    #[case] zero_for_one: bool,
+    #[case] sqrt_price_limit: U160,
+    #[case] expected_amount0: &str,
+    #[case] expected_amount1: &str,
+) {
+    // Uniswap swaps.spec "high fee, 1:1 price, 2e18 max range liquidity": exact output of 1.0000
+    // stops at the price limit and fills only part of the requested amount.
+    let pool_test_case = pool_high_fee_1on1_price_2e18_max_liquidity();
+    let pool_definition = pool_definition(
+        Some(pool_test_case.fee_amount),
+        Some(pool_test_case.tick_spacing),
+        Some(pool_test_case.starting_price),
+    );
+    let mut profiler = PoolProfiler::new(Arc::new(pool_definition));
+    profiler.initialize(pool_test_case.starting_price).unwrap();
+    for mint in &pool_test_case.positions {
+        profiler
+            .execute_mint(
+                lp_address(),
+                create_block_position(),
+                mint.tick_lower,
+                mint.tick_upper,
+                mint.liquidity,
+            )
+            .unwrap();
+    }
+
+    let amount_out = U256::from(expand_to_18_decimals(1));
+
+    let quote = profiler
+        .quote_swap(
+            -I256::from(amount_out),
+            zero_for_one,
+            Some(sqrt_price_limit),
+        )
+        .unwrap();
+    let error = profiler
+        .swap_exact_out(amount_out, zero_for_one, Some(sqrt_price_limit))
+        .unwrap_err();
+
+    assert_eq!(quote.amount0, I256::from_str(expected_amount0).unwrap());
+    assert_eq!(quote.amount1, I256::from_str(expected_amount1).unwrap());
+    assert_eq!(quote.sqrt_price_after_x96, sqrt_price_limit);
+    assert_eq!(
+        error.to_string(),
+        "Insufficient liquidity: requested 1000000000000000000, available 585786437626904951"
+    );
+}
+
+const PRICE_LIMIT_ERROR_ZERO_FOR_ONE: &str =
+    "Price limit must be less than current price for zero_for_one swaps";
+const PRICE_LIMIT_ERROR_ONE_FOR_ZERO: &str =
+    "Price limit must be greater than current price for one_for_zero swaps";
+const PRICE_LIMIT_ERROR_BELOW_MIN: &str =
+    "Price limit 1 must be greater than MIN_SQRT_RATIO 4295128739";
+const PRICE_LIMIT_ERROR_AT_MAX: &str = "Price limit 1461446703485210103287273052203988822378723970342 must be less than MAX_SQRT_RATIO 1461446703485210103287273052203988822378723970342";
+
+#[rstest]
+#[case::zero_for_one_limit_above_price(
+    true,
+    encode_sqrt_ratio_x96(5, 2),
+    PRICE_LIMIT_ERROR_ZERO_FOR_ONE
+)]
+#[case::zero_for_one_limit_at_price(
+    true,
+    encode_sqrt_ratio_x96(1, 1),
+    PRICE_LIMIT_ERROR_ZERO_FOR_ONE
+)]
+#[case::one_for_zero_limit_below_price(
+    false,
+    encode_sqrt_ratio_x96(2, 5),
+    PRICE_LIMIT_ERROR_ONE_FOR_ZERO
+)]
+#[case::one_for_zero_limit_at_price(
+    false,
+    encode_sqrt_ratio_x96(1, 1),
+    PRICE_LIMIT_ERROR_ONE_FOR_ZERO
+)]
+#[case::zero_for_one_limit_at_min_ratio(
+    true,
+    MIN_SQRT_RATIO,
+    "Price limit 4295128739 must be greater than MIN_SQRT_RATIO 4295128739"
+)]
+#[case::zero_for_one_limit_below_min_ratio(true, U160::from(1), PRICE_LIMIT_ERROR_BELOW_MIN)]
+#[case::one_for_zero_limit_at_max_ratio(false, MAX_SQRT_RATIO, PRICE_LIMIT_ERROR_AT_MAX)]
+fn test_quote_swap_rejects_invalid_price_limit(
+    medium_fee_pool_profiler: PoolProfiler,
+    #[case] zero_for_one: bool,
+    #[case] sqrt_price_limit: U160,
+    #[case] expected_error: &str,
+) {
+    let error = medium_fee_pool_profiler
+        .quote_swap(I256::MAX, zero_for_one, Some(sqrt_price_limit))
+        .unwrap_err();
+
+    assert_eq!(error.to_string(), expected_error);
+}
+
+#[rstest]
+fn test_estimate_max_size_for_impact_high_tick_overflow() {
+    let price = get_sqrt_ratio_at_tick(887_219);
+    let pool = Arc::new(pool_definition(Some(3000), Some(60), Some(price)));
+    let mut profiler = PoolProfiler::new(pool);
+    profiler.initialize(price).unwrap();
+    profiler
+        .execute_mint(
+            lp_address(),
+            create_block_position(),
+            887_160,
+            887_220,
+            7_944_137_103_949_194_917_442_067,
+        )
+        .unwrap();
+
+    let estimate = estimate_max_size_for_impact(&profiler, 10_000, false);
+
+    assert_eq!(
+        estimate,
+        U256::from(1_000_000_000_000_000_000_000_000_000_000_u128)
+    );
+}
+
+#[rstest]
 fn test_size_for_impact_bps_validation(medium_fee_pool_profiler: PoolProfiler) {
     // Test a subset of BPS values that work with 2e18 liquidity
     let bps_test_values = vec![100, 500, 1000];
@@ -3105,6 +3899,42 @@ fn test_size_for_impact_bps_validation(medium_fee_pool_profiler: PoolProfiler) {
 }
 
 #[rstest]
+fn test_size_for_impact_bps_expands_bound_past_thin_active_range() {
+    // The initial bound comes from the thin active range only, so reaching the target through
+    // the deeper adjacent range requires upper bound expansion.
+    let starting_price = encode_sqrt_ratio_x96(1, 1);
+    let pool_definition = pool_definition(Some(3000), Some(60), Some(starting_price));
+    let mut profiler = PoolProfiler::new(Arc::new(pool_definition));
+    profiler.initialize(starting_price).unwrap();
+    profiler
+        .execute_mint(
+            lp_address(),
+            create_block_position(),
+            -60,
+            60,
+            expand_to_18_decimals(1) / 1000,
+        )
+        .unwrap();
+    profiler
+        .execute_mint(
+            lp_address(),
+            create_block_position(),
+            -6000,
+            -60,
+            expand_to_18_decimals(1) / 10,
+        )
+        .unwrap();
+
+    let result = profiler.size_for_impact_bps_detailed(100, true).unwrap();
+    let actual_slippage = slippage_for_size_bps(&profiler, result.size, true).unwrap();
+
+    assert!(result.converged);
+    assert_eq!(result.expansion_count, 3);
+    assert_eq!(actual_slippage, result.actual_impact_bps);
+    assert!(actual_slippage.abs_diff(100) <= 1);
+}
+
+#[rstest]
 fn test_slippage_for_size_bps_propagates_zero_spot_price_error() {
     const TICK: i32 = 440_000;
 
@@ -3140,6 +3970,47 @@ fn test_slippage_for_size_bps_propagates_zero_spot_price_error() {
         error.to_string(),
         "Cannot calculate slippage, the spot price before is zero"
     );
+}
+
+#[rstest]
+#[case::same_position(100_000, 2, 5, 1)]
+#[case::earlier_block(99_999, 9, 9, 1)]
+#[case::same_block_earlier_transaction(100_000, 1, 9, 1)]
+#[case::same_transaction_earlier_log(100_000, 2, 4, 1)]
+#[case::same_transaction_later_log(100_000, 2, 6, 2)]
+#[case::same_block_later_transaction(100_000, 3, 0, 2)]
+#[case::later_block(100_001, 0, 0, 2)]
+fn test_process_skips_events_at_or_before_last_processed_position(
+    mut profiler: PoolProfiler,
+    #[case] block: u64,
+    #[case] transaction_index: u32,
+    #[case] log_index: u32,
+    #[case] expected_mints: u64,
+) {
+    let tick_lower = -600;
+    let tick_upper = 600;
+    let liquidity: u128 = 1_000_000;
+    let mut first = create_mint_event(lp_address(), tick_lower, tick_upper, liquidity);
+    first.block = 100_000;
+    first.transaction_index = 2;
+    first.log_index = 5;
+    profiler
+        .process(&DexPoolData::LiquidityUpdate(first))
+        .unwrap();
+    let mut replayed = create_mint_event(lp_address(), tick_lower, tick_upper, liquidity);
+    replayed.block = block;
+    replayed.transaction_index = transaction_index;
+    replayed.log_index = log_index;
+
+    profiler
+        .process(&DexPoolData::LiquidityUpdate(replayed))
+        .unwrap();
+
+    let position = profiler
+        .get_position(&lp_address(), tick_lower, tick_upper)
+        .unwrap();
+    assert_eq!(position.liquidity, liquidity * u128::from(expected_mints));
+    assert_eq!(profiler.analytics.total_mints, expected_mints);
 }
 
 #[rstest]
@@ -3198,6 +4069,7 @@ fn test_process_mint_overflow_leaves_state_unchanged() {
     assert_eq!(profiler.get_tick(tick_lower).copied(), pre_tick_lower);
     assert_eq!(profiler.get_tick(tick_upper).copied(), pre_tick_upper);
     assert_eq!(profiler.analytics.total_mints, pre_total_mints);
+
     if let Some(pos) = profiler.get_position(&owner, tick_lower, tick_upper) {
         assert_eq!(pos.liquidity, 0);
     }
@@ -3368,6 +4240,7 @@ fn test_wrap_liquidity_error_rewraps_math_overflow() {
         log_index: 11,
         event_kind: PoolEventKind::Mint,
     };
+
     let math_err = anyhow::Error::from(LiquidityMathError::Overflow {
         current: 1,
         delta: 2,
@@ -3405,6 +4278,7 @@ fn test_wrap_liquidity_error_passes_through_unrelated_anyhow() {
         log_index: 0,
         event_kind: PoolEventKind::Swap,
     };
+
     let unrelated = anyhow::anyhow!("totally unrelated failure");
 
     let wrapped = PoolProfiler::wrap_liquidity_error(unrelated, location);
@@ -3455,13 +4329,213 @@ fn max_boundary_profiler() -> PoolProfiler {
 }
 
 #[rstest]
+#[case::downward(encode_sqrt_ratio_x96(1, 2))]
+#[case::equal(encode_sqrt_ratio_x96(1, 1))]
+#[case::upward(encode_sqrt_ratio_x96(2, 1))]
+fn test_process_swap_replays_zero_amount_empty_range(#[case] sqrt_price_x96: U160) {
+    let mut profiler = empty_low_fee_pool_profiler();
+    profiler.state.fee_growth_global_0 = U256::from(11);
+    profiler.state.fee_growth_global_1 = U256::from(22);
+    let tick = get_tick_at_sqrt_ratio(sqrt_price_x96);
+    let pool = Arc::clone(&profiler.pool);
+
+    let swap = PoolSwap::new(
+        arbitrum(),
+        uniswap_v3(),
+        pool.instrument_id,
+        pool.pool_identifier,
+        1,
+        "0xdeadbeef".to_string(),
+        2,
+        3,
+        UnixNanos::from(4),
+        UnixNanos::from(5),
+        user_address(),
+        lp_address(),
+        I256::ZERO,
+        I256::ZERO,
+        sqrt_price_x96,
+        0,
+        tick,
+    );
+
+    profiler.process_swap(&swap).unwrap();
+
+    assert_eq!(profiler.state.price_sqrt_ratio_x96, sqrt_price_x96);
+    assert_eq!(profiler.state.current_tick, tick);
+    assert_eq!(profiler.tick_map.liquidity, 0);
+    assert_eq!(profiler.state.fee_growth_global_0, U256::from(11));
+    assert_eq!(profiler.state.fee_growth_global_1, U256::from(22));
+}
+
+#[rstest]
+fn test_process_swap_preserves_fee_growth_for_desynced_zero_amount_event() {
+    let mut profiler = empty_low_fee_pool_profiler();
+    profiler
+        .execute_mint(lp_address(), create_block_position(), -60, 60, 1_000)
+        .unwrap();
+    profiler.state.fee_growth_global_0 = U256::from(11);
+    profiler.state.fee_growth_global_1 = U256::from(22);
+    let sqrt_price_x96 = get_sqrt_ratio_at_tick(-30);
+    let pool = Arc::clone(&profiler.pool);
+
+    let swap = PoolSwap::new(
+        arbitrum(),
+        uniswap_v3(),
+        pool.instrument_id,
+        pool.pool_identifier,
+        1,
+        "0xdeadbeef".to_string(),
+        2,
+        3,
+        UnixNanos::from(4),
+        UnixNanos::from(5),
+        user_address(),
+        lp_address(),
+        I256::ZERO,
+        I256::ZERO,
+        sqrt_price_x96,
+        0,
+        -30,
+    );
+
+    profiler.process_swap(&swap).unwrap();
+
+    assert_eq!(profiler.state.price_sqrt_ratio_x96, sqrt_price_x96);
+    assert_eq!(profiler.state.current_tick, -30);
+    assert_eq!(profiler.tick_map.liquidity, 0);
+    assert_eq!(profiler.state.fee_growth_global_0, U256::from(11));
+    assert_eq!(profiler.state.fee_growth_global_1, U256::from(22));
+}
+
+#[rstest]
+fn test_execute_swap_zero_amount_equal_price_preserves_fee_growth() {
+    let mut profiler = empty_low_fee_pool_profiler();
+    profiler.state.fee_growth_global_0 = U256::from(11);
+    profiler.state.fee_growth_global_1 = U256::from(22);
+
+    let swap = profiler
+        .execute_swap(
+            user_address(),
+            lp_address(),
+            create_block_position(),
+            true,
+            I256::ZERO,
+            profiler.state.price_sqrt_ratio_x96,
+        )
+        .unwrap();
+
+    assert_eq!(swap.amount0, I256::ZERO);
+    assert_eq!(swap.amount1, I256::ZERO);
+    assert_eq!(profiler.state.fee_growth_global_0, U256::from(11));
+    assert_eq!(profiler.state.fee_growth_global_1, U256::from(22));
+}
+
+#[rstest]
+#[case::below_min(true, U160::from(1), PRICE_LIMIT_ERROR_BELOW_MIN)]
+#[case::at_max(false, MAX_SQRT_RATIO, PRICE_LIMIT_ERROR_AT_MAX)]
+fn test_simulate_rejects_unreachable_price_limit_within_timeout(
+    #[case] zero_for_one: bool,
+    #[case] sqrt_price_limit_x96: U160,
+    #[case] expected_error: &str,
+) {
+    let profiler = empty_low_fee_pool_profiler();
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    let simulation = std::thread::spawn(move || {
+        let result = profiler.simulate_swap_through_ticks(
+            I256::ONE,
+            zero_for_one,
+            sqrt_price_limit_x96,
+            true,
+        );
+        sender.send(result).unwrap();
+    });
+
+    let result = receiver
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("Swap simulation should terminate");
+    simulation.join().unwrap();
+    let error = result.unwrap_err();
+
+    assert_eq!(error.to_string(), expected_error);
+}
+
+#[rstest]
+#[case::below_min(true, U160::from(1), PoolTick::MIN_TICK, PRICE_LIMIT_ERROR_BELOW_MIN)]
+#[case::at_max(false, MAX_SQRT_RATIO, PoolTick::MAX_TICK, PRICE_LIMIT_ERROR_AT_MAX)]
+#[case::wrong_direction_down(
+    true,
+    encode_sqrt_ratio_x96(2, 1),
+    get_tick_at_sqrt_ratio(encode_sqrt_ratio_x96(2, 1)),
+    PRICE_LIMIT_ERROR_ZERO_FOR_ONE
+)]
+#[case::wrong_direction_up(
+    false,
+    encode_sqrt_ratio_x96(1, 2),
+    get_tick_at_sqrt_ratio(encode_sqrt_ratio_x96(1, 2)),
+    PRICE_LIMIT_ERROR_ONE_FOR_ZERO
+)]
+fn test_mutating_swap_paths_reject_unreachable_price_limit_without_mutation(
+    #[case] zero_for_one: bool,
+    #[case] sqrt_price_x96: U160,
+    #[case] tick: i32,
+    #[case] expected_error: &str,
+) {
+    let mut profiler = empty_low_fee_pool_profiler();
+    let before = profiler.clone();
+
+    let amount0 = if zero_for_one { I256::ONE } else { -I256::ONE };
+    let amount1 = -amount0;
+    let pool = Arc::clone(&profiler.pool);
+    let execute_error = profiler
+        .execute_swap(
+            user_address(),
+            lp_address(),
+            create_block_position(),
+            zero_for_one,
+            I256::ONE,
+            sqrt_price_x96,
+        )
+        .unwrap_err();
+
+    assert_eq!(execute_error.to_string(), expected_error);
+    assert_profiler_unchanged(&profiler, &before);
+
+    let swap = PoolSwap::new(
+        arbitrum(),
+        uniswap_v3(),
+        pool.instrument_id,
+        pool.pool_identifier,
+        1,
+        "0xdeadbeef".to_string(),
+        2,
+        3,
+        UnixNanos::from(4),
+        UnixNanos::from(5),
+        user_address(),
+        lp_address(),
+        amount0,
+        amount1,
+        sqrt_price_x96,
+        0,
+        tick,
+    );
+
+    let error = profiler.process_swap(&swap).unwrap_err();
+
+    assert_eq!(error.to_string(), expected_error);
+    assert_profiler_unchanged(&profiler, &before);
+}
+
+#[rstest]
 fn test_simulate_replays_min_boundary_swap_through_empty_range() {
     // block 25008018: amount0=27, amount1=-12402, sqrt_after=MIN_SQRT_RATIO+1, tick=-887272, liq=0.
     let profiler = min_boundary_profiler();
     assert_eq!(profiler.state.current_tick, 61930);
     assert_eq!(profiler.get_active_liquidity(), 102_930_446);
 
-    let event_sqrt_price = U160::from(4_295_128_740u64); // MIN_SQRT_RATIO + 1
+    let event_sqrt_price = U160::from(4_295_128_740_u64); // MIN_SQRT_RATIO + 1
     let quote = profiler
         .simulate_swap_through_ticks(I256::from_str("27").unwrap(), true, event_sqrt_price, true)
         .unwrap();
@@ -3503,7 +4577,7 @@ fn test_simulate_replays_max_boundary_swap_through_empty_range() {
 fn test_simulate_forward_stops_at_empty_range_boundary() {
     // Forward simulation stops where the input is spent, not at the boundary price.
     let profiler = min_boundary_profiler();
-    let event_sqrt_price = U160::from(4_295_128_740u64);
+    let event_sqrt_price = U160::from(4_295_128_740_u64);
     let quote = profiler
         .simulate_swap_through_ticks(I256::from_str("27").unwrap(), true, event_sqrt_price, false)
         .unwrap();
@@ -3518,7 +4592,7 @@ fn test_simulate_forward_stops_at_empty_range_boundary() {
 fn test_simulate_traverse_is_noop_when_swap_stays_liquid(low_fee_pool_profiler: PoolProfiler) {
     // When liquidity never reaches zero at exhaustion, traversal is a no-op: replay equals forward.
     let amount = I256::from_str("1000").unwrap();
-    let far_limit = U160::from(4_295_128_740u64); // MIN_SQRT_RATIO + 1, far below the stop price
+    let far_limit = U160::from(4_295_128_740_u64); // MIN_SQRT_RATIO + 1, far below the stop price
 
     let forward = low_fee_pool_profiler
         .simulate_swap_through_ticks(amount, true, far_limit, false)
@@ -3536,13 +4610,102 @@ fn test_simulate_traverse_is_noop_when_swap_stays_liquid(low_fee_pool_profiler: 
 }
 
 #[rstest]
+fn test_estimate_balances_track_swap_amounts(mut low_fee_pool_profiler: PoolProfiler) {
+    let amount_in = U256::from(expand_to_18_decimals(1)) / U256::from(10);
+    let balance0_before = low_fee_pool_profiler.estimate_balance_of_token0();
+    let balance1_before = low_fee_pool_profiler.estimate_balance_of_token1();
+
+    let quote = low_fee_pool_profiler
+        .swap_exact_in(amount_in, true, None)
+        .unwrap();
+    low_fee_pool_profiler.apply_swap_quote(&quote);
+
+    // Fees enter the estimate through fee growth, which floors per unit of liquidity
+    assert!(quote.lp_fee > U256::ZERO);
+    assert!(
+        low_fee_pool_profiler
+            .estimate_balance_of_token0()
+            .abs_diff(balance0_before + amount_in)
+            <= U256::from(1)
+    );
+    assert_eq!(
+        low_fee_pool_profiler.estimate_balance_of_token1(),
+        balance1_before - quote.get_output_amount()
+    );
+}
+
+#[rstest]
+#[case::unchanged_price_zero_for_one("1", true)]
+#[case::unchanged_price_one_for_zero("1", false)]
+#[case::mid_range_zero_for_one("1000007919", true)]
+#[case::mid_range_one_for_zero("1000007919", false)]
+fn test_simulate_replay_charges_unconsumed_input_as_fee(
+    mut low_fee_pool_profiler: PoolProfiler,
+    #[case] amount: &str,
+    #[case] zero_for_one: bool,
+    #[values(0, 68)] fee_protocol: u8,
+) {
+    // Replaying a swap to its recorded final price must reproduce the forward fee state, where
+    // an exact-input step that runs out before its target charges all remaining input as fee.
+    // Liquidity above 2^96 keeps one wei of input from moving the price, leaving that remainder.
+    // The position ending at the starting tick makes a zero-for-one swap cross it before any
+    // input is charged.
+    low_fee_pool_profiler
+        .execute_mint(
+            lp_address(),
+            create_block_position(),
+            PoolTick::get_min_tick(10),
+            PoolTick::get_max_tick(10),
+            10_u128.pow(30),
+        )
+        .unwrap();
+    low_fee_pool_profiler
+        .execute_mint(
+            lp_address(),
+            create_block_position(),
+            -10,
+            0,
+            10_u128.pow(30),
+        )
+        .unwrap();
+    low_fee_pool_profiler.state.fee_protocol = fee_protocol;
+    let amount = I256::from_str(amount).unwrap();
+
+    let far_limit = if zero_for_one {
+        MIN_SQRT_RATIO + U160::from(1)
+    } else {
+        MAX_SQRT_RATIO - U160::from(1)
+    };
+
+    let forward = low_fee_pool_profiler
+        .simulate_swap_through_ticks(amount, zero_for_one, far_limit, false)
+        .unwrap();
+    let replay = low_fee_pool_profiler
+        .simulate_swap_through_ticks(amount, zero_for_one, forward.sqrt_price_after_x96, true)
+        .unwrap();
+
+    assert_eq!(replay.amount0, forward.amount0);
+    assert_eq!(replay.amount1, forward.amount1);
+    assert_eq!(replay.sqrt_price_after_x96, forward.sqrt_price_after_x96);
+    assert_eq!(replay.tick_after, forward.tick_after);
+    assert_eq!(replay.liquidity_after, forward.liquidity_after);
+    assert_eq!(
+        replay.fee_growth_global_after,
+        forward.fee_growth_global_after
+    );
+    assert_eq!(replay.lp_fee, forward.lp_fee);
+    assert_eq!(replay.protocol_fee, forward.protocol_fee);
+    assert_eq!(replay.crossed_ticks.len(), forward.crossed_ticks.len());
+}
+
+#[rstest]
 fn test_process_swap_replays_min_boundary_to_event_state() {
     // End-to-end replay of the block 25008018 MIN-boundary swap: process the recorded event and
     // confirm the applied state matches on-chain. The matching simulate-level test proves the
     // simulation already reaches these values, so the self-correction branches do not fire here.
     let mut profiler = min_boundary_profiler();
-    let pool = profiler.pool.clone();
-    let min_plus_1 = U160::from(4_295_128_740u64);
+    let pool = Arc::clone(&profiler.pool);
+    let min_plus_1 = U160::from(4_295_128_740_u64);
 
     let swap = PoolSwap::new(
         arbitrum(),
@@ -3596,7 +4759,7 @@ fn test_simulate_replay_stops_when_empty_walk_re_enters_liquidity() {
         .unwrap();
     assert_eq!(profiler.get_active_liquidity(), 102_930_446); // lower position inactive at start
 
-    let far_limit = U160::from(4_295_128_740u64); // MIN_SQRT_RATIO + 1, below the lower position
+    let far_limit = U160::from(4_295_128_740_u64); // MIN_SQRT_RATIO + 1, below the lower position
     let quote = profiler
         .simulate_swap_through_ticks(I256::from_str("27").unwrap(), true, far_limit, true)
         .unwrap();
@@ -3634,12 +4797,57 @@ fn test_swap_protocol_fee_split_matches_fee_protocol(mut medium_fee_pool_profile
         .quote_swap(amount, true, None)
         .unwrap();
 
-    assert_eq!(with_protocol.protocol_fee, total_fee / U256::from(4u8));
+    assert_eq!(with_protocol.protocol_fee, total_fee / U256::from(4_u8));
     assert_eq!(
         with_protocol.lp_fee,
-        total_fee - total_fee / U256::from(4u8)
+        total_fee - total_fee / U256::from(4_u8)
     );
     assert_eq!(with_protocol.protocol_fee + with_protocol.lp_fee, total_fee);
+}
+
+#[rstest]
+fn test_swap_protocol_fee_uses_token1_nibble_for_one_for_zero(
+    mut medium_fee_pool_profiler: PoolProfiler,
+) {
+    // SetFeeProtocol(4, 5) packs to 0x54: token0-in swaps use 1/4 and token1-in swaps use 1/5.
+    let amount = I256::from_str("1000000000").unwrap();
+    let total_fee_0 = medium_fee_pool_profiler
+        .quote_swap(amount, true, None)
+        .unwrap()
+        .lp_fee;
+    let total_fee_1 = medium_fee_pool_profiler
+        .quote_swap(amount, false, None)
+        .unwrap()
+        .lp_fee;
+    medium_fee_pool_profiler
+        .process(&DexPoolData::FeeProtocolUpdate(create_fee_protocol_update(
+            4, 5,
+        )))
+        .unwrap();
+
+    let zero_for_one = medium_fee_pool_profiler
+        .quote_swap(amount, true, None)
+        .unwrap();
+    let one_for_zero = medium_fee_pool_profiler
+        .quote_swap(amount, false, None)
+        .unwrap();
+    medium_fee_pool_profiler.apply_swap_quote(&one_for_zero);
+
+    assert_eq!(medium_fee_pool_profiler.state.fee_protocol, 0x54);
+    assert_eq!(zero_for_one.protocol_fee, total_fee_0 / U256::from(4_u8));
+    assert_eq!(one_for_zero.protocol_fee, total_fee_1 / U256::from(5_u8));
+    assert_eq!(
+        one_for_zero.lp_fee,
+        total_fee_1 - total_fee_1 / U256::from(5_u8)
+    );
+    assert_eq!(
+        medium_fee_pool_profiler.state.protocol_fees_token1,
+        total_fee_1 / U256::from(5_u8)
+    );
+    assert_eq!(
+        medium_fee_pool_profiler.state.protocol_fees_token0,
+        U256::ZERO
+    );
 }
 
 #[rstest]
@@ -3663,7 +4871,7 @@ fn test_pancakeswap_swap_protocol_fee_split_uses_basis_points(
     let with_protocol = medium_fee_pool_profiler
         .quote_swap(amount, true, None)
         .unwrap();
-    let expected_protocol_fee = total_fee * U256::from(3_200u32) / U256::from(10_000u32);
+    let expected_protocol_fee = total_fee * U256::from(3_200_u32) / U256::from(10_000_u32);
 
     assert_eq!(with_protocol.protocol_fee, expected_protocol_fee);
     assert_eq!(with_protocol.lp_fee, total_fee - expected_protocol_fee);
@@ -3700,7 +4908,7 @@ fn test_fee_replay_sequence_accrues_then_collects(mut profiler: PoolProfiler) {
             create_block_position(),
             true,
             I256::from_str("100000000").unwrap(),
-            U160::from(4_295_128_740u64),
+            U160::from(4_295_128_740_u64),
         )
         .unwrap();
     let accrued = profiler.state.protocol_fees_token0;
@@ -3708,13 +4916,13 @@ fn test_fee_replay_sequence_accrues_then_collects(mut profiler: PoolProfiler) {
     assert!(swap.amount0.is_positive());
 
     // CollectProtocol withdraws all but one wei (Uniswap V3 leaves a remainder).
-    let withdraw = u128::try_from(accrued - U256::from(1u8)).unwrap();
+    let withdraw = u128::try_from(accrued - U256::from(1_u8)).unwrap();
     profiler
         .process(&DexPoolData::FeeProtocolCollect(
             create_fee_protocol_collect(withdraw, 0),
         ))
         .unwrap();
-    assert_eq!(profiler.state.protocol_fees_token0, U256::from(1u8));
+    assert_eq!(profiler.state.protocol_fees_token0, U256::from(1_u8));
     assert_eq!(profiler.state.protocol_fees_token1, U256::ZERO);
 }
 
@@ -3730,7 +4938,7 @@ fn test_profilers_replay_independently_across_threads() {
         p.initialize(start).unwrap();
         let min_tick = PoolTick::get_min_tick(10);
         let max_tick = PoolTick::get_max_tick(10);
-        let liquidity = 1_000_000_000u128 * u128::from(idx + 1);
+        let liquidity = 1_000_000_000_u128 * u128::from(idx + 1);
         p.execute_mint(
             lp_address(),
             create_block_position(),
@@ -3739,9 +4947,10 @@ fn test_profilers_replay_independently_across_threads() {
             liquidity,
         )
         .unwrap();
-        let amount = U256::from(50_000_000u64 * u64::from(idx + 1));
+        let amount = U256::from(50_000_000_u64 * u64::from(idx + 1));
         let quote = p.swap_exact_in(amount, false, None).unwrap();
         p.apply_swap_quote(&quote);
+
         (
             p.state.current_tick,
             p.tick_map.liquidity,
@@ -3749,11 +4958,10 @@ fn test_profilers_replay_independently_across_threads() {
         )
     }
 
-    let sequential: Vec<_> = (0u8..4).map(replay).collect();
+    let sequential: Vec<_> = (0_u8..4).map(replay).collect();
     // Spawn all threads before joining so they run concurrently.
     let mut handles = Vec::new();
-
-    for i in 0u8..4 {
+    for i in 0_u8..4 {
         handles.push(std::thread::spawn(move || replay(i)));
     }
 

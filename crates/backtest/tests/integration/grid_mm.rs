@@ -19,6 +19,7 @@ use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
 };
+use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{Data, QuoteTick},
     enums::{AccountType, BookType, OmsType},
@@ -40,6 +41,7 @@ fn create_engine() -> BacktestEngine {
                 .account_type(AccountType::Margin)
                 .book_type(BookType::L1_MBP)
                 .starting_balances(vec![Money::from("1_000_000 USDT")])
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
                 .build()
                 .unwrap(),
         )
@@ -142,7 +144,7 @@ fn test_skips_requote_within_threshold(crypto_perpetual_ethusdt: CryptoPerpetual
     engine.add_strategy(GridMarketMaker::new(config)).unwrap();
 
     // All quotes within the 5.0 threshold - only the first triggers orders
-    let quotes: Vec<Data> = (0..10u64)
+    let quotes: Vec<Data> = (0..10_u64)
         .map(|i| {
             let mid = 1000.0 + (i as f64 * 0.1);
             quote(

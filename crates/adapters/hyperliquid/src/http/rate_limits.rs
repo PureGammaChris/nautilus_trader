@@ -134,7 +134,7 @@ pub(crate) fn shared_rest_limiter(
     limiter
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct RateLimitSnapshot {
     pub capacity: u32,
     pub tokens: u32,
@@ -151,9 +151,12 @@ pub fn backoff_full_jitter(attempt: u32, base: Duration, cap: Duration) -> Durat
     let hash = hasher.finish();
 
     let max = (base.as_millis() as u64)
-        .saturating_mul(1u64 << attempt.min(16))
-        .min(cap.as_millis() as u64)
-        .max(base.as_millis() as u64);
+        .saturating_mul(1_u64 << attempt.min(16))
+        .min(cap.as_millis() as u64);
+
+    if max == 0 {
+        return Duration::ZERO;
+    }
 
     // Floor at 1ms to prevent zero-duration backoff
     Duration::from_millis((hash % max).max(1))
@@ -187,7 +190,7 @@ pub fn info_extra_weight(req: &InfoRequest, json: &Value) -> u32 {
     };
 
     let unit = match req.request_type {
-        HyperliquidInfoRequestType::CandleSnapshot => 60usize,
+        HyperliquidInfoRequestType::CandleSnapshot => 60_usize,
         HyperliquidInfoRequestType::RecentTrades
         | HyperliquidInfoRequestType::HistoricalOrders
         | HyperliquidInfoRequestType::UserFills
@@ -200,7 +203,7 @@ pub fn info_extra_weight(req: &InfoRequest, json: &Value) -> u32 {
         | HyperliquidInfoRequestType::UserTwapSliceFillsByTime
         | HyperliquidInfoRequestType::DelegatorHistory
         | HyperliquidInfoRequestType::DelegatorRewards
-        | HyperliquidInfoRequestType::ValidatorStats => 20usize,
+        | HyperliquidInfoRequestType::ValidatorStats => 20_usize,
         _ => return 0,
     };
     (items / unit) as u32
@@ -210,7 +213,7 @@ pub(crate) const fn exchange_weight_for_batch(batch_size: usize) -> u32 {
     1 + (batch_size as u32 / 40)
 }
 
-/// Exchange: 1 + floor(batch_len / 40)
+/// Exchange: `1 + floor(batch_len / 40)`
 pub fn exchange_weight(action: &ExchangeAction) -> u32 {
     // Extract batch size from typed params
     let batch_size = match &action.params {
@@ -635,5 +638,23 @@ mod tests {
 
         let delay_high = backoff_full_jitter(10, base, cap);
         assert!(delay_high.as_millis() <= cap.as_millis());
+    }
+
+    #[rstest]
+    #[case::zero_initial(0, 5000, 0)]
+    #[case::zero_cap(100, 0, 0)]
+    #[case::cap_below_initial(100, 1, 1)]
+    fn test_backoff_full_jitter_config_boundaries(
+        #[case] initial_ms: u64,
+        #[case] cap_ms: u64,
+        #[case] expected_ms: u64,
+    ) {
+        let delay = backoff_full_jitter(
+            0,
+            Duration::from_millis(initial_ms),
+            Duration::from_millis(cap_ms),
+        );
+
+        assert_eq!(delay, Duration::from_millis(expected_ms));
     }
 }

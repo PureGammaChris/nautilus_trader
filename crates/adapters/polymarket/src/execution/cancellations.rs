@@ -16,7 +16,7 @@
 use std::{sync::Arc, time::Duration};
 
 use nautilus_common::messages::execution::{BatchCancelOrders, CancelAllOrders, CancelOrder};
-use nautilus_core::time::AtomicTime;
+use nautilus_core::{UUID4, time::AtomicTime};
 use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure};
 use nautilus_model::{
     identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
@@ -25,12 +25,513 @@ use nautilus_model::{
 };
 use parking_lot::Mutex;
 
-use super::{PolymarketExecutionClient, pending::PendingCancelTracker};
+use super::{
+    PolymarketExecutionClient, pending::PendingCancelTracker, submitter::CancelOrdersError,
+};
 use crate::{
-    execution::types::{CancelOutcome, classify_http_command_failure},
+    common::{consts::CANCEL_ALREADY_DONE, enums::PolymarketSignerType},
+    execution::{context::OrderContextRegistry, types::classify_http_command_failure},
     http::{error::sanitize_error_text, query::CancelResponse},
     websocket::dispatch::WsDispatchState,
 };
+
+impl PolymarketExecutionClient {
+    pub(super) fn cancel_order_command(&self, cmd: &CancelOrder) {
+        let command_id = cmd.command_id;
+        let order = self
+            .core
+            .cache()
+            .order(&cmd.client_order_id)
+            .map(|o| o.clone());
+
+        let order_ref = match &order {
+            Some(o) => o,
+            None => {
+                log::warn!(
+                    "Order not found in cache for cancel: {}",
+                    cmd.client_order_id
+                );
+                return;
+            }
+        };
+
+        if !order_ref.is_open() {
+            log::warn!(
+                "Cannot cancel order that is not open: {}",
+                cmd.client_order_id
+            );
+            return;
+        }
+
+        let state = self.ws_dispatch_state.lock();
+        if state.is_modifying(&cmd.client_order_id) {
+            log::debug!(
+                "Cancel for {} deferred until its modification finishes",
+                cmd.client_order_id
+            );
+
+            let inserted = self
+                .pending_cancels
+                .insert(cmd.client_order_id, Some(command_id));
+            drop(state);
+
+            if !inserted {
+                return;
+            }
+
+            let clock = self.clock;
+            let client_order_id = cmd.client_order_id;
+            let emitter = self.emitter.clone();
+            let order = order_ref.clone();
+            let order_contexts = self.order_contexts.clone();
+            let pending_cancels = self.pending_cancels.clone();
+            let submitter = self.submitter.clone();
+            let ws_dispatch_state = self.ws_dispatch_state.clone();
+            let poll_interval =
+                Duration::from_millis(self.config.retry_delay_initial_ms.clamp(1, 100));
+
+            let spawned = self.spawn_task("cancel order after modify", async move {
+                loop {
+                    let (is_modifying, venue_order_id) = {
+                        let state = ws_dispatch_state.lock();
+
+                        if !pending_cancels.contains(&client_order_id) {
+                            return Ok(());
+                        }
+
+                        let is_modifying = state.is_modifying(&client_order_id);
+                        let venue_order_id = if is_modifying {
+                            None
+                        } else {
+                            order_contexts.venue_order_id(&client_order_id)
+                        };
+
+                        (is_modifying, venue_order_id)
+                    };
+
+                    if !is_modifying {
+                        let Some(venue_order_id) = venue_order_id else {
+                            pending_cancels.remove(&client_order_id);
+                            emitter.emit_order_cancel_denied(
+                                &order,
+                                "Modified order has no venue order ID to cancel",
+                                clock.get_time_ns(),
+                                Some(command_id),
+                            );
+                            return Ok(());
+                        };
+
+                        execute_deferred_cancel(
+                            &submitter,
+                            &order,
+                            venue_order_id,
+                            &emitter,
+                            &pending_cancels,
+                            clock,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+
+                    tokio::time::sleep(poll_interval).await;
+                }
+            });
+
+            if !spawned {
+                self.pending_cancels.remove(&cmd.client_order_id);
+                self.emitter.emit_order_cancel_denied(
+                    order_ref,
+                    "Polymarket execution client is shutting down",
+                    self.clock.get_time_ns(),
+                    Some(command_id),
+                );
+            }
+
+            return;
+        }
+
+        drop(state);
+
+        let Some(cancel_guard) = CancelCommandGuard::orders(
+            self.ws_dispatch_state.clone(),
+            &[(cmd.client_order_id, order_ref.instrument_id())],
+        ) else {
+            self.emitter.emit_order_cancel_denied(
+                order_ref,
+                "Polymarket modification or cancellation is in flight",
+                self.clock.get_time_ns(),
+                Some(command_id),
+            );
+            return;
+        };
+
+        let Some(venue_order_id) = self.pending_cancels.venue_order_id_or_defer(
+            cmd.client_order_id,
+            Some(command_id),
+            || self.current_venue_order_id(order_ref),
+        ) else {
+            log::debug!(
+                "Cancel for {} deferred, venue_order_id not yet available",
+                cmd.client_order_id
+            );
+            return;
+        };
+
+        let clock = self.clock;
+        let submitter = self.submitter.clone();
+        let emitter = self.emitter.clone();
+        let order_contexts = self.order_contexts.clone();
+        let order_id_str = venue_order_id.to_string();
+        let order_clone = order.unwrap();
+
+        self.spawn_task("cancel_order", async move {
+            let _cancel_guard = cancel_guard;
+
+            match submitter.cancel_order(&order_id_str).await {
+                Ok(response) => {
+                    process_cancel_result(
+                        &response,
+                        &order_clone,
+                        venue_order_id,
+                        Some(&order_contexts),
+                        &emitter,
+                        clock,
+                        Some(command_id),
+                    );
+                }
+                Err(e) => {
+                    match classify_http_command_failure(&e) {
+                        CommandFailure::NotSent(reason) => {
+                            let ts_now = clock.get_time_ns();
+                            emitter.emit_order_cancel_denied(
+                                &order_clone,
+                                &reason,
+                                ts_now,
+                                Some(command_id),
+                            );
+                        }
+                        CommandFailure::VenueRejected(reason) => {
+                            let ts_now = clock.get_time_ns();
+                            emitter.emit_order_cancel_rejected(
+                                &order_clone,
+                                Some(venue_order_id),
+                                &reason,
+                                ts_now,
+                                Some(command_id),
+                            );
+                        }
+                        CommandFailure::Ambiguous(reason) => {
+                            log::warn!(
+                                "Cancel outcome unknown for {} ({}), awaiting reconciliation: {reason}",
+                                order_clone.client_order_id(),
+                                venue_order_id,
+                            );
+                        }
+                    }
+
+                    return Err(anyhow::Error::new(e).context("cancel order failed"));
+                }
+            }
+
+            Ok(())
+        });
+    }
+
+    pub(super) fn cancel_all_orders_command(&self, cmd: &CancelAllOrders) -> anyhow::Result<()> {
+        let command_id = cmd.command_id;
+        let cache = self.core.cache();
+        let side = cmd.order_side;
+        let cancel_by_id =
+            side.is_some() || self.config.signer_type == PolymarketSignerType::Session;
+
+        let asset_id = if cancel_by_id {
+            None
+        } else {
+            let instrument = cache.instrument(&cmd.instrument_id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cannot cancel all orders: instrument not found in cache for {}",
+                    cmd.instrument_id
+                )
+            })?;
+
+            Some(instrument.raw_symbol().to_string())
+        };
+
+        let open_orders = cache.orders_open(
+            Some(&self.core.venue),
+            Some(&cmd.instrument_id),
+            None,
+            Some(&self.core.account_id),
+            side,
+        );
+
+        if cancel_by_id && open_orders.is_empty() {
+            log::debug!(
+                "No cached {side:?} orders to cancel for instrument_id={}",
+                cmd.instrument_id
+            );
+            return Ok(());
+        }
+
+        let cancel_guard = if cancel_by_id {
+            let pending = open_orders
+                .iter()
+                .map(|order| (order.client_order_id(), order.instrument_id()))
+                .collect::<Vec<_>>();
+            CancelCommandGuard::available_orders(self.ws_dispatch_state.clone(), &pending)
+        } else {
+            CancelCommandGuard::market(self.ws_dispatch_state.clone(), cmd.instrument_id)
+        };
+
+        let Some(cancel_guard) = cancel_guard else {
+            anyhow::bail!(
+                "Cannot cancel Polymarket orders while a modification or cancellation is in flight"
+            );
+        };
+
+        let mut orders = Vec::new();
+
+        for order in open_orders {
+            if cancel_by_id
+                && !cancel_guard
+                    .client_order_ids
+                    .contains(&order.client_order_id())
+            {
+                continue;
+            }
+
+            if let Some(venue_order_id) = self.pending_cancels.venue_order_id_or_defer(
+                order.client_order_id(),
+                Some(command_id),
+                || self.current_venue_order_id(&order),
+            ) {
+                orders.push((venue_order_id, order.clone()));
+            } else {
+                log::debug!(
+                    "Cancel all for {} deferred, venue_order_id not yet available",
+                    order.client_order_id()
+                );
+            }
+        }
+
+        if cancel_by_id && orders.is_empty() {
+            return Ok(());
+        }
+
+        let clock = self.clock;
+        let command_id = cmd.command_id;
+        let submitter = self.submitter.clone();
+        let emitter = self.emitter.clone();
+        let order_contexts = self.order_contexts.clone();
+        let instrument_id = cmd.instrument_id;
+
+        let spawned = self.spawn_task("cancel_all_orders", async move {
+            let _cancel_guard = cancel_guard;
+
+            let response = if cancel_by_id {
+                let venue_order_ids = orders
+                    .iter()
+                    .map(|(venue_order_id, _)| venue_order_id.to_string())
+                    .collect::<Vec<_>>();
+
+                let order_id_refs =
+                    venue_order_ids.iter().map(String::as_str).collect::<Vec<_>>();
+                submitter.cancel_orders(&order_id_refs).await
+            } else {
+                let asset_id = asset_id
+                    .as_deref()
+                    .expect("asset_id must be resolved for unsided cancellation");
+                submitter.cancel_market_orders(asset_id).await.map_err(|e| CancelOrdersError {
+                    response: Box::default(),
+                    error: e,
+                    failed_range: 0..orders.len(),
+                    attempted_end: orders.len(),
+                })
+            };
+
+            match response {
+                Ok(response) => {
+                    for (venue_order_id, order) in &orders {
+                        let venue_order_id_str = venue_order_id.to_string();
+
+                        if cancel_by_id
+                            || response.not_canceled.contains_key(&venue_order_id_str)
+                            || response
+                                .canceled
+                                .iter()
+                                .any(|order_id| order_id == &venue_order_id_str)
+                        {
+                            process_cancel_result(
+                                &response,
+                                order,
+                                *venue_order_id,
+                                Some(&order_contexts),
+                                &emitter,
+                                clock,
+                                Some(command_id),
+                            );
+                        } else {
+                            log::debug!(
+                                "Cancel-all response omitted local order {} ({})",
+                                order.client_order_id(),
+                                venue_order_id
+                            );
+                        }
+                    }
+
+                    log::debug!(
+                        "Cancel-all completed for instrument_id={instrument_id}: canceled={}, not_canceled={}",
+                        response.canceled.len(),
+                        response.not_canceled.len()
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    let causes = vec![command_id; orders.len()];
+                    process_cancel_chunk_failure(
+                        &e,
+                        &orders,
+                        &order_contexts,
+                        &emitter,
+                        clock,
+                        &causes,
+                    );
+                    Err(anyhow::Error::new(e).context("failed to cancel all orders"))
+                }
+            }
+        });
+
+        anyhow::ensure!(spawned, "Polymarket execution client is shutting down");
+
+        Ok(())
+    }
+
+    pub(super) fn batch_cancel_orders_command(&self, cmd: &BatchCancelOrders) {
+        if cmd.cancels.is_empty() {
+            return;
+        }
+
+        let mut orders = Vec::new();
+
+        for c in &cmd.cancels {
+            if let Some(order) = self.core.cache().order(&c.client_order_id) {
+                orders.push((c.command_id, order.clone()));
+            }
+        }
+
+        if orders.is_empty() {
+            log::debug!("All batch cancels are awaiting venue order IDs");
+            return;
+        }
+
+        let pending = orders
+            .iter()
+            .map(|(_, order)| (order.client_order_id(), order.instrument_id()))
+            .collect::<Vec<_>>();
+
+        let Some(cancel_guard) =
+            CancelCommandGuard::orders(self.ws_dispatch_state.clone(), &pending)
+        else {
+            let ts_now = self.clock.get_time_ns();
+
+            for (command_id, order) in &orders {
+                self.emitter.emit_order_cancel_denied(
+                    order,
+                    "Polymarket modification or cancellation is in flight",
+                    ts_now,
+                    Some(*command_id),
+                );
+            }
+
+            return;
+        };
+
+        let mut venue_to_order: Vec<(String, OrderAny, UUID4)> = Vec::new();
+
+        for (command_id, order) in orders {
+            if let Some(venue_order_id) = self.pending_cancels.venue_order_id_or_defer(
+                order.client_order_id(),
+                Some(command_id),
+                || self.current_venue_order_id(&order),
+            ) {
+                venue_to_order.push((venue_order_id.to_string(), order, command_id));
+            } else {
+                log::debug!(
+                    "Batch cancel for {} deferred, venue_order_id not yet available",
+                    order.client_order_id()
+                );
+            }
+        }
+
+        if venue_to_order.is_empty() {
+            return;
+        }
+
+        let clock = self.clock;
+        let causes: Vec<_> = venue_to_order
+            .iter()
+            .map(|(_, _, command_id)| *command_id)
+            .collect();
+        let submitter = self.submitter.clone();
+        let emitter = self.emitter.clone();
+        let order_contexts = self.order_contexts.clone();
+        let order_ids: Vec<String> = venue_to_order.iter().map(|(id, _, _)| id.clone()).collect();
+
+        self.spawn_task("batch_cancel_orders", async move {
+            let _cancel_guard = cancel_guard;
+            let order_id_refs: Vec<&str> = order_ids.iter().map(String::as_str).collect();
+            match submitter.cancel_orders(&order_id_refs).await {
+                Ok(response) => {
+                    for (venue_id_str, order, command_id) in &venue_to_order {
+                        let vid = VenueOrderId::from(venue_id_str.as_str());
+                        process_cancel_result(
+                            &response,
+                            order,
+                            vid,
+                            Some(&order_contexts),
+                            &emitter,
+                            clock,
+                            Some(*command_id),
+                        );
+                    }
+
+                    log::debug!("Batch canceled {} orders", response.canceled.len());
+                    Ok(())
+                }
+                Err(e) => {
+                    let orders: Vec<(VenueOrderId, OrderAny)> = venue_to_order
+                        .iter()
+                        .map(|(venue_id_str, order, _)| {
+                            (VenueOrderId::from(venue_id_str.as_str()), order.clone())
+                        })
+                        .collect();
+
+                    process_cancel_chunk_failure(
+                        &e,
+                        &orders,
+                        &order_contexts,
+                        &emitter,
+                        clock,
+                        &causes,
+                    );
+                    Err(anyhow::Error::new(e).context("failed to batch cancel orders"))
+                }
+            }
+        });
+    }
+
+    pub(super) fn current_venue_order_id(&self, order: &OrderAny) -> Option<VenueOrderId> {
+        self.order_contexts
+            .venue_order_id(&order.client_order_id())
+            .or_else(|| order.venue_order_id())
+            .or_else(|| {
+                self.core
+                    .cache()
+                    .venue_order_id(&order.client_order_id())
+                    .copied()
+            })
+    }
+}
 
 struct CancelCommandGuard {
     state: Arc<Mutex<WsDispatchState>>,
@@ -92,431 +593,53 @@ impl Drop for CancelCommandGuard {
     }
 }
 
-impl PolymarketExecutionClient {
-    pub(super) fn cancel_order_command(&self, cmd: &CancelOrder) {
-        let order = self
-            .core
-            .cache()
-            .order(&cmd.client_order_id)
-            .map(|o| o.clone());
-        let order_ref = match &order {
-            Some(o) => o,
-            None => {
-                log::warn!(
-                    "Order not found in cache for cancel: {}",
-                    cmd.client_order_id
-                );
-                return;
-            }
-        };
+fn process_cancel_chunk_failure(
+    failure: &CancelOrdersError,
+    orders: &[(VenueOrderId, OrderAny)],
+    order_contexts: &OrderContextRegistry,
+    emitter: &ExecutionEventEmitter,
+    clock: &'static AtomicTime,
+    causation_ids: &[UUID4],
+) {
+    for (index, (venue_order_id, order)) in orders.iter().enumerate() {
+        if index < failure.failed_range.start {
+            process_cancel_result(
+                &failure.response,
+                order,
+                *venue_order_id,
+                Some(order_contexts),
+                emitter,
+                clock,
+                causation_ids.get(index).copied(),
+            );
+            continue;
+        }
 
-        if !order_ref.is_open() {
+        if index >= failure.attempted_end {
+            emitter.emit_order_cancel_denied(
+                order,
+                "Cancel not sent because an earlier chunk failed",
+                clock.get_time_ns(),
+                causation_ids.get(index).copied(),
+            );
+            continue;
+        }
+
+        if index < failure.failed_range.end {
+            apply_cancel_http_failure(
+                &failure.error,
+                std::slice::from_ref(&orders[index]),
+                emitter,
+                clock,
+                &causation_ids[index..=index],
+            );
+        } else {
             log::warn!(
-                "Cannot cancel order that is not open: {}",
-                cmd.client_order_id
+                "Cancel outcome unknown for {} ({}), awaiting reconciliation after a smaller retry failed",
+                order.client_order_id(),
+                venue_order_id,
             );
-            return;
         }
-
-        let state = self.ws_dispatch_state.lock();
-
-        if state.is_modifying(&cmd.client_order_id) {
-            log::debug!(
-                "Cancel for {} deferred until its modification finishes",
-                cmd.client_order_id
-            );
-
-            let inserted = self.pending_cancels.insert(cmd.client_order_id);
-            drop(state);
-
-            if !inserted {
-                return;
-            }
-
-            let clock = self.clock;
-            let client_order_id = cmd.client_order_id;
-            let emitter = self.emitter.clone();
-            let order = order_ref.clone();
-            let order_contexts = self.order_contexts.clone();
-            let pending_cancels = self.pending_cancels.clone();
-            let submitter = self.submitter.clone();
-            let ws_dispatch_state = self.ws_dispatch_state.clone();
-            let poll_interval =
-                Duration::from_millis(self.config.retry_delay_initial_ms.clamp(1, 100));
-
-            let spawned = self.spawn_task("cancel order after modify", async move {
-                loop {
-                    let (is_modifying, venue_order_id) = {
-                        let state = ws_dispatch_state.lock();
-
-                        if !pending_cancels.contains(&client_order_id) {
-                            return Ok(());
-                        }
-
-                        let is_modifying = state.is_modifying(&client_order_id);
-                        let venue_order_id = if is_modifying {
-                            None
-                        } else {
-                            order_contexts.venue_order_id(&client_order_id)
-                        };
-                        (is_modifying, venue_order_id)
-                    };
-
-                    if !is_modifying {
-                        let Some(venue_order_id) = venue_order_id else {
-                            pending_cancels.remove(&client_order_id);
-                            emitter.emit_order_cancel_rejected(
-                                &order,
-                                None,
-                                "Modified order has no venue order ID to cancel",
-                                clock.get_time_ns(),
-                            );
-                            return Ok(());
-                        };
-
-                        execute_deferred_cancel(
-                            &submitter,
-                            &order,
-                            venue_order_id.as_str(),
-                            venue_order_id,
-                            &emitter,
-                            &pending_cancels,
-                            clock,
-                        )
-                        .await;
-                        return Ok(());
-                    }
-
-                    tokio::time::sleep(poll_interval).await;
-                }
-            });
-
-            if !spawned {
-                self.pending_cancels.remove(&cmd.client_order_id);
-                self.emitter.emit_order_cancel_rejected(
-                    order_ref,
-                    self.cancel_venue_order_id(order_ref),
-                    "Polymarket execution client is shutting down",
-                    self.clock.get_time_ns(),
-                );
-            }
-
-            return;
-        }
-
-        drop(state);
-
-        let Some(cancel_guard) = CancelCommandGuard::orders(
-            self.ws_dispatch_state.clone(),
-            &[(cmd.client_order_id, order_ref.instrument_id())],
-        ) else {
-            self.emitter.emit_order_cancel_rejected(
-                order_ref,
-                self.cancel_venue_order_id(order_ref),
-                "Polymarket modification or cancellation is in flight",
-                self.clock.get_time_ns(),
-            );
-            return;
-        };
-
-        let Some(venue_order_id) = self.cancel_venue_order_id(order_ref) else {
-            log::debug!(
-                "Cancel for {} deferred, venue_order_id not yet available",
-                cmd.client_order_id
-            );
-            self.pending_cancels.insert(cmd.client_order_id);
-            return;
-        };
-
-        let clock = self.clock;
-        let submitter = self.submitter.clone();
-        let emitter = self.emitter.clone();
-        let order_id_str = venue_order_id.to_string();
-        let order_clone = order.unwrap();
-
-        self.spawn_task("cancel_order", async move {
-            let _cancel_guard = cancel_guard;
-
-            match submitter.cancel_order(&order_id_str).await {
-                Ok(response) => {
-                    process_cancel_result(
-                        &response,
-                        &order_id_str,
-                        &order_clone,
-                        venue_order_id,
-                        &emitter,
-                        clock,
-                    );
-                }
-                Err(e) => {
-                    match classify_http_command_failure(&e) {
-                        CommandFailure::VenueRejected(reason)
-                        | CommandFailure::NotSent(reason) => {
-                            let ts_now = clock.get_time_ns();
-                            emitter.emit_order_cancel_rejected(
-                                &order_clone,
-                                Some(venue_order_id),
-                                &reason,
-                                ts_now,
-                            );
-                        }
-                        CommandFailure::Ambiguous(reason) => {
-                            log::warn!(
-                                "Cancel outcome unknown for {} ({}), awaiting reconciliation: {reason}",
-                                order_clone.client_order_id(),
-                                venue_order_id,
-                            );
-                        }
-                    }
-                    return Err(anyhow::Error::new(e).context("cancel order failed"));
-                }
-            }
-            Ok(())
-        });
-    }
-
-    pub(super) fn cancel_all_orders_command(&self, cmd: &CancelAllOrders) -> anyhow::Result<()> {
-        let cache = self.core.cache();
-        let side = cmd.order_side;
-        let asset_id = if side.is_none() {
-            let instrument = cache.instrument(&cmd.instrument_id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Cannot cancel all orders: instrument not found in cache for {}",
-                    cmd.instrument_id
-                )
-            })?;
-            Some(instrument.raw_symbol().to_string())
-        } else {
-            None
-        };
-        let open_orders = cache.orders_open(
-            Some(&self.core.venue),
-            Some(&cmd.instrument_id),
-            None,
-            Some(&self.core.account_id),
-            side,
-        );
-
-        if side.is_some() && open_orders.is_empty() {
-            log::debug!(
-                "No cached {side:?} orders to cancel for instrument_id={}",
-                cmd.instrument_id
-            );
-            return Ok(());
-        }
-
-        let cancel_guard = if side.is_none() {
-            CancelCommandGuard::market(self.ws_dispatch_state.clone(), cmd.instrument_id)
-        } else {
-            let pending = open_orders
-                .iter()
-                .map(|order| (order.client_order_id(), order.instrument_id()))
-                .collect::<Vec<_>>();
-            CancelCommandGuard::available_orders(self.ws_dispatch_state.clone(), &pending)
-        };
-
-        let Some(cancel_guard) = cancel_guard else {
-            anyhow::bail!(
-                "Cannot cancel Polymarket orders while a modification or cancellation is in flight"
-            );
-        };
-
-        let mut orders = Vec::new();
-
-        for order in open_orders {
-            if side.is_some()
-                && !cancel_guard
-                    .client_order_ids
-                    .contains(&order.client_order_id())
-            {
-                continue;
-            }
-
-            if let Some(venue_order_id) = self.cancel_venue_order_id(&order) {
-                orders.push((venue_order_id, order.clone()));
-            } else {
-                log::debug!(
-                    "Cancel all for {} deferred, venue_order_id not yet available",
-                    order.client_order_id()
-                );
-                self.pending_cancels.insert(order.client_order_id());
-            }
-        }
-
-        if side.is_some() && orders.is_empty() {
-            return Ok(());
-        }
-
-        let clock = self.clock;
-        let submitter = self.submitter.clone();
-        let emitter = self.emitter.clone();
-        let instrument_id = cmd.instrument_id;
-
-        let spawned = self.spawn_task("cancel_all_orders", async move {
-            let _cancel_guard = cancel_guard;
-            let response = match side {
-                None => {
-                    let asset_id = asset_id
-                        .as_deref()
-                        .expect("asset_id must be resolved for unsided cancellation");
-                    submitter.cancel_market_orders(asset_id).await
-                }
-                Some(_) => {
-                    let venue_order_ids = orders
-                        .iter()
-                        .map(|(venue_order_id, _)| venue_order_id.to_string())
-                        .collect::<Vec<_>>();
-
-                    let order_id_refs =
-                        venue_order_ids.iter().map(String::as_str).collect::<Vec<_>>();
-                    submitter.cancel_orders(&order_id_refs).await
-                }
-            };
-
-            match response {
-                Ok(response) => {
-                    for (venue_order_id, order) in &orders {
-                        let venue_order_id_str = venue_order_id.to_string();
-                        if side.is_some()
-                            || response.not_canceled.contains_key(&venue_order_id_str)
-                            || response
-                                .canceled
-                                .iter()
-                                .any(|order_id| order_id == &venue_order_id_str)
-                        {
-                            process_cancel_result(
-                                &response,
-                                &venue_order_id_str,
-                                order,
-                                *venue_order_id,
-                                &emitter,
-                                clock,
-                            );
-                        } else {
-                            log::debug!(
-                                "Cancel-all response omitted local order {} ({})",
-                                order.client_order_id(),
-                                venue_order_id
-                            );
-                        }
-                    }
-
-                    log::debug!(
-                        "Cancel-all completed for instrument_id={instrument_id}: canceled={}, not_canceled={}",
-                        response.canceled.len(),
-                        response.not_canceled.len()
-                    );
-                    Ok(())
-                }
-                Err(e) => {
-                    apply_cancel_http_failure(&e, &orders, &emitter, clock);
-                    Err(anyhow::Error::new(e).context("failed to cancel all orders"))
-                }
-            }
-        });
-        anyhow::ensure!(spawned, "Polymarket execution client is shutting down");
-
-        Ok(())
-    }
-
-    pub(super) fn batch_cancel_orders_command(&self, cmd: &BatchCancelOrders) {
-        if cmd.cancels.is_empty() {
-            return;
-        }
-
-        let mut orders = Vec::new();
-
-        for c in &cmd.cancels {
-            if let Some(order) = self.core.cache().order(&c.client_order_id) {
-                orders.push(order.clone());
-            }
-        }
-
-        if orders.is_empty() {
-            log::debug!("All batch cancels are awaiting venue order IDs");
-            return;
-        }
-
-        let pending = orders
-            .iter()
-            .map(|order| (order.client_order_id(), order.instrument_id()))
-            .collect::<Vec<_>>();
-        let Some(cancel_guard) =
-            CancelCommandGuard::orders(self.ws_dispatch_state.clone(), &pending)
-        else {
-            let ts_now = self.clock.get_time_ns();
-
-            for order in &orders {
-                self.emitter.emit_order_cancel_rejected(
-                    order,
-                    self.cancel_venue_order_id(order),
-                    "Polymarket modification or cancellation is in flight",
-                    ts_now,
-                );
-            }
-            return;
-        };
-
-        let mut venue_to_order: Vec<(String, OrderAny)> = Vec::new();
-
-        for order in orders {
-            if let Some(venue_order_id) = self.cancel_venue_order_id(&order) {
-                venue_to_order.push((venue_order_id.to_string(), order));
-            } else {
-                log::debug!(
-                    "Batch cancel for {} deferred, venue_order_id not yet available",
-                    order.client_order_id()
-                );
-                self.pending_cancels.insert(order.client_order_id());
-            }
-        }
-
-        if venue_to_order.is_empty() {
-            return;
-        }
-
-        let clock = self.clock;
-        let submitter = self.submitter.clone();
-        let emitter = self.emitter.clone();
-        let order_ids: Vec<String> = venue_to_order.iter().map(|(id, _)| id.clone()).collect();
-
-        self.spawn_task("batch_cancel_orders", async move {
-            let _cancel_guard = cancel_guard;
-            let order_id_refs: Vec<&str> = order_ids.iter().map(String::as_str).collect();
-            match submitter.cancel_orders(&order_id_refs).await {
-                Ok(response) => {
-                    for (venue_id_str, order) in &venue_to_order {
-                        let vid = VenueOrderId::from(venue_id_str.as_str());
-                        process_cancel_result(&response, venue_id_str, order, vid, &emitter, clock);
-                    }
-
-                    log::debug!("Batch canceled {} orders", response.canceled.len());
-                    Ok(())
-                }
-                Err(e) => {
-                    let orders: Vec<(VenueOrderId, OrderAny)> = venue_to_order
-                        .iter()
-                        .map(|(venue_id_str, order)| {
-                            (VenueOrderId::from(venue_id_str.as_str()), order.clone())
-                        })
-                        .collect();
-                    apply_cancel_http_failure(&e, &orders, &emitter, clock);
-                    Err(anyhow::Error::new(e).context("failed to batch cancel orders"))
-                }
-            }
-        });
-    }
-
-    fn cancel_venue_order_id(&self, order: &OrderAny) -> Option<VenueOrderId> {
-        self.order_contexts
-            .venue_order_id(&order.client_order_id())
-            .or_else(|| order.venue_order_id())
-            .or_else(|| {
-                self.core
-                    .cache()
-                    .venue_order_id(&order.client_order_id())
-                    .copied()
-            })
     }
 }
 
@@ -525,12 +648,32 @@ fn apply_cancel_http_failure(
     orders: &[(VenueOrderId, OrderAny)],
     emitter: &ExecutionEventEmitter,
     clock: &'static AtomicTime,
+    causation_ids: &[UUID4],
 ) {
     match classify_http_command_failure(error) {
-        CommandFailure::VenueRejected(reason) | CommandFailure::NotSent(reason) => {
+        CommandFailure::NotSent(reason) => {
             let ts_now = clock.get_time_ns();
-            for (venue_order_id, order) in orders {
-                emitter.emit_order_cancel_rejected(order, Some(*venue_order_id), &reason, ts_now);
+
+            for (index, (_, order)) in orders.iter().enumerate() {
+                emitter.emit_order_cancel_denied(
+                    order,
+                    &reason,
+                    ts_now,
+                    causation_ids.get(index).copied(),
+                );
+            }
+        }
+        CommandFailure::VenueRejected(reason) => {
+            let ts_now = clock.get_time_ns();
+
+            for (index, (venue_order_id, order)) in orders.iter().enumerate() {
+                emitter.emit_order_cancel_rejected(
+                    order,
+                    Some(*venue_order_id),
+                    &reason,
+                    ts_now,
+                    causation_ids.get(index).copied(),
+                );
             }
         }
         CommandFailure::Ambiguous(reason) => {
@@ -547,37 +690,47 @@ fn apply_cancel_http_failure(
 
 pub(super) fn process_cancel_result(
     response: &CancelResponse,
-    venue_order_id_str: &str,
     order: &OrderAny,
     venue_order_id: VenueOrderId,
+    order_contexts: Option<&OrderContextRegistry>,
     emitter: &ExecutionEventEmitter,
     clock: &'static AtomicTime,
-) -> CancelResponseStatus {
-    if let Some(reason_opt) = response.not_canceled.get(venue_order_id_str) {
-        let reason = sanitize_error_text(reason_opt.as_deref().unwrap_or("unknown reason"));
-
-        match CancelOutcome::classify(&reason) {
-            CancelOutcome::AlreadyDone => {
-                log::debug!(
-                    "Cancel rejected for {}: {reason} - awaiting WS for terminal state",
-                    order.client_order_id()
-                );
-            }
-            CancelOutcome::Rejected(msg) => {
-                let ts_now = clock.get_time_ns();
-                emitter.emit_order_cancel_rejected(order, Some(venue_order_id), &msg, ts_now);
-            }
-        }
-
-        return CancelResponseStatus::PerOrderResult;
-    }
+    causation_id: Option<UUID4>,
+) {
+    let venue_order_id_str = venue_order_id.as_str();
 
     if response
         .canceled
         .iter()
         .any(|order_id| order_id == venue_order_id_str)
     {
-        return CancelResponseStatus::PerOrderResult;
+        // Tracked orders close from the user stream. An external order may shut down first
+        if order_contexts.is_some_and(|contexts| contexts.get(&venue_order_id).is_none()) {
+            emitter.emit_order_canceled(order, Some(venue_order_id), clock.get_time_ns());
+        }
+
+        return;
+    }
+
+    if let Some(reason_opt) = response.not_canceled.get(venue_order_id_str) {
+        let reason = sanitize_error_text(reason_opt.as_deref().unwrap_or("unknown reason"));
+        if reason.contains(CANCEL_ALREADY_DONE) {
+            log::debug!(
+                "Cancel rejected for {}: {reason} - awaiting WS for terminal state",
+                order.client_order_id()
+            );
+        } else {
+            let ts_now = clock.get_time_ns();
+            emitter.emit_order_cancel_rejected(
+                order,
+                Some(venue_order_id),
+                &reason,
+                ts_now,
+                causation_id,
+            );
+        }
+
+        return;
     }
 
     log::warn!(
@@ -585,50 +738,63 @@ pub(super) fn process_cancel_result(
         order.client_order_id(),
         venue_order_id
     );
-    CancelResponseStatus::MissingPerOrderResult
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CancelResponseStatus {
-    PerOrderResult,
-    MissingPerOrderResult,
 }
 
 pub(super) async fn execute_deferred_cancel(
     submitter: &super::submitter::OrderSubmitter,
     order: &OrderAny,
-    order_id_str: &str,
     venue_order_id: VenueOrderId,
     emitter: &ExecutionEventEmitter,
     pending_cancels: &PendingCancelTracker,
     clock: &'static AtomicTime,
 ) {
-    match submitter.cancel_order(order_id_str).await {
-        Ok(response) => {
-            let status = process_cancel_result(
-                &response,
-                order_id_str,
-                order,
-                venue_order_id,
-                emitter,
-                clock,
-            );
+    let order_id_str = venue_order_id.as_str();
+    let result = submitter.cancel_order(order_id_str).await;
+    let causation_ids = pending_cancels.take(&order.client_order_id());
 
-            if status == CancelResponseStatus::PerOrderResult {
-                pending_cancels.remove(&order.client_order_id());
+    match result {
+        Ok(response) => {
+            if response.canceled.iter().any(|id| id == order_id_str) {
+                process_cancel_result(&response, order, venue_order_id, None, emitter, clock, None);
+            } else {
+                for causation_id in causation_ids {
+                    process_cancel_result(
+                        &response,
+                        order,
+                        venue_order_id,
+                        None,
+                        emitter,
+                        clock,
+                        causation_id,
+                    );
+                }
             }
         }
         Err(e) => match classify_http_command_failure(&e) {
-            CommandFailure::VenueRejected(reason) | CommandFailure::NotSent(reason) => {
+            CommandFailure::NotSent(reason) => {
                 let ts_now = clock.get_time_ns();
-                emitter.emit_order_cancel_rejected(order, Some(venue_order_id), &reason, ts_now);
-                pending_cancels.remove(&order.client_order_id());
+                for causation_id in causation_ids {
+                    emitter.emit_order_cancel_denied(order, &reason, ts_now, causation_id);
+                }
+            }
+            CommandFailure::VenueRejected(reason) => {
+                let ts_now = clock.get_time_ns();
+
+                for causation_id in causation_ids {
+                    emitter.emit_order_cancel_rejected(
+                        order,
+                        Some(venue_order_id),
+                        &reason,
+                        ts_now,
+                        causation_id,
+                    );
+                }
             }
             CommandFailure::Ambiguous(reason) => {
                 log::warn!(
                     "Deferred cancel outcome unknown for {} ({}), awaiting reconciliation: {reason}",
                     order.client_order_id(),
-                    venue_order_id,
+                    venue_order_id
                 );
             }
         },
@@ -637,9 +803,111 @@ pub(super) async fn execute_deferred_cancel(
 
 #[cfg(test)]
 mod tests {
+    use nautilus_common::messages::ExecutionEvent;
+    use nautilus_core::time::get_atomic_clock_realtime;
+    use nautilus_live::execution::context::OrderContext;
+    use nautilus_model::{
+        enums::{AccountType, OrderSide, OrderType, TimeInForce},
+        events::OrderEventAny,
+        identifiers::{AccountId, TraderId},
+        orders::OrderTestBuilder,
+        types::{Currency, Price, Quantity},
+    };
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::not_sent(true)]
+    #[case::venue_rejected(false)]
+    fn test_cancel_chunk_failure_preserves_duplicate_command_ids(#[case] not_sent: bool) {
+        let (order, venue) = open_limit();
+        let causes = [UUID4::new(), UUID4::new()];
+        let orders = [(venue, order.clone()), (venue, order)];
+
+        let error = if not_sent {
+            crate::http::error::Error::UrlParse(url::Url::parse("invalid").unwrap_err())
+        } else {
+            crate::http::error::Error::BadRequest("cancel refused".to_string())
+        };
+
+        let failure = CancelOrdersError {
+            response: Box::default(),
+            error,
+            failed_range: 0..2,
+            attempted_end: 2,
+        };
+
+        let (emitter, mut receiver) = test_emitter();
+        process_cancel_chunk_failure(
+            &failure,
+            &orders,
+            &OrderContextRegistry::default(),
+            &emitter,
+            get_atomic_clock_realtime(),
+            &causes,
+        );
+
+        for cause in causes {
+            let ExecutionEvent::Order(event) = receiver.try_recv().unwrap() else {
+                panic!("expected order event");
+            };
+
+            let actual = match event {
+                OrderEventAny::CancelDenied(event) => {
+                    assert!(not_sent);
+                    event.causation_id
+                }
+                OrderEventAny::CancelRejected(event) => {
+                    assert!(!not_sent);
+                    event.causation_id
+                }
+                other => panic!("unexpected cancel outcome {other:?}"),
+            };
+
+            assert_eq!(actual, Some(cause));
+        }
+
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_unattempted_duplicate_cancel_preserves_earlier_ambiguity() {
+        let (order, venue) = open_limit();
+        let causes = [UUID4::new(), UUID4::new()];
+        let orders = [(venue, order.clone()), (venue, order.clone())];
+
+        let failure = CancelOrdersError {
+            response: Box::default(),
+            error: crate::http::error::Error::Timeout,
+            failed_range: 0..1,
+            attempted_end: 1,
+        };
+
+        let (emitter, mut receiver) = test_emitter();
+        process_cancel_chunk_failure(
+            &failure,
+            &orders,
+            &OrderContextRegistry::default(),
+            &emitter,
+            get_atomic_clock_realtime(),
+            &causes,
+        );
+
+        let ExecutionEvent::Order(OrderEventAny::CancelDenied(event)) =
+            receiver.try_recv().unwrap()
+        else {
+            panic!("expected denial for unattempted command");
+        };
+
+        assert_eq!(event.client_order_id, order.client_order_id());
+        assert_eq!(event.causation_id, Some(causes[1]));
+        assert_eq!(
+            event.reason.as_str(),
+            "Cancel not sent because an earlier chunk failed"
+        );
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[rstest]
     #[tokio::test]
@@ -668,5 +936,111 @@ mod tests {
                 .lock()
                 .begin_modify(client_order_id, venue_order_id, instrument_id,)
         );
+    }
+
+    fn test_emitter() -> (
+        ExecutionEventEmitter,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
+        let mut emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            TraderId::from("TESTER-001"),
+            AccountId::from("POLY-001"),
+            AccountType::Cash,
+            Some(Currency::pUSD()),
+        );
+
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+        (emitter, receiver)
+    }
+
+    fn open_limit() -> (OrderAny, VenueOrderId) {
+        let venue_order_id = VenueOrderId::from("0xexternal");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("TEST.POLYMARKET"))
+            .client_order_id(ClientOrderId::from("O-EXTERNAL"))
+            .side(OrderSide::Buy)
+            .price(Price::from("0.50"))
+            .quantity(Quantity::from("5"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        (order, venue_order_id)
+    }
+
+    #[rstest]
+    #[case::untracked(false, false)]
+    #[case::tracked(true, false)]
+    #[case::untracked_conflicting_result(false, true)]
+    #[case::tracked_conflicting_result(true, true)]
+    fn test_http_cancel_emits_only_without_stream_context(
+        #[case] tracked: bool,
+        #[case] conflicting_result: bool,
+    ) {
+        let (order, venue_order_id) = open_limit();
+        let registry = OrderContextRegistry::default();
+        if tracked {
+            registry.register_context(venue_order_id, OrderContext::from(&order));
+        }
+
+        let (emitter, mut receiver) = test_emitter();
+
+        let mut response = CancelResponse {
+            canceled: vec![venue_order_id.to_string()],
+            ..CancelResponse::default()
+        };
+
+        if conflicting_result {
+            response.not_canceled.insert(
+                venue_order_id.to_string(),
+                Some("order not found".to_string()),
+            );
+        }
+
+        process_cancel_result(
+            &response,
+            &order,
+            venue_order_id,
+            Some(&registry),
+            &emitter,
+            get_atomic_clock_realtime(),
+            None,
+        );
+
+        let event = receiver.try_recv();
+
+        if tracked {
+            assert!(
+                event.is_err(),
+                "tracked cancel must wait for the user stream"
+            );
+        } else {
+            let ExecutionEvent::Order(event) = event.expect("untracked cancel emits") else {
+                panic!("expected an order event");
+            };
+
+            assert!(matches!(event, OrderEventAny::Canceled(_)));
+            assert_eq!(event.client_order_id(), order.client_order_id());
+        }
+
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_http_cancel_without_canceled_id_does_not_emit() {
+        let (order, venue_order_id) = open_limit();
+        let (emitter, mut receiver) = test_emitter();
+
+        process_cancel_result(
+            &CancelResponse::default(),
+            &order,
+            venue_order_id,
+            Some(&OrderContextRegistry::default()),
+            &emitter,
+            get_atomic_clock_realtime(),
+            None,
+        );
+
+        assert!(receiver.try_recv().is_err());
     }
 }

@@ -13,6 +13,6 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-mod test_catalog;
 mod test_feather;
-mod test_pinned_data_direct_session;
+mod test_parquet_catalog;
+mod test_parquet_migration;

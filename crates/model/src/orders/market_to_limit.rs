@@ -385,6 +385,10 @@ impl Order for MarketToLimitOrder {
         self.voided_qty
     }
 
+    fn non_reopened_voided_qty(&self) -> Quantity {
+        self.non_reopened_voided_qty
+    }
+
     fn leaves_qty(&self) -> Quantity {
         self.leaves_qty
     }
@@ -425,8 +429,22 @@ impl Order for MarketToLimitOrder {
         self.ts_last
     }
 
+    fn has_pending_update_command(&self) -> bool {
+        self.core.has_pending_update_command()
+    }
+
+    fn has_pending_cancel_command(&self) -> bool {
+        self.core.has_pending_cancel_command()
+    }
+
     fn events(&self) -> Vec<&OrderEventAny> {
         self.events.iter().collect()
+    }
+
+    fn last_event(&self) -> &OrderEventAny {
+        self.events
+            .last()
+            .expect("Order invariant violated: no events")
     }
 
     fn venue_order_ids(&self) -> Vec<&VenueOrderId> {
@@ -448,7 +466,6 @@ impl Order for MarketToLimitOrder {
         );
 
         self.core.apply(event.clone())?;
-
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }
@@ -471,8 +488,7 @@ impl Order for MarketToLimitOrder {
             self.price = Some(price);
         }
 
-        self.quantity = event.quantity;
-        self.leaves_qty = self.quantity.saturating_sub(self.filled_qty);
+        self.core.apply_updated_quantity(event.quantity);
     }
 
     fn is_triggered(&self) -> Option<bool> {
@@ -554,7 +570,7 @@ impl TryFrom<OrderInitialized> for MarketToLimitOrder {
     type Error = OrderError;
 
     fn try_from(event: OrderInitialized) -> Result<Self, Self::Error> {
-        Self::new_checked(
+        let mut order = Self::new_checked(
             event.trader_id,
             event.strategy_id,
             event.instrument_id,
@@ -577,7 +593,9 @@ impl TryFrom<OrderInitialized> for MarketToLimitOrder {
             event.tags,
             event.event_id,
             event.ts_event,
-        )
+        )?;
+        order.set_init_metadata(event.reconciliation, event.causation_id, event.ts_init);
+        Ok(order)
     }
 }
 
@@ -699,12 +717,14 @@ mod tests {
             .quantity(Quantity::from(10))
             .build();
         let mut accepted_order = TestOrderStubs::make_accepted_order(&order);
+
         let state = (
             accepted_order.status(),
             accepted_order.previous_status(),
             accepted_order.ts_last(),
             accepted_order.events().len(),
         );
+
         let event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),
@@ -768,6 +788,7 @@ mod tests {
 
         // Update the order with a price
         let price = Price::new(90.0, 2);
+
         let update_event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),

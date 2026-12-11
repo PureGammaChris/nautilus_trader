@@ -15,7 +15,7 @@
 
 //! Message handler for dYdX WebSocket streams.
 //!
-//! The handler owns the WebSocketClient exclusively and runs in a dedicated
+//! The handler owns the `WebSocketClient` exclusively and runs in a dedicated
 //! Tokio task within the lock-free I/O boundary. It deserializes raw messages
 //! into venue-specific types without converting to Nautilus domain objects.
 
@@ -54,7 +54,7 @@ use super::{
 };
 
 /// Commands sent to the feed handler.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum HandlerCommand {
     /// Registers a subscription message for replay.
     RegisterSubscription {
@@ -71,8 +71,8 @@ pub enum HandlerCommand {
 
 /// Deserializes incoming WebSocket messages into venue-specific types.
 ///
-/// The handler owns the WebSocketClient exclusively within the lock-free I/O boundary,
-/// eliminating RwLock contention on the hot path.
+/// The handler owns the `WebSocketClient` exclusively within the lock-free I/O boundary,
+/// eliminating `RwLock` contention on the hot path.
 pub struct FeedHandler {
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     out_tx: tokio::sync::mpsc::UnboundedSender<DydxWsOutputMessage>,
@@ -147,10 +147,12 @@ impl FeedHandler {
 
     /// Main processing loop for the handler.
     ///
-    /// # Panics
-    ///
-    /// This method will not panic. The `expect` call on `iter.next()` is safe
-    /// because we explicitly check that `msgs` is not empty before calling it.
+    /// Message extraction cannot panic because the message buffer and decoded message vector are
+    /// checked for emptiness first.
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "message buffers are checked for emptiness before extraction"
+    )]
     pub async fn run(&mut self) {
         log::debug!("WebSocket handler started");
 

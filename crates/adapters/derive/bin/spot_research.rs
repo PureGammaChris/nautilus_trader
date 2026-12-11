@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         DeriveEnvironment::Mainnet => "/tmp/derive_spot_probe_mainnet",
         DeriveEnvironment::Testnet => "/tmp/derive_spot_probe",
     };
+
     fs::create_dir_all(out_dir)?;
 
     let (wallet_var, session_var, subaccount_var) = credential_env_vars(environment);
@@ -196,7 +197,6 @@ async fn main() -> anyhow::Result<()> {
     )
     .await;
     write_outcome(out_dir, "q4_submit_buy", &buy_response);
-
     if let Ok(resp) = &buy_response
         && let Some(order_id) = extract_order_id(resp)
     {
@@ -347,6 +347,7 @@ fn round_down_to_tick(value: Decimal, tick: Decimal) -> Decimal {
     if tick <= Decimal::ZERO {
         return value;
     }
+
     (value / tick).floor() * tick
 }
 
@@ -404,6 +405,7 @@ async fn submit_signed_spot_order(
         owner,
         signer: signer_address,
     };
+
     let mut action = SignedAction::new(ctx, &trade, domain_separator, action_typehash);
     action
         .sign(signer)
@@ -426,6 +428,7 @@ async fn submit_signed_spot_order(
         trigger_price_type: None,
         trigger_type: None,
     };
+
     fs::write(
         format!("{out_dir}/{label}_request.json"),
         serde_json::to_vec_pretty(&payload)?,

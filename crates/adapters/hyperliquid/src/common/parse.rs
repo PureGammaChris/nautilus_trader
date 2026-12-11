@@ -17,8 +17,7 @@
 //!
 //! # Conditional Order Support
 //!
-//! This module implements conditional order support for Hyperliquid,
-//! following patterns established in the OKX, Bybit, and BitMEX adapters.
+//! This module implements conditional order support for Hyperliquid.
 //!
 //! ## Supported Order Types
 //!
@@ -27,10 +26,10 @@
 //! - **Limit**: Standard limit orders with GTC/IOC/ALO time-in-force.
 //!
 //! ### Conditional/Trigger Orders
-//! - **StopMarket**: Protective stop that triggers at specified price and executes at market.
-//! - **StopLimit**: Protective stop that triggers at specified price and executes at limit.
-//! - **MarketIfTouched**: Profit-taking/entry order that triggers and executes at market.
-//! - **LimitIfTouched**: Profit-taking/entry order that triggers and executes at limit.
+//! - **`StopMarket`**: Protective stop that triggers at specified price and executes at market.
+//! - **`StopLimit`**: Protective stop that triggers at specified price and executes at limit.
+//! - **`MarketIfTouched`**: Profit-taking/entry order that triggers and executes at market.
+//! - **`LimitIfTouched`**: Profit-taking/entry order that triggers and executes at limit.
 //!
 //! ## Order Semantics
 //!
@@ -59,12 +58,12 @@
 //! Hyperliquid uses **mark price** for all trigger evaluations (TP/SL orders).
 
 use anyhow::Context;
-use nautilus_core::UnixNanos;
 pub use nautilus_core::serialization::{
     deserialize_decimal_from_str, deserialize_optional_decimal_from_str,
     deserialize_vec_decimal_from_str, serialize_decimal_as_str, serialize_optional_decimal_as_str,
     serialize_vec_decimal_as_str,
 };
+use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_MILLISECOND};
 use nautilus_model::{
     data::{bar::BarType, quote::QuoteTick},
     enums::{
@@ -72,6 +71,7 @@ use nautilus_model::{
         TimeInForce,
     },
     identifiers::{ClientOrderId, TradeId},
+    instruments::tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS,
     orders::{Order, any::OrderAny},
     types::{AccountBalance, Currency, MarginBalance, Money},
 };
@@ -80,6 +80,7 @@ use rust_decimal::Decimal;
 use crate::{
     common::{
         enums::{
+            HyperliquidAccountAbstraction,
             HyperliquidBarInterval::{self, *},
             HyperliquidOrderStatus, HyperliquidTpSl,
         },
@@ -182,7 +183,6 @@ pub fn ensure_min_notional(
 }
 
 /// Round a decimal to at most N significant figures.
-/// Hyperliquid requires prices to have at most 5 significant figures.
 pub fn round_to_sig_figs(value: Decimal, sig_figs: u32) -> Decimal {
     if value.is_zero() {
         return Decimal::ZERO;
@@ -202,13 +202,22 @@ pub fn round_to_sig_figs(value: Decimal, sig_figs: u32) -> Decimal {
     }
 }
 
-/// Normalize price to the specified number of decimal places.
+/// Normalize a price to the venue's significant-figure and decimal limits.
+///
+/// Integer prices are valid regardless of their number of significant figures.
 pub fn normalize_price(price: Decimal, decimals: u8) -> Decimal {
-    // First round to 5 significant figures (Hyperliquid requirement)
-    let sig_fig_price = round_to_sig_figs(price, 5);
-    // Then truncate to max decimal places
+    let rounded = round_order_price(price);
     let scale = Decimal::from(10_u64.pow(decimals as u32));
-    (sig_fig_price * scale).floor() / scale
+    (rounded * scale).floor() / scale
+}
+
+fn round_order_price(price: Decimal) -> Decimal {
+    let integer_grid_min = Decimal::from(10_i64.pow(SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS));
+    if price.abs() >= integer_grid_min {
+        price.round()
+    } else {
+        round_to_sig_figs(price, SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS)
+    }
 }
 
 /// Normalize quantity to the specified number of decimal places.
@@ -285,8 +294,10 @@ pub fn normalize_order(
 /// Converts millisecond timestamp to [`UnixNanos`].
 #[inline]
 pub fn millis_to_nanos(millis: u64) -> anyhow::Result<UnixNanos> {
-    let value = nautilus_core::datetime::millis_to_nanos(millis as f64)?;
-    Ok(UnixNanos::from(value))
+    millis
+        .checked_mul(NANOSECONDS_IN_MILLISECOND)
+        .map(UnixNanos::from)
+        .with_context(|| format!("milliseconds {millis} is out of range for `u64` nanoseconds"))
 }
 
 /// Parses an outcome (HIP-4) spot coin or token symbol into an asset ID.
@@ -587,13 +598,12 @@ pub(crate) fn order_to_hyperliquid_request_with_optional_decimals(
         OrderType::StopMarket | OrderType::MarketIfTouched
     ) {
         match order.trigger_price() {
-            Some(tp) => {
-                let base = tp.as_decimal().normalize();
-                let derived = derive_limit_from_trigger(base, is_buy, slippage_bps);
-                let sig_rounded = round_to_sig_figs(derived, 5);
-                clamp_price_to_precision(sig_rounded, price_decimals.unwrap_or(2), is_buy)
-                    .normalize()
-            }
+            Some(tp) => derive_trigger_limit_price(
+                tp.as_decimal(),
+                is_buy,
+                price_decimals.unwrap_or(2),
+                slippage_bps,
+            ),
             None => Decimal::ZERO,
         }
     } else {
@@ -712,6 +722,17 @@ pub fn derive_market_order_price(
     let derived = derive_limit_from_trigger(base, is_buy, slippage_bps);
     let sig_rounded = round_to_sig_figs(derived, 5);
     clamp_price_to_precision(sig_rounded, price_decimals, is_buy).normalize()
+}
+
+/// Applies slippage to a reference price and rounds the limit to the venue price grid.
+pub(crate) fn derive_trigger_limit_price(
+    reference: Decimal,
+    is_buy: bool,
+    price_decimals: u8,
+    slippage_bps: u32,
+) -> Decimal {
+    let derived = derive_limit_from_trigger(reference, is_buy, slippage_bps);
+    clamp_price_to_precision(round_order_price(derived), price_decimals, is_buy).normalize()
 }
 
 /// Derives a limit price from a trigger price with a configurable
@@ -890,11 +911,33 @@ pub fn parse_trigger_order_type(is_market: bool, tpsl: &HyperliquidTpSl) -> Orde
     }
 }
 
+/// Parses trigger semantics from a REST `orderType` label.
+///
+/// REST order rows (`frontendOpenOrders`, `historicalOrders`) describe conditional orders with
+/// labels such as `"Stop Market"` or `"Take Profit Limit"`, rather than the `tpsl` and
+/// `isMarket` fields carried by WebSocket order updates.
+///
+/// # Returns
+///
+/// The trigger kind and whether the order executes as market once triggered, or `None` when
+/// the label does not describe a trigger order (for example `"Limit"` or `"Market"`).
+#[must_use]
+pub fn parse_trigger_order_type_label(label: &str) -> Option<(HyperliquidTpSl, bool)> {
+    let tpsl = if label.starts_with("Take Profit") {
+        HyperliquidTpSl::Tp
+    } else if label.starts_with("Stop") {
+        HyperliquidTpSl::Sl
+    } else {
+        return None;
+    };
+    Some((tpsl, label.ends_with("Market")))
+}
+
 /// Extracts order status from WebSocket order data.
 ///
 /// # Returns
 ///
-/// A tuple of (OrderStatus, optional trigger status string).
+/// A tuple of (`OrderStatus`, optional trigger status string).
 pub fn parse_order_status_with_trigger(
     status: HyperliquidOrderStatus,
     trigger_activated: Option<bool>,
@@ -1019,10 +1062,22 @@ pub fn parse_account_balances_and_margins(
 
 /// Merges perp clearinghouse balances with spot balances into a unified set.
 ///
-/// The perp parser already reflects combined USDC when its cross-margin summary
+/// Unified and portfolio margin accounts report every balance and hold in the spot
+/// clearinghouse state, so balances come from spot alone and the spot USDC `hold` becomes the
+/// account-wide margin entry. That hold covers margin on every USDC-collateralized perp dex plus
+/// USDC reserved by resting spot orders; margin on dexes collateralized in another token shows
+/// up as that token's locked balance. The perp summary describes only the default dex in these
+/// modes: its `totalRawUsd` goes negative while longs are open and its `withdrawable` is per-dex.
+///
+/// Otherwise the perp parser already reflects combined USDC when its cross-margin summary
 /// carries collateral or margin state, so this parser appends only non-USDC spot
 /// tokens in that case. If the perp state has no margin summary, or the summary
 /// is present but zeroed, spot USDC is used verbatim.
+///
+/// Account updates keep any currency an update omits, so spot tokens the venue lists at zero are
+/// reported at zero, clearing a previous balance, and USDC is always reported, at zero when there
+/// is no USDC balance. On accounts without spot collateral this needs a perp summary; with none,
+/// no zeroed entries are reported and the previous balances are kept.
 ///
 /// # Errors
 ///
@@ -1030,7 +1085,27 @@ pub fn parse_account_balances_and_margins(
 pub fn parse_combined_account_balances_and_margins(
     perp_state: &ClearinghouseState,
     spot_state: &SpotClearinghouseState,
+    abstraction: HyperliquidAccountAbstraction,
 ) -> anyhow::Result<(Vec<AccountBalance>, Vec<MarginBalance>)> {
+    if abstraction.uses_spot_collateral() {
+        let mut balances = parse_spot_account_balances(spot_state)?;
+        push_zeroed_balances(&mut balances, spot_state);
+
+        let mut margins = Vec::new();
+
+        if let Some(usdc) = spot_state
+            .balances
+            .iter()
+            .find(|balance| balance.coin.as_str() == "USDC")
+            && usdc.hold > Decimal::ZERO
+        {
+            let margin_used = Money::from_decimal(usdc.hold, Currency::USDC())?;
+            margins.push(MarginBalance::new(margin_used, margin_used, None));
+        }
+
+        return Ok((balances, margins));
+    }
+
     let (mut balances, margins) = parse_account_balances_and_margins(perp_state)?;
 
     let perp_reflects_usdc = perp_state
@@ -1056,7 +1131,33 @@ pub fn parse_combined_account_balances_and_margins(
         balances.push(balance);
     }
 
+    // Without a perp summary the response is not a full account reading, so report no zeroed
+    // entries and keep the previous balances and margins rather than clear them
+    if perp_state.cross_margin_summary.is_some() {
+        push_zeroed_balances(&mut balances, spot_state);
+    }
+
     Ok((balances, margins))
+}
+
+// Account updates keep any currency an update omits, so a balance that reached zero must still be
+// reported to clear the previous one: spot tokens the venue lists at zero, and USDC whenever the
+// update would otherwise carry none. The venue keeps every token an
+// account has held as a zero row, so these entries recur on every update; a token dropped from
+// the spot state entirely still keeps its last balance
+fn push_zeroed_balances(balances: &mut Vec<AccountBalance>, spot_state: &SpotClearinghouseState) {
+    let zeroed_spot = spot_state
+        .balances
+        .iter()
+        .filter(|balance| balance.total.is_zero())
+        .map(|balance| crate::http::parse::get_currency(balance.coin.as_str()));
+
+    for currency in zeroed_spot.chain(std::iter::once(Currency::USDC())) {
+        if !balances.iter().any(|balance| balance.currency == currency) {
+            let zero = Money::zero(currency);
+            balances.push(AccountBalance::new(zero, zero, zero));
+        }
+    }
 }
 
 /// Parses Hyperliquid spot clearinghouse state into Nautilus account balances.
@@ -1145,10 +1246,16 @@ pub(crate) fn determine_order_list_grouping(orders: &[OrderAny]) -> HyperliquidE
     }
 }
 
+pub(crate) fn is_false_or_none(value: &Option<bool>) -> bool {
+    // Hyperliquid rejects cancel actions hashed with an explicit false fast flag
+    *value != Some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
 
+    use nautilus_core::UUID4;
     use nautilus_model::{
         enums::{OrderSide, TimeInForce, TriggerType},
         identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId},
@@ -1171,7 +1278,7 @@ mod tests {
             12345,
             dec!(50000.0),
             dec!(0.1),
-            1704470400000,
+            1_704_470_400_000,
             dec!(0.0),
         );
         assert_eq!(id.to_string(), "a846ae6f557868e9-0000000000003039");
@@ -1431,15 +1538,20 @@ mod tests {
     }
 
     #[rstest]
-    fn test_normalize_price() {
-        // Now includes 5 sig fig rounding first
-        assert_eq!(normalize_price(dec!(100.12345), 2), dec!(100.12));
-        assert_eq!(normalize_price(dec!(100.19999), 2), dec!(100.2)); // Rounded to 5 sig figs first
-        assert_eq!(normalize_price(dec!(100.999), 0), dec!(101)); // 100.999 -> 101.00 (5 sig) -> 101
-        assert_eq!(normalize_price(dec!(100.12345), 4), dec!(100.12)); // 5 sig figs = 100.12
-
-        // BTC-like prices get rounded to 5 sig figs
-        assert_eq!(normalize_price(dec!(104567.3), 1), dec!(104570));
+    #[case(dec!(100.12345), 2, dec!(100.12))]
+    #[case(dec!(100.19999), 2, dec!(100.20))]
+    #[case(dec!(100.999), 0, dec!(101))]
+    #[case(dec!(100.12345), 4, dec!(100.12))]
+    #[case(dec!(99999.9), 1, dec!(100000))]
+    #[case(dec!(123456), 1, dec!(123456))]
+    #[case(dec!(104567.3), 1, dec!(104567))]
+    #[case(dec!(123456.8), 1, dec!(123457))]
+    fn test_normalize_price(
+        #[case] price: Decimal,
+        #[case] decimals: u8,
+        #[case] expected: Decimal,
+    ) {
+        assert_eq!(normalize_price(price, decimals), expected);
     }
 
     #[rstest]
@@ -1545,6 +1657,21 @@ mod tests {
             parse_trigger_order_type(false, &HyperliquidTpSl::Tp),
             OrderType::LimitIfTouched
         );
+    }
+
+    #[rstest]
+    #[case("Stop Market", Some((HyperliquidTpSl::Sl, true)))]
+    #[case("Stop Limit", Some((HyperliquidTpSl::Sl, false)))]
+    #[case("Take Profit Market", Some((HyperliquidTpSl::Tp, true)))]
+    #[case("Take Profit Limit", Some((HyperliquidTpSl::Tp, false)))]
+    #[case("Limit", None)]
+    #[case("Market", None)]
+    #[case("", None)]
+    fn test_parse_trigger_order_type_label(
+        #[case] label: &str,
+        #[case] expected: Option<(HyperliquidTpSl, bool)>,
+    ) {
+        assert_eq!(parse_trigger_order_type_label(label), expected);
     }
 
     #[rstest]
@@ -1684,35 +1811,27 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
     #[rstest]
-    // ETH-like (precision=2): clamping is a no-op
-    #[case(OrderSide::Sell, "2470.00", 2)]
-    #[case(OrderSide::Buy, "2470.00", 2)]
-    // BTC-like (precision=1): clamping is a no-op
-    #[case(OrderSide::Sell, "104567.3", 1)]
-    #[case(OrderSide::Buy, "104567.3", 1)]
-    // Low-price token (precision=4): clamping is a no-op
-    #[case(OrderSide::Sell, "0.50", 4)]
-    #[case(OrderSide::Buy, "0.50", 4)]
-    // Clamping materially changes: ETH trigger at precision=1
-    // SELL: 2470 * 0.995 = 2457.65 → sig5 = 2457.6 → floor(1dp) = 2457.6
-    // BUY:  2470 * 1.005 = 2482.35 → sig5 = 2482.4 → ceil(1dp) = 2482.4
-    #[case(OrderSide::Sell, "2470.00", 1)]
-    #[case(OrderSide::Buy, "2470.00", 1)]
-    // Clamping materially changes: precision=0 forces integer
-    // SELL: 2470 * 0.995 = 2457.65 → sig5 = 2457.6 → floor(0dp) = 2457
-    // BUY:  2470 * 1.005 = 2482.35 → sig5 = 2482.4 → ceil(0dp) = 2483
-    #[case(OrderSide::Sell, "2470.00", 0)]
-    #[case(OrderSide::Buy, "2470.00", 0)]
+    #[case(OrderSide::Sell, "2470.00", 2, dec!(2457.6))]
+    #[case(OrderSide::Buy, "2470.00", 2, dec!(2482.4))]
+    #[case(OrderSide::Sell, "104567.3", 1, dec!(104044))]
+    #[case(OrderSide::Buy, "104567.3", 1, dec!(105090))]
+    #[case(OrderSide::Sell, "0.50", 4, dec!(0.4975))]
+    #[case(OrderSide::Buy, "0.50", 4, dec!(0.5025))]
+    #[case(OrderSide::Sell, "2470.00", 1, dec!(2457.6))]
+    #[case(OrderSide::Buy, "2470.00", 1, dec!(2482.4))]
+    #[case(OrderSide::Sell, "2470.00", 0, dec!(2457))]
+    #[case(OrderSide::Buy, "2470.00", 0, dec!(2483))]
     fn test_order_to_request_stop_market_derives_limit_from_trigger(
         #[case] side: OrderSide,
         #[case] trigger_str: &str,
         #[case] price_decimals: u8,
+        #[case] expected: Decimal,
     ) {
         let order = stop_market_order(side, trigger_str);
         let request = order_to_hyperliquid_request_with_asset(
@@ -1743,10 +1862,6 @@ mod tests {
             assert!(!request.is_buy);
         }
 
-        // Price must equal the full pipeline: derive -> sig figs -> clamp -> normalize
-        let derived = derive_limit_from_trigger(trigger, is_buy, DEFAULT_MARKET_SLIPPAGE_BPS);
-        let sig_rounded = round_to_sig_figs(derived, 5);
-        let expected = clamp_price_to_precision(sig_rounded, price_decimals, is_buy).normalize();
         assert_eq!(request.price, expected);
 
         // Decimal places must not exceed instrument precision
@@ -1993,8 +2108,8 @@ mod tests {
             Price::from(ask),
             Quantity::from("1"),
             Quantity::from("1"),
-            Default::default(),
-            Default::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
         )
     }
 
@@ -2266,8 +2381,12 @@ mod tests {
         }"#;
         let spot_state: SpotClearinghouseState = serde_json::from_str(spot_json).unwrap();
 
-        let (balances, margins) =
-            parse_combined_account_balances_and_margins(&perp_state, &spot_state).unwrap();
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::Disabled,
+        )
+        .unwrap();
 
         assert!(margins.is_empty());
         assert_eq!(balances.len(), 2);
@@ -2300,8 +2419,12 @@ mod tests {
         }"#;
         let spot_state: SpotClearinghouseState = serde_json::from_str(spot_json).unwrap();
 
-        let (balances, margins) =
-            parse_combined_account_balances_and_margins(&perp_state, &spot_state).unwrap();
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::Disabled,
+        )
+        .unwrap();
 
         assert!(margins.is_empty());
         assert_eq!(balances.len(), 2);
@@ -2335,8 +2458,12 @@ mod tests {
         }"#;
         let spot_state: SpotClearinghouseState = serde_json::from_str(spot_json).unwrap();
 
-        let (balances, margins) =
-            parse_combined_account_balances_and_margins(&perp_state, &spot_state).unwrap();
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::Disabled,
+        )
+        .unwrap();
 
         assert!(margins.is_empty());
         assert_eq!(balances.len(), 2);
@@ -2369,8 +2496,12 @@ mod tests {
         }"#;
         let spot_state: SpotClearinghouseState = serde_json::from_str(spot_json).unwrap();
 
-        let (balances, margins) =
-            parse_combined_account_balances_and_margins(&perp_state, &spot_state).unwrap();
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::Disabled,
+        )
+        .unwrap();
 
         assert!(margins.is_empty());
         assert_eq!(balances.len(), 2);
@@ -2403,8 +2534,12 @@ mod tests {
         }"#;
         let spot_state: SpotClearinghouseState = serde_json::from_str(spot_json).unwrap();
 
-        let (balances, margins) =
-            parse_combined_account_balances_and_margins(&perp_state, &spot_state).unwrap();
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::Disabled,
+        )
+        .unwrap();
 
         assert_eq!(margins.len(), 1);
         assert_eq!(balances.len(), 2);
@@ -2437,8 +2572,12 @@ mod tests {
         }"#;
         let spot_state: SpotClearinghouseState = serde_json::from_str(spot_json).unwrap();
 
-        let (balances, margins) =
-            parse_combined_account_balances_and_margins(&perp_state, &spot_state).unwrap();
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::Disabled,
+        )
+        .unwrap();
 
         assert!(margins.is_empty());
         assert_eq!(balances.len(), 2);
@@ -2461,12 +2600,128 @@ mod tests {
         }"#;
         let spot_state: SpotClearinghouseState = serde_json::from_str(spot_json).unwrap();
 
-        let (balances, _) =
-            parse_combined_account_balances_and_margins(&perp_state, &spot_state).unwrap();
+        let (balances, _) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::Disabled,
+        )
+        .unwrap();
 
         assert_eq!(balances.len(), 1);
         assert_eq!(balances[0].currency.code, "USDC");
         assert_eq!(balances[0].total.as_decimal(), dec!(50));
+    }
+
+    // Unified account holding longs on the default dex and on a HIP-3 dex: the perp summary
+    // carries a negative `totalRawUsd` (`accountValue - totalNtlPos`) and a per-dex
+    // `withdrawable`, while spot USDC holds the collateral and `hold` is the margin used across
+    // every dex (180 default + 240 on a HIP-3 dex).
+    #[rstest]
+    fn test_parse_combined_unified_account_with_open_positions_uses_spot_usdc() {
+        let perp_state: ClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_clearinghouse_state_unified_open_positions.json"
+        ))
+        .unwrap();
+
+        let spot_state: SpotClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_spot_clearinghouse_state_unified_open_positions.json"
+        ))
+        .unwrap();
+
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::UnifiedAccount,
+        )
+        .unwrap();
+
+        assert_eq!(balances.len(), 2);
+        assert_eq!(balances[0].currency.code, "USDC");
+        assert_eq!(balances[0].total.as_decimal(), dec!(512.25));
+        assert_eq!(balances[0].free.as_decimal(), dec!(92.25));
+        assert_eq!(balances[0].locked.as_decimal(), dec!(420.0));
+        assert_eq!(balances[1].currency.code, "PURR");
+        assert_eq!(margins.len(), 1);
+        assert_eq!(margins[0].initial.as_decimal(), dec!(420.0));
+        assert_eq!(margins[0].maintenance.as_decimal(), dec!(420.0));
+    }
+
+    #[rstest]
+    fn test_parse_combined_unified_account_flat_has_no_margin() {
+        let perp_state: ClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_clearinghouse_state_unified_flat.json"
+        ))
+        .unwrap();
+        let spot_state: SpotClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_spot_clearinghouse_state_unified_flat.json"
+        ))
+        .unwrap();
+
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::UnifiedAccount,
+        )
+        .unwrap();
+
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0].total.as_decimal(), dec!(100));
+        assert_eq!(balances[0].free.as_decimal(), dec!(100));
+        assert!(margins.is_empty());
+    }
+
+    #[rstest]
+    fn test_parse_combined_unified_account_without_usdc_ignores_perp_summary() {
+        let perp_state: ClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_clearinghouse_state_unified_without_usdc.json"
+        ))
+        .unwrap();
+        let spot_state: SpotClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_spot_clearinghouse_state_unified_without_usdc.json"
+        ))
+        .unwrap();
+
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::UnifiedAccount,
+        )
+        .unwrap();
+
+        assert_eq!(balances.len(), 2);
+        assert_eq!(balances[0].currency.code, "PURR");
+        // USDC is reported as zero from spot rather than taken from the perp summary
+        assert_eq!(balances[1].currency.code, "USDC");
+        assert!(balances[1].total.is_zero());
+        assert!(balances[1].free.is_zero());
+        assert!(margins.is_empty());
+    }
+
+    // Portfolio margin borrows against other collateral, so spot USDC can go negative.
+    #[rstest]
+    fn test_parse_combined_portfolio_margin_uses_spot_including_negative_usdc() {
+        let perp_state: ClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_clearinghouse_state_portfolio_margin_negative_usdc.json"
+        ))
+        .unwrap();
+        let spot_state: SpotClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_spot_clearinghouse_state_portfolio_margin_negative_usdc.json"
+        ))
+        .unwrap();
+
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::PortfolioMargin,
+        )
+        .unwrap();
+
+        assert_eq!(balances.len(), 2);
+        assert_eq!(balances[0].currency.code, "USDC");
+        assert_eq!(balances[0].total.as_decimal(), dec!(-25));
+        assert_eq!(balances[1].currency.code, "HYPE");
+        assert_eq!(margins.len(), 1);
+        assert_eq!(margins[0].initial.as_decimal(), dec!(50));
     }
 
     fn limit_order(price: &str) -> OrderAny {
@@ -2494,8 +2749,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -2524,6 +2779,83 @@ mod tests {
             order_to_hyperliquid_request_with_asset(&limit_order(price), 0, decimals, false, 50)
                 .unwrap();
         assert_eq!(request.price, Decimal::from_str(price).unwrap());
+    }
+
+    #[rstest]
+    #[case(OrderSide::Buy, "110431")]
+    #[case(OrderSide::Sell, "110439")]
+    fn test_stop_market_request_preserves_integer_trigger(
+        #[case] side: OrderSide,
+        #[case] trigger: &str,
+    ) {
+        let request = order_to_hyperliquid_request_with_asset(
+            &stop_market_order(side, trigger),
+            0,
+            1,
+            true,
+            0,
+        )
+        .unwrap();
+        let price = Decimal::from_str(trigger).unwrap();
+
+        let HyperliquidExchangeOrderKind::Trigger { trigger } = request.kind else {
+            panic!("expected a trigger order");
+        };
+
+        assert_eq!(request.price, price);
+        assert_eq!(trigger.trigger_px, price);
+    }
+
+    #[rstest]
+    #[case("limit")]
+    #[case("trigger")]
+    fn test_order_conversion_matches_normalized_decimal_fixture(
+        #[case] case_name: &str,
+        #[values(false, true)] normalize_prices: bool,
+    ) {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/order_decimal_signing.json"))
+                .unwrap();
+        let case = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == case_name)
+            .unwrap();
+        let input = &case["input"]["orders"][0];
+        let order = if case_name == "limit" {
+            limit_order(input["p"].as_str().unwrap())
+        } else {
+            stop_market_order(
+                OrderSide::Buy,
+                input["t"]["trigger"]["triggerPx"].as_str().unwrap(),
+            )
+        };
+
+        let converted = order_to_hyperliquid_request_with_asset_and_cloid(
+            &order,
+            0,
+            0,
+            normalize_prices,
+            50,
+            None,
+        )
+        .unwrap();
+        let direct: HyperliquidExchangePlaceOrderRequest =
+            serde_json::from_value(input.clone()).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&converted).unwrap(),
+            case["action"]["orders"][0]
+        );
+        assert_eq!(
+            serde_json::to_value(&direct).unwrap(),
+            serde_json::to_value(&converted).unwrap()
+        );
+        assert_eq!(
+            rmp_serde::to_vec_named(&direct).unwrap(),
+            rmp_serde::to_vec_named(&converted).unwrap()
+        );
     }
 
     #[rstest]
@@ -2583,5 +2915,21 @@ mod tests {
             dec!(0.123456)
         };
         assert_eq!(request.price, expected);
+    }
+
+    #[rstest]
+    #[case(1_762_819_200_001, 1_762_819_200_001_000_000)]
+    #[case(18_446_744_073_709, 18_446_744_073_709_000_000)]
+    fn test_millis_to_nanos_is_exact(#[case] millis: u64, #[case] expected: u64) {
+        assert_eq!(millis_to_nanos(millis).unwrap(), UnixNanos::from(expected));
+    }
+
+    #[rstest]
+    fn test_millis_to_nanos_overflow_errors() {
+        let err = millis_to_nanos(18_446_744_073_710).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "milliseconds 18446744073710 is out of range for `u64` nanoseconds"
+        );
     }
 }

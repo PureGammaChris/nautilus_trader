@@ -35,16 +35,20 @@ use std::{
 
 use anyhow::Context;
 use nautilus_backtest::{
-    config::{BacktestDataConfig, BacktestRunConfig, BacktestVenueConfig, NautilusDataType},
+    config::{BacktestDataConfig, BacktestRunConfig, BacktestVenueConfig},
     node::BacktestNode,
     result::{BacktestResult, CanonicalBacktestResult},
 };
+use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
+    data::NautilusDataType,
     enums::{AccountType, BookType, OmsType},
     identifiers::InstrumentId,
     types::Quantity,
 };
+use nautilus_persistence::config::DataCatalogConfig;
 use nautilus_trading::examples::strategies::EmaCross;
+use rust_decimal_macros::dec;
 use serde_json::Value;
 use ustr::Ustr;
 
@@ -85,10 +89,15 @@ fn run_workload(catalog_path: &Path, result_path: &Path) -> anyhow::Result<()> {
         .account_type(AccountType::Margin)
         .book_type(BookType::L1_MBP)
         .starting_balances(vec![STARTING_BALANCE.to_string()])
+        // Matches the catalog instrument's defined rates; the recorded digests pin this behavior.
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::new(
+            dec!(0.00002),
+            dec!(0.00002),
+        )))
         .build()?;
     let data_config = BacktestDataConfig::builder()
         .data_type(NautilusDataType::QuoteTick)
-        .catalog_path(catalog_path)
+        .catalog(DataCatalogConfig::new(catalog_path, None, None))
         .instrument_id(instrument_id)
         .build()?;
     let run_config = BacktestRunConfig::builder()
@@ -199,6 +208,7 @@ fn write_result(path: &Path, result: &CanonicalBacktestResult) -> anyhow::Result
         .create_new(true)
         .open(path)
         .with_context(|| format!("failed to create result file {}", path.display()))?;
+
     if let Err(e) = file
         .write_all(bytes.as_slice())
         .and_then(|()| file.sync_all())
@@ -256,7 +266,7 @@ mod tests {
         instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
         types::Price,
     };
-    use nautilus_persistence::backend::catalog::ParquetDataCatalog;
+    use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     use rstest::rstest;
     use tempfile::TempDir;
 
@@ -358,7 +368,7 @@ mod tests {
     fn write_catalog(path: &Path) {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         let instrument_id = instrument.id();
-        let catalog = ParquetDataCatalog::new(path, None, None, None, None);
+        let catalog = ParquetDataCatalog::builder().uri(path).build().unwrap();
         catalog.write_instruments(vec![instrument]).unwrap();
         catalog
             .write_to_parquet(&generate_quotes(instrument_id), None, None, None)

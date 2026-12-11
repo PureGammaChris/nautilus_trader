@@ -16,6 +16,7 @@
 //! WebSocket message handler for the Polymarket CLOB API.
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,13 +26,16 @@ use std::{
 
 use ahash::AHashMap;
 use nautilus_core::string::secret::SecretString;
+use nautilus_live::book::snapshot::SnapshotGate;
 use nautilus_network::{
     RECONNECTED,
+    error::SendError,
     websocket::{AuthTracker, SubscriptionState, WebSocketClient},
 };
 use serde_json::value::RawValue;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender}; // tokio-import-ok
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 use zeroize::Zeroize;
 
@@ -50,16 +54,39 @@ const INITIAL_DUMP: bool = true;
 /// Commands sent from the outer client to the inner message handler.
 #[derive(Debug)]
 pub enum HandlerCommand {
-    /// Set the WebSocketClient for the handler to use.
+    /// Set the `WebSocketClient` for the handler to use.
     SetClient(WebSocketClient),
     /// Disconnect the WebSocket connection.
     Disconnect,
     /// Add asset IDs to the market-channel subscription set and send a subscribe message.
     SubscribeMarket(Vec<String>),
-    /// Remove asset IDs from the subscription set (no wire message needed).
+    /// Remove asset IDs from the subscription set and send an unsubscribe message.
     UnsubscribeMarket(Vec<String>),
+    /// Cycle asset IDs (unsubscribe then subscribe) without changing desired
+    /// subscription state, forcing the venue to emit fresh snapshots.
+    CycleMarketSubscription {
+        asset_ids: Vec<String>,
+        cancel: CancellationToken,
+        responder: tokio::sync::oneshot::Sender<CycleMarketOutcome>,
+        gate: SnapshotGate,
+    },
     /// Send the authenticated subscribe message on the user channel.
     SubscribeUser,
+}
+
+/// Outcome of a recovery subscription cycle.
+#[derive(Clone, Debug)]
+pub enum CycleMarketOutcome {
+    /// Both legs wrote on one connection; a fresh snapshot should follow.
+    Completed,
+    /// The connection changed mid-cycle; reconnect replay owns restoration.
+    ConnectionChanged,
+    /// The attempt was abandoned; a written unsubscribe leg was restored.
+    Cancelled,
+    /// A genuine unsubscribe won; nothing was sent or restored.
+    NotDesired,
+    /// A wire write failed; a written unsubscribe leg was restored.
+    SendFailed(SendError),
 }
 
 pub(super) struct FeedHandler {
@@ -76,13 +103,11 @@ pub(super) struct FeedHandler {
     auth_tracker: AuthTracker,
     // True once SubscribeUser has been explicitly requested by the caller
     user_subscribed: bool,
-    // True once the current market-channel session has sent its initial subscribe payload.
-    market_subscription_initialized: bool,
     market_heartbeat_next: Option<(tokio::time::Instant, u64)>,
     // Assets awaiting first authoritative data, keyed by the connection that wrote the subscribe.
     market_subscription_epochs: AHashMap<String, u64>,
     // Overflow buffer for batched frames, drained before reading the next raw message
-    message_buffer: Vec<PolymarketWsMessage>,
+    message_buffer: VecDeque<PolymarketWsMessage>,
     // Whether to include `custom_feature_enabled: true` in the initial subscribe
     subscribe_new_markets: bool,
 }
@@ -117,10 +142,9 @@ impl FeedHandler {
             initial_market_replay,
             auth_tracker,
             user_subscribed,
-            market_subscription_initialized: false,
             market_heartbeat_next: None,
             market_subscription_epochs: AHashMap::new(),
-            message_buffer: Vec::new(),
+            message_buffer: VecDeque::new(),
             subscribe_new_markets,
         }
     }
@@ -136,9 +160,22 @@ impl FeedHandler {
     }
 
     async fn send_subscribe_market(&mut self, asset_ids: &[String], connection_epoch: Option<u64>) {
+        if let Err(e) = self
+            .try_send_subscribe_market(asset_ids, connection_epoch)
+            .await
+        {
+            log::error!("Failed to send market subscribe: {e}");
+        }
+    }
+
+    async fn try_send_subscribe_market(
+        &mut self,
+        asset_ids: &[String],
+        connection_epoch: Option<u64>,
+    ) -> Result<(), SendError> {
         let Some(ref client) = self.client else {
             log::warn!("No client available for market subscribe");
-            return;
+            return Err(SendError::Closed);
         };
 
         let connection_epoch = connection_epoch.unwrap_or_else(|| client.connection_epoch());
@@ -148,7 +185,7 @@ impl FeedHandler {
             self.subscriptions.mark_subscribe(id);
         }
 
-        let payload = if self.market_subscription_initialized {
+        let payload = if self.market_heartbeat_next.is_some() {
             serde_json::to_string(&MarketSubscribeRequest {
                 assets_ids: asset_ids.to_vec(),
                 operation: "subscribe",
@@ -164,46 +201,76 @@ impl FeedHandler {
             })
         };
 
-        match payload {
-            Ok(payload) => {
-                let result = client
-                    .send_text_on_connection(payload, None, connection_epoch)
-                    .await;
+        let payload = match payload {
+            Ok(payload) => payload,
+            Err(e) => {
+                for id in asset_ids {
+                    self.market_subscription_epochs.remove(id);
+                    self.subscriptions.mark_failure(id);
+                }
 
-                if let Err(e) = result {
-                    for id in asset_ids {
-                        self.market_subscription_epochs.remove(id);
-                        self.subscriptions.mark_failure(id);
-                    }
-                    log::error!("Failed to send market subscribe: {e}");
-                } else {
-                    for id in asset_ids {
-                        if self.market_subscription_pending(id) {
-                            self.market_subscription_epochs
-                                .insert(id.clone(), connection_epoch);
-                        }
-                    }
+                return Err(SendError::InvalidInput(e.to_string()));
+            }
+        };
 
-                    if !self.market_subscription_initialized {
-                        self.market_subscription_initialized = true;
-                        self.schedule_market_heartbeat(connection_epoch);
+        match client
+            .send_text_on_connection(payload, None, connection_epoch)
+            .await
+        {
+            Ok(()) => {
+                for id in asset_ids {
+                    if self.market_subscription_pending(id) {
+                        self.market_subscription_epochs
+                            .insert(id.clone(), connection_epoch);
                     }
                 }
+
+                if self.market_heartbeat_next.is_none() {
+                    self.schedule_market_heartbeat(connection_epoch);
+                }
+
+                Ok(())
             }
             Err(e) => {
                 for id in asset_ids {
                     self.market_subscription_epochs.remove(id);
                     self.subscriptions.mark_failure(id);
                 }
-                log::error!("Failed to serialize market subscribe request: {e}");
+
+                Err(e)
             }
         }
     }
 
     async fn send_unsubscribe_market(&self, asset_ids: &[String]) {
-        let Some(ref client) = self.client else {
+        let Some(epoch) = self.client.as_ref().map(|client| client.connection_epoch()) else {
             log::warn!("No client available for market unsubscribe");
             return;
+        };
+
+        // Epoch-bound: a reconnect drops the send instead of buffering it onto
+        // the new connection, where the replayed subscription set no longer
+        // includes these assets.
+        match self.try_send_unsubscribe_market(asset_ids, epoch).await {
+            Ok(()) => {}
+            Err(SendError::ConnectionChanged) => {
+                log::debug!(
+                    "Dropped market unsubscribe during reconnect; replay excludes the assets"
+                );
+            }
+            Err(e) => {
+                log::error!("Failed to send market unsubscribe: {e}");
+            }
+        }
+    }
+
+    async fn try_send_unsubscribe_market(
+        &self,
+        asset_ids: &[String],
+        connection_epoch: u64,
+    ) -> Result<(), SendError> {
+        let Some(ref client) = self.client else {
+            return Err(SendError::Closed);
         };
 
         let req = MarketUnsubscribeRequest {
@@ -211,14 +278,91 @@ impl FeedHandler {
             operation: "unsubscribe",
         };
 
-        match serde_json::to_string(&req) {
-            Ok(payload) => {
-                if let Err(e) = client.send_text(payload, None).await {
-                    log::error!("Failed to send market unsubscribe: {e}");
-                }
-            }
-            Err(e) => log::error!("Failed to serialize market unsubscribe request: {e}"),
+        let payload =
+            serde_json::to_string(&req).map_err(|e| SendError::InvalidInput(e.to_string()))?;
+        client
+            .send_text_on_connection(payload, None, connection_epoch)
+            .await
+    }
+
+    async fn cycle_market_subscription(
+        &mut self,
+        asset_ids: &[String],
+        cancel: &CancellationToken,
+        gate: &SnapshotGate,
+    ) -> CycleMarketOutcome {
+        if cancel.is_cancelled() {
+            return CycleMarketOutcome::Cancelled;
         }
+
+        let Some(epoch) = self.client.as_ref().map(|client| client.connection_epoch()) else {
+            return CycleMarketOutcome::SendFailed(SendError::Closed);
+        };
+
+        if asset_ids
+            .iter()
+            .any(|id| !self.market_subscription_desired(id))
+        {
+            return CycleMarketOutcome::NotDesired;
+        }
+
+        // Leg 1: venue-side unsubscribe. Desired state is untouched: the pool
+        // retains ownership throughout the cycle.
+        match self.try_send_unsubscribe_market(asset_ids, epoch).await {
+            Ok(()) | Err(SendError::WriteTimeout) => {}
+            Err(SendError::ConnectionChanged) => {
+                return CycleMarketOutcome::ConnectionChanged;
+            }
+            Err(e) => return CycleMarketOutcome::SendFailed(e),
+        }
+
+        if cancel.is_cancelled() {
+            self.restore_market_subscription(asset_ids, epoch).await;
+            return CycleMarketOutcome::Cancelled;
+        }
+
+        if asset_ids
+            .iter()
+            .any(|id| !self.market_subscription_desired(id))
+        {
+            // A genuine unsubscribe won after the first leg: the venue state
+            // already matches desire, so no restore is needed.
+            return CycleMarketOutcome::NotDesired;
+        }
+
+        let current = self.client.as_ref().map(|client| client.connection_epoch());
+        if current != Some(epoch) {
+            // Reconnect replay owns restoration on the new connection.
+            return CycleMarketOutcome::ConnectionChanged;
+        }
+
+        // Leg 2: fresh subscribe on the same connection.
+        match self.try_send_subscribe_market(asset_ids, Some(epoch)).await {
+            Ok(()) => {
+                // Open before returning so the gate precedes every later raw
+                // read on this task; a queued fresh snapshot cannot miss it.
+                gate.open();
+                CycleMarketOutcome::Completed
+            }
+            Err(SendError::ConnectionChanged) => CycleMarketOutcome::ConnectionChanged,
+            Err(e) => {
+                self.restore_market_subscription(asset_ids, epoch).await;
+                CycleMarketOutcome::SendFailed(e)
+            }
+        }
+    }
+
+    async fn restore_market_subscription(&mut self, asset_ids: &[String], epoch: u64) {
+        // Best effort: on failure the next recovery attempt or reconnect
+        // replay owns restoration from the retained desired state.
+        if let Err(e) = self.try_send_subscribe_market(asset_ids, Some(epoch)).await {
+            log::warn!("Failed to restore market subscription after cycle abort: {e}");
+        }
+    }
+
+    fn market_subscription_desired(&self, asset_id: &str) -> bool {
+        self.subscriptions
+            .is_subscribed(&Ustr::from(asset_id), &Ustr::from(""))
     }
 
     async fn send_subscribe_user(&self) {
@@ -226,6 +370,7 @@ impl FeedHandler {
             log::warn!("No client available for user subscribe");
             return;
         };
+
         let Some(cred) = &self.credential else {
             log::error!("User channel subscribe requires credential");
             return;
@@ -271,6 +416,7 @@ impl FeedHandler {
                 if ids.is_empty() && !self.discovery_subscribed.load(Ordering::Relaxed) {
                     return;
                 }
+
                 log::info!(
                     "Restoring market subscription state after reconnect: assets={}, discovery={}",
                     ids.len(),
@@ -331,6 +477,10 @@ impl FeedHandler {
                 } else {
                     match UserWsMessage::parse(text) {
                         Ok(msg) => vec![PolymarketWsMessage::User(msg)],
+                        Err(_) if UserWsMessage::has_unrecognized_event_type(text) => {
+                            log::debug!("Skipped user WS message with an unrecognized event_type");
+                            vec![]
+                        }
                         Err(e) => {
                             log::warn!(
                                 "Failed to parse user WS message: {e}; payload={}",
@@ -346,7 +496,7 @@ impl FeedHandler {
 
     pub(super) async fn next(&mut self) -> Option<PolymarketWsMessage> {
         if !self.message_buffer.is_empty() {
-            return Some(self.message_buffer.remove(0));
+            return self.message_buffer.pop_front();
         }
 
         if let Some((asset_ids, connection_epoch)) = self.initial_market_replay.take() {
@@ -400,6 +550,17 @@ impl FeedHandler {
                                 self.subscriptions.confirm_unsubscribe(id);
                             }
                         }
+                        HandlerCommand::CycleMarketSubscription {
+                            asset_ids,
+                            cancel,
+                            responder,
+                            gate,
+                        } => {
+                            let outcome = self
+                                .cycle_market_subscription(&asset_ids, &cancel, &gate)
+                                .await;
+                            let _ = responder.send(outcome);
+                        }
                         HandlerCommand::SubscribeUser => {
                             self.user_subscribed = true;
                             self.send_subscribe_user().await;
@@ -410,10 +571,9 @@ impl FeedHandler {
                     match raw {
                         Message::Text(text) => {
                             if text == RECONNECTED {
-                                self.market_subscription_initialized = false;
                                 self.market_heartbeat_next = None;
                                 self.resubscribe_all(connection_epoch).await;
-                                return Some(PolymarketWsMessage::Reconnected);
+                                return Some(PolymarketWsMessage::Reconnected { shard_id: None });
                             }
                             let msgs = self.parse_messages(&text);
                             if msgs.is_empty() {
@@ -532,20 +692,61 @@ mod tests {
 
     #[fixture]
     fn market_handler() -> FeedHandler {
-        feed_handler(WsChannel::Market)
+        feed_handler(WsChannel::Market).0
     }
 
     #[fixture]
     fn user_handler() -> FeedHandler {
-        feed_handler(WsChannel::User)
+        feed_handler(WsChannel::User).0
     }
 
-    fn feed_handler(channel: WsChannel) -> FeedHandler {
+    #[rstest]
+    #[tokio::test]
+    async fn message_buffer_drains_in_arrival_order() {
+        let (mut handler, raw_tx) = feed_handler(WsChannel::Market);
+        let book = include_str!("../../test_data/ws_market_book_msg.json");
+        let trade = include_str!("../../test_data/ws_market_last_trade_msg.json");
+        let price_change = include_str!("../../test_data/ws_market_price_change_msg.json");
+        let best_bid_ask = include_str!("../../test_data/ws_market_best_bid_ask_msg.json");
+        let batch = format!("[{book},{trade},{price_change}]");
+
+        raw_tx
+            .send((0, Message::Text(batch.into())))
+            .expect("queue market batch");
+        raw_tx
+            .send((0, Message::Text(best_bid_ask.into())))
+            .expect("queue next market frame");
+        raw_tx
+            .send((0, Message::Close(None)))
+            .expect("queue close frame");
+
+        assert!(matches!(
+            handler.next().await,
+            Some(PolymarketWsMessage::Market(MarketWsMessage::Book(_)))
+        ));
+        assert!(matches!(
+            handler.next().await,
+            Some(PolymarketWsMessage::Market(
+                MarketWsMessage::LastTradePrice(_)
+            ))
+        ));
+        assert!(matches!(
+            handler.next().await,
+            Some(PolymarketWsMessage::Market(MarketWsMessage::PriceChange(_)))
+        ));
+        assert!(matches!(
+            handler.next().await,
+            Some(PolymarketWsMessage::Market(MarketWsMessage::BestBidAsk(_)))
+        ));
+        assert!(handler.next().await.is_none());
+    }
+
+    fn feed_handler(channel: WsChannel) -> (FeedHandler, UnboundedSender<(u64, Message)>) {
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        FeedHandler::new(
+        let handler = FeedHandler::new(
             Arc::new(AtomicBool::new(false)),
             channel,
             None,
@@ -559,7 +760,9 @@ mod tests {
             AuthTracker::new(),
             false,
             false,
-        )
+        );
+
+        (handler, raw_tx)
     }
 
     async fn recording_server() -> (String, Arc<Mutex<Vec<String>>>) {
@@ -614,6 +817,7 @@ mod tests {
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
         let subscriptions = SubscriptionState::new(':');
+
         let handler = FeedHandler::new(
             Arc::new(AtomicBool::new(false)),
             WsChannel::Market,
@@ -633,6 +837,38 @@ mod tests {
         (handler, raw_tx, subscriptions)
     }
 
+    fn market_handler_with_cmd_tx(
+        client: WebSocketClient,
+    ) -> (
+        FeedHandler,
+        tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+        UnboundedSender<(u64, Message)>,
+        SubscriptionState,
+    ) {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let subscriptions = SubscriptionState::new(':');
+
+        let handler = FeedHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            WsChannel::Market,
+            Some(client),
+            cmd_rx,
+            raw_rx,
+            out_tx,
+            None,
+            subscriptions.clone(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            AuthTracker::new(),
+            false,
+            false,
+        );
+
+        (handler, cmd_tx, raw_tx, subscriptions)
+    }
+
     #[rstest]
     #[tokio::test]
     async fn initial_market_replay_recovers_on_current_connection_epoch() {
@@ -642,6 +878,7 @@ mod tests {
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+
         let mut handler = FeedHandler::new(
             Arc::new(AtomicBool::new(false)),
             WsChannel::Market,
@@ -657,13 +894,14 @@ mod tests {
             false,
             true,
         );
+
         raw_tx
             .send((0, Message::Text(RECONNECTED.into())))
             .expect("queue reconnect notification");
 
         assert!(matches!(
             handler.next().await,
-            Some(PolymarketWsMessage::Reconnected),
+            Some(PolymarketWsMessage::Reconnected { .. }),
         ));
         handler
             .client
@@ -706,7 +944,7 @@ mod tests {
     }
 
     #[rstest]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn market_text_heartbeat_follows_initial_subscription() {
         let (url, messages) = recording_server().await;
         let client = recording_client(url).await;
@@ -714,6 +952,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+
         let mut handler = FeedHandler::new(
             Arc::new(AtomicBool::new(false)),
             WsChannel::Market,
@@ -735,10 +974,13 @@ mod tests {
             .await;
         wait_for_recorded_messages(&messages, 1).await;
 
+        tokio::time::pause();
+
         let task = tokio::spawn(async move {
             let message = handler.next().await;
             (handler, message)
         });
+
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(POLYMARKET_HEARTBEAT_SECS)).await;
         wait_for_recorded_messages(&messages, 2).await;
@@ -747,13 +989,17 @@ mod tests {
             .send((connection_epoch, Message::Text(RECONNECTED.into())))
             .expect("queue reconnect notification");
         let (mut handler, message) = task.await.expect("join handler task");
-        assert!(matches!(message, Some(PolymarketWsMessage::Reconnected)));
+        assert!(matches!(
+            message,
+            Some(PolymarketWsMessage::Reconnected { .. })
+        ));
         wait_for_recorded_messages(&messages, 3).await;
 
         let task = tokio::spawn(async move {
             let message = handler.next().await;
             (handler, message)
         });
+
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(POLYMARKET_HEARTBEAT_SECS)).await;
         wait_for_recorded_messages(&messages, 4).await;
@@ -785,6 +1031,53 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn incremental_market_subscription_preserves_heartbeat_deadline() {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        let connection_epoch = client.connection_epoch();
+        let (mut handler, _raw_tx, _) = market_handler_with(client);
+
+        tokio::time::pause();
+        handler
+            .try_send_subscribe_market(&[MARKET_ASSET_ID.to_string()], None)
+            .await
+            .expect("send initial subscription");
+        let heartbeat_next = Some((
+            tokio::time::Instant::now() + Duration::from_secs(POLYMARKET_HEARTBEAT_SECS),
+            connection_epoch,
+        ));
+        assert_eq!(handler.market_heartbeat_next, heartbeat_next);
+
+        tokio::time::advance(Duration::from_secs(POLYMARKET_HEARTBEAT_SECS / 2)).await;
+        handler
+            .try_send_subscribe_market(&["second-asset".to_string()], None)
+            .await
+            .expect("send incremental subscription");
+        wait_for_recorded_messages(&messages, 2).await;
+
+        let messages = messages.lock().clone();
+        assert_eq!(handler.market_heartbeat_next, heartbeat_next);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&messages[0]).expect("valid initial payload"),
+            json!({
+                "assets_ids": [MARKET_ASSET_ID],
+                "type": "market",
+                "initial_dump": true,
+            }),
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&messages[1]).expect("valid incremental payload"),
+            json!({
+                "assets_ids": ["second-asset"],
+                "operation": "subscribe",
+                "initial_dump": true,
+            }),
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn market_heartbeat_stays_bound_to_subscribed_connection() {
         let (url, messages) = recording_server().await;
         let client = recording_client(url).await;
@@ -806,7 +1099,7 @@ mod tests {
 
         assert!(matches!(
             handler.next().await,
-            Some(PolymarketWsMessage::Reconnected),
+            Some(PolymarketWsMessage::Reconnected { .. }),
         ));
         handler
             .client
@@ -1093,6 +1386,7 @@ mod tests {
                 }),
             );
         }
+
         assert_eq!(
             subscriptions.pending_subscribe_topics(),
             vec![MARKET_ASSET_ID]
@@ -1118,6 +1412,7 @@ mod tests {
         let PolymarketWsMessage::Market(MarketWsMessage::PriceChange(quotes)) = &messages[0] else {
             panic!("Expected first message to be a price change");
         };
+
         assert_eq!(
             quotes.market,
             "0x1111111111111111111111111111111111111111111111111111111111111111"
@@ -1138,6 +1433,7 @@ mod tests {
         else {
             panic!("Expected second message to be a last trade price");
         };
+
         assert_eq!(
             trade.market,
             "0x2222222222222222222222222222222222222222222222222222222222222222"
@@ -1163,6 +1459,7 @@ mod tests {
         else {
             panic!("Expected a last trade price");
         };
+
         assert_eq!(
             trade.market,
             "0xdd22472e552920b8438158ea7238bfadfa4f736aa4cee91a6b86c39ead110917"
@@ -1183,6 +1480,7 @@ mod tests {
     fn test_parse_user_batch(user_handler: FeedHandler) {
         let messages =
             user_handler.parse_messages(include_str!("../../test_data/ws_user_batch_msg.json"));
+
         let actual: Vec<UserWsMessage> = messages
             .into_iter()
             .map(|message| match message {
@@ -1190,10 +1488,271 @@ mod tests {
                 other => panic!("Expected user message, received {other:?}"),
             })
             .collect();
+
         let expected: Vec<UserWsMessage> =
             serde_json::from_str(include_str!("../../test_data/ws_user_batch_msg.json"))
                 .expect("user batch fixture should deserialize");
 
         assert_eq!(actual, expected);
+    }
+
+    fn cycle_asset_ids() -> Vec<String> {
+        vec![MARKET_ASSET_ID.to_string()]
+    }
+
+    fn assert_desired(handler: &FeedHandler, subscriptions: &SubscriptionState) {
+        assert!(
+            handler.market_subscription_desired(MARKET_ASSET_ID),
+            "cycle must preserve desired ownership"
+        );
+        assert!(
+            subscriptions.pending_unsubscribe_topics().is_empty(),
+            "cycle must never mark desired assets for unsubscribe"
+        );
+    }
+
+    /// Classifies client frames: `subscribe` covers both the initial
+    /// `type: market` frame and later `operation` frames.
+    fn frame_kind(frame: &str) -> &str {
+        let value: Value = serde_json::from_str(frame).expect("client frame should be JSON");
+        if value.get("operation").and_then(Value::as_str) == Some("unsubscribe") {
+            return "unsubscribe";
+        }
+
+        if value.get("operation").and_then(Value::as_str) == Some("subscribe")
+            || value.get("type").and_then(Value::as_str) == Some("market")
+        {
+            return "subscribe";
+        }
+
+        panic!("unexpected client frame: {frame}");
+    }
+
+    fn frame_assets(frame: &str) -> Vec<String> {
+        let value: Value = serde_json::from_str(frame).expect("client frame should be JSON");
+        value
+            .get("assets_ids")
+            .and_then(Value::as_array)
+            .expect("frame should carry assets_ids")
+            .iter()
+            .map(|id| {
+                id.as_str()
+                    .expect("asset id should be a string")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cycle_market_subscription_resubscribes_without_changing_desired_state() {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        let (mut handler, _raw_tx, subscriptions) = market_handler_with(client);
+        subscriptions.mark_subscribe(MARKET_ASSET_ID);
+
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+
+        let outcome = handler
+            .cycle_market_subscription(&cycle_asset_ids(), &CancellationToken::new(), &gate)
+            .await;
+        assert!(matches!(outcome, CycleMarketOutcome::Completed));
+        assert!(!gate.lock().is_closed());
+
+        wait_for_recorded_messages(&messages, 2).await;
+        let frames = messages.lock().clone();
+        assert_eq!(frame_kind(&frames[0]), "unsubscribe");
+        assert_eq!(frame_kind(&frames[1]), "subscribe");
+
+        for frame in &frames {
+            assert_eq!(frame_assets(frame), cycle_asset_ids());
+        }
+
+        assert_desired(&handler, &subscriptions);
+
+        handler
+            .client
+            .as_ref()
+            .expect("websocket client")
+            .disconnect()
+            .await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cycle_market_subscription_precancelled_sends_nothing() {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        let (mut handler, _raw_tx, subscriptions) = market_handler_with(client);
+        subscriptions.mark_subscribe(MARKET_ASSET_ID);
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let outcome = handler
+            .cycle_market_subscription(&cycle_asset_ids(), &cancel, &SnapshotGate::default())
+            .await;
+        assert!(matches!(outcome, CycleMarketOutcome::Cancelled));
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(messages.lock().is_empty());
+        assert_desired(&handler, &subscriptions);
+
+        handler
+            .client
+            .as_ref()
+            .expect("websocket client")
+            .disconnect()
+            .await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cycle_market_subscription_without_client_fails_closed(
+        mut market_handler: FeedHandler,
+    ) {
+        let subscriptions = market_handler.subscriptions.clone();
+        subscriptions.mark_subscribe(MARKET_ASSET_ID);
+        let outcome = market_handler
+            .cycle_market_subscription(
+                &cycle_asset_ids(),
+                &CancellationToken::new(),
+                &SnapshotGate::default(),
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            CycleMarketOutcome::SendFailed(SendError::Closed)
+        ));
+        assert_desired(&market_handler, &subscriptions);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cycle_market_subscription_rejects_undesired_asset() {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        let (mut handler, _raw_tx, _subscriptions) = market_handler_with(client);
+
+        let outcome = handler
+            .cycle_market_subscription(
+                &cycle_asset_ids(),
+                &CancellationToken::new(),
+                &SnapshotGate::default(),
+            )
+            .await;
+        assert!(matches!(outcome, CycleMarketOutcome::NotDesired));
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(messages.lock().is_empty());
+
+        handler
+            .client
+            .as_ref()
+            .expect("websocket client")
+            .disconnect()
+            .await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cycle_market_subscription_after_disconnect_fails_send() {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        let (mut handler, _raw_tx, subscriptions) = market_handler_with(client);
+        subscriptions.mark_subscribe(MARKET_ASSET_ID);
+
+        handler
+            .client
+            .as_ref()
+            .expect("websocket client")
+            .disconnect()
+            .await;
+
+        let outcome = handler
+            .cycle_market_subscription(
+                &cycle_asset_ids(),
+                &CancellationToken::new(),
+                &SnapshotGate::default(),
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            CycleMarketOutcome::SendFailed(SendError::Closed)
+        ));
+
+        // Leg 1 never wrote, so desired state is retained for retry/replay
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(messages.lock().is_empty());
+        assert_desired(&handler, &subscriptions);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cycle_followed_by_queued_unsubscribe_honors_the_unsubscribe() {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        let (mut handler, cmd_tx, _raw_tx, subscriptions) = market_handler_with_cmd_tx(client);
+        subscriptions.mark_subscribe(MARKET_ASSET_ID);
+
+        // Commands serialize: the cycle completes first, then the unsubscribe wins
+        let (responder, response) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(HandlerCommand::CycleMarketSubscription {
+                asset_ids: cycle_asset_ids(),
+                cancel: CancellationToken::new(),
+                responder,
+                gate: SnapshotGate::default(),
+            })
+            .expect("queue cycle command");
+
+        cmd_tx
+            .send(HandlerCommand::UnsubscribeMarket(cycle_asset_ids()))
+            .expect("queue unsubscribe command");
+
+        tokio::pin!(response);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut response => return result.expect("cycle responder open"),
+                    _ = handler.next() => {}
+                }
+            }
+        })
+        .await
+        .expect("cycle should respond");
+
+        assert!(matches!(outcome, CycleMarketOutcome::Completed));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if messages.lock().len() >= 3 {
+                    break;
+                }
+
+                tokio::select! {
+                    _ = handler.next() => {}
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("queued unsubscribe should reach the wire");
+
+        let frames = messages.lock().clone();
+        assert_eq!(frame_kind(&frames[0]), "unsubscribe");
+        assert_eq!(frame_kind(&frames[1]), "subscribe");
+        assert_eq!(frame_kind(&frames[2]), "unsubscribe");
+
+        assert!(!handler.market_subscription_desired(MARKET_ASSET_ID));
+
+        handler
+            .client
+            .as_ref()
+            .expect("websocket client")
+            .disconnect()
+            .await;
     }
 }

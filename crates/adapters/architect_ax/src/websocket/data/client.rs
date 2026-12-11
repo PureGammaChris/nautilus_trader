@@ -27,13 +27,15 @@ use std::{
 
 use ahash::AHashSet;
 use arc_swap::ArcSwap;
-use nautilus_core::{AtomicMap, consts::NAUTILUS_USER_AGENT, string::secret::SecretString};
+use nautilus_core::{AtomicMap, string::secret::SecretString};
 use nautilus_live::{
     SocketControl,
+    book::snapshot::SnapshotGate,
     task::{SharedTaskSlot, TaskJoinOutcome},
 };
 use nautilus_network::{
-    http::USER_AGENT,
+    ConnectionUrl,
+    http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     websocket::{
         InitialConnectRetryPolicy, PingHandler, ReconnectHeaders, SubscriptionState,
@@ -60,12 +62,18 @@ const AX_TOPIC_DELIMITER: char = ':';
 pub type AxWsResult<T> = Result<T, AxWsClientError>;
 
 /// Error type for the Ax WebSocket client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum AxWsClientError {
     /// Transport/connection error.
     Transport(String),
     /// Channel send error.
     ChannelError(String),
+    /// Client request error, such as a book that is no longer subscribed.
+    ClientError(String),
+    /// Operation timeout, such as a book snapshot that did not arrive.
+    OperationTimeout { timeout_ms: u64 },
+    /// Book frame that could not be converted to a snapshot.
+    InvalidSnapshot(String),
 }
 
 impl Display for AxWsClientError {
@@ -73,13 +81,18 @@ impl Display for AxWsClientError {
         match self {
             Self::Transport(msg) => write!(f, "Transport error: {msg}"),
             Self::ChannelError(msg) => write!(f, "Channel error: {msg}"),
+            Self::ClientError(msg) => write!(f, "Client error: {msg}"),
+            Self::OperationTimeout { timeout_ms } => {
+                write!(f, "Operation timed out after {timeout_ms}ms")
+            }
+            Self::InvalidSnapshot(msg) => write!(f, "Invalid book snapshot: {msg}"),
         }
     }
 }
 
 impl std::error::Error for AxWsClientError {}
 
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Debug, Default)]
 pub struct SymbolDataTypes {
     pub quotes: bool,
     pub trades: bool,
@@ -90,9 +103,8 @@ pub struct SymbolDataTypes {
 
 impl SymbolDataTypes {
     fn effective_subscription(&self) -> Option<AxMdSubscriptionSpec> {
-        let ticker = self.mark_prices || self.instrument_status;
         let book_level = self.book_level.or({
-            if self.quotes || ticker {
+            if self.quotes || self.ticker() {
                 Some(AxMarketDataLevel::Level1)
             } else {
                 None
@@ -100,11 +112,7 @@ impl SymbolDataTypes {
         });
 
         if let Some(level) = book_level {
-            return Some(AxMdSubscriptionSpec::new(
-                level,
-                Some(self.trades),
-                Some(ticker),
-            ));
+            return Some(self.book_subscription(level));
         }
 
         if self.trades {
@@ -116,6 +124,14 @@ impl SymbolDataTypes {
         }
 
         None
+    }
+
+    fn book_subscription(&self, level: AxMarketDataLevel) -> AxMdSubscriptionSpec {
+        AxMdSubscriptionSpec::new(level, Some(self.trades), Some(self.ticker()))
+    }
+
+    fn ticker(&self) -> bool {
+        self.mark_prices || self.instrument_status
     }
 
     fn is_empty(&self) -> bool {
@@ -132,7 +148,7 @@ impl SymbolDataTypes {
 /// Provides streaming market data including tickers, trades, order books, and candles.
 /// Requires Bearer token authentication obtained via the HTTP `/api/authenticate` endpoint.
 pub struct AxMdWebSocketClient {
-    url: String,
+    url: ConnectionUrl,
     heartbeat: Option<u64>,
     auth_token: Arc<Mutex<Option<SecretString>>>,
     reconnect_headers: Arc<Mutex<Option<ReconnectHeaders>>>,
@@ -147,6 +163,7 @@ pub struct AxMdWebSocketClient {
     request_id_counter: Arc<AtomicI64>,
     subscribe_lock: Arc<tokio::sync::Mutex<()>>,
     symbol_data_types: Arc<AtomicMap<String, SymbolDataTypes>>,
+    quote_epochs: Arc<AtomicMap<String, i64>>,
     status_invalidations: Arc<Mutex<AHashSet<Ustr>>>,
     transport_backend: TransportBackend,
     proxy_url: Option<SecretString>,
@@ -181,6 +198,7 @@ impl Clone for AxMdWebSocketClient {
             subscribe_lock: Arc::clone(&self.subscribe_lock),
             request_id_counter: Arc::clone(&self.request_id_counter),
             symbol_data_types: Arc::clone(&self.symbol_data_types),
+            quote_epochs: Arc::clone(&self.quote_epochs),
             status_invalidations: Arc::clone(&self.status_invalidations),
             transport_backend: self.transport_backend,
             proxy_url: self.proxy_url.clone(),
@@ -217,7 +235,7 @@ impl AxMdWebSocketClient {
         let connection_mode = Arc::new(ArcSwap::from_pointee(initial_mode));
 
         Self {
-            url,
+            url: url.into(),
             heartbeat: Some(heartbeat),
             auth_token: Arc::new(Mutex::new(Some(auth_token.into()))),
             reconnect_headers: Arc::new(Mutex::new(None)),
@@ -232,6 +250,7 @@ impl AxMdWebSocketClient {
             request_id_counter: Arc::new(AtomicI64::new(1)),
             subscribe_lock: Arc::new(tokio::sync::Mutex::new(())),
             symbol_data_types: Arc::new(AtomicMap::new()),
+            quote_epochs: Arc::new(AtomicMap::new()),
             status_invalidations: Arc::new(Mutex::new(AHashSet::new())),
             transport_backend,
             proxy_url: proxy_url.map(SecretString::from),
@@ -255,7 +274,7 @@ impl AxMdWebSocketClient {
         let connection_mode = Arc::new(ArcSwap::from_pointee(initial_mode));
 
         Self {
-            url,
+            url: url.into(),
             heartbeat: Some(heartbeat),
             auth_token: Arc::new(Mutex::new(None)),
             reconnect_headers: Arc::new(Mutex::new(None)),
@@ -270,6 +289,7 @@ impl AxMdWebSocketClient {
             request_id_counter: Arc::new(AtomicI64::new(1)),
             subscribe_lock: Arc::new(tokio::sync::Mutex::new(())),
             symbol_data_types: Arc::new(AtomicMap::new()),
+            quote_epochs: Arc::new(AtomicMap::new()),
             status_invalidations: Arc::new(Mutex::new(AHashSet::new())),
             transport_backend,
             proxy_url: proxy_url.map(SecretString::from),
@@ -287,7 +307,7 @@ impl AxMdWebSocketClient {
     /// Returns the WebSocket URL.
     #[must_use]
     pub fn url(&self) -> &str {
-        &self.url
+        self.url.expose()
     }
 
     /// Sets the authentication token for subsequent connections.
@@ -342,6 +362,10 @@ impl AxMdWebSocketClient {
     #[must_use]
     pub fn symbol_data_types(&self) -> Arc<AtomicMap<String, SymbolDataTypes>> {
         Arc::clone(&self.symbol_data_types)
+    }
+
+    pub(crate) fn quote_epoch(&self, symbol: &str) -> Option<i64> {
+        self.quote_epochs.load().get(symbol).copied()
     }
 
     /// Returns the shared set of symbols whose instrument status cache has been invalidated.
@@ -410,7 +434,7 @@ impl AxMdWebSocketClient {
         // No-op: ping responses are handled internally by the WebSocketClient
         let ping_handler: PingHandler = Arc::new(move |_payload: Vec<u8>| {});
 
-        let mut headers = vec![(USER_AGENT.to_string(), NAUTILUS_USER_AGENT.to_string())];
+        let mut headers = create_standard_nautilus_headers();
 
         let auth_token = self.auth_token.lock().clone();
 
@@ -422,7 +446,7 @@ impl AxMdWebSocketClient {
         }
 
         let config = WebSocketConfig {
-            url: self.url.clone(),
+            url: self.url.expose().to_owned(),
             headers,
             heartbeat_interval_secs: self.heartbeat,
             heartbeat_payload: None, // Ax server sends heartbeats
@@ -434,11 +458,14 @@ impl AxMdWebSocketClient {
             reconnect_max_attempts: None,
             heartbeat_timeout_secs: None,
             idle_timeout_ms: None,
+            writer_capacity: None,
             backend: self.transport_backend,
             proxy_url: self
                 .proxy_url
                 .as_ref()
                 .map(|url| url.expose_secret().to_owned()),
+            max_message_size_bytes: None,
+            max_frame_size_bytes: None,
         };
 
         let client = WebSocketClient::builder()
@@ -451,10 +478,14 @@ impl AxMdWebSocketClient {
             .connect()
             .await
             .map_err(|e| {
-                AxWsClientError::Transport(format!("Failed to connect to {}: {e}", self.url))
+                AxWsClientError::Transport(format!(
+                    "WebSocket connection failed: {}: {}",
+                    self.url.origin(),
+                    e.redacted_message()
+                ))
             })?;
 
-        self.connection_mode.store(client.connection_mode_atomic());
+        let connection_mode = client.connection_mode_atomic();
         let reconnect_handle = client.reconnect_handle();
         *self.reconnect_headers.lock() = Some(client.reconnect_headers());
 
@@ -462,9 +493,21 @@ impl AxMdWebSocketClient {
         self.out_rx = Some(Arc::new(out_rx));
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
-        *self.cmd_tx.write().await = cmd_tx.clone();
+        cmd_tx
+            .send(HandlerCommand::SetClient(client))
+            .map_err(|e| AxWsClientError::ChannelError(e.to_string()))?;
 
-        self.send_cmd(HandlerCommand::SetClient(client)).await?;
+        if !self.subscriptions.all_topics().is_empty() {
+            cmd_tx
+                .send(HandlerCommand::ReplaySubscriptions)
+                .map_err(|e| AxWsClientError::ChannelError(e.to_string()))?;
+        }
+
+        {
+            let mut command_sender = self.cmd_tx.write().await;
+            *command_sender = cmd_tx.clone();
+            self.connection_mode.store(connection_mode);
+        }
 
         let signal = Arc::clone(&self.signal);
         let subscriptions = self.subscriptions.clone();
@@ -542,6 +585,132 @@ impl AxMdWebSocketClient {
         Ok(())
     }
 
+    /// Subscribes to order book deltas for a symbol, opening `gate` once the subscription is
+    /// written.
+    ///
+    /// A stream already open with the same options is replaced so the book starts from a fresh
+    /// snapshot. Returns without subscribing when `cancel` has already fired, and stops waiting
+    /// once it fires. Cancellation skips the book write's unsent work; a write already admitted to the
+    /// network can still complete before later subscription changes.
+    pub(crate) async fn subscribe_book_deltas_gated(
+        &self,
+        symbol: Ustr,
+        level: AxMarketDataLevel,
+        cancel: CancellationToken,
+        gate: SnapshotGate,
+    ) -> AxWsResult<()> {
+        let (completion, receiver) = tokio::sync::oneshot::channel();
+
+        {
+            let _guard = self.subscribe_lock.lock().await;
+
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+
+            let current = self
+                .symbol_data_types
+                .load()
+                .get(symbol.as_str())
+                .cloned()
+                .unwrap_or_default();
+            let old_spec = current.effective_subscription();
+            let spec = current.book_subscription(level);
+            let replace = old_spec == Some(spec);
+
+            if let Some(old) = old_spec.filter(|_| !replace) {
+                log::debug!("Resubscribing {symbol}: {old:?} -> {spec:?}");
+                self.send_unsubscribe(symbol.as_str(), old).await?;
+            }
+
+            let topic = spec.topic(symbol.as_str());
+
+            if !replace {
+                self.subscriptions.mark_subscribe(&topic);
+            }
+
+            let command = HandlerCommand::WriteBook {
+                request_id: self.next_request_id(),
+                unsubscribe_request_id: replace.then(|| self.next_request_id()),
+                symbol,
+                spec,
+                cancel: cancel.clone(),
+                gate,
+                completion,
+            };
+
+            if let Err(e) = self.send_cmd(command).await {
+                if !replace {
+                    self.subscriptions.mark_unsubscribe(&topic);
+                }
+
+                return Err(e);
+            }
+
+            self.symbol_data_types.rcu(|m| {
+                m.entry(symbol.to_string()).or_default().book_level = Some(level);
+            });
+        }
+
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(()),
+            // The handler stopped after taking the command, so the subscription stays desired
+            result = receiver => result.map_err(|e| AxWsClientError::Transport(e.to_string()))?,
+        }
+    }
+
+    /// Replaces the symbol's market data subscription to request a fresh book snapshot, opening
+    /// `gate` once the subscription is written.
+    ///
+    /// Echoes the symbol's current subscription options and keeps the subscription desired for
+    /// reconnect replay.
+    pub(crate) async fn resubscribe_book_gated(
+        &self,
+        symbol: Ustr,
+        cancel: CancellationToken,
+        gate: SnapshotGate,
+    ) -> AxWsResult<()> {
+        let (completion, receiver) = tokio::sync::oneshot::channel();
+
+        {
+            // Serializes the subscription lookup with subscribe and unsubscribe changes
+            let _guard = self.subscribe_lock.lock().await;
+
+            if cancel.is_cancelled() {
+                return Err(AxWsClientError::ClientError(
+                    "Book recovery canceled".to_string(),
+                ));
+            }
+
+            let Some(spec) = self
+                .symbol_data_types
+                .load()
+                .get(symbol.as_str())
+                .and_then(|types| types.book_level.map(|level| types.book_subscription(level)))
+            else {
+                return Err(AxWsClientError::ClientError(format!(
+                    "Book deltas for {symbol} are no longer subscribed"
+                )));
+            };
+
+            self.send_cmd(HandlerCommand::WriteBook {
+                request_id: self.next_request_id(),
+                unsubscribe_request_id: Some(self.next_request_id()),
+                symbol,
+                spec,
+                cancel,
+                gate,
+                completion,
+            })
+            .await?;
+        }
+
+        receiver
+            .await
+            .map_err(|e| AxWsClientError::Transport(e.to_string()))?
+    }
+
     /// Subscribes to quote data for a symbol.
     ///
     /// Uses reference counting so the underlying AX subscription is only
@@ -566,6 +735,13 @@ impl AxMdWebSocketClient {
 
         self.update_data_subscription(symbol, old_spec, new_spec)
             .await?;
+
+        if !current.quotes {
+            let epoch = self.next_request_id();
+            self.quote_epochs.rcu(|m| {
+                m.insert(symbol.to_string(), epoch);
+            });
+        }
 
         self.symbol_data_types.rcu(|m| {
             m.entry(symbol.to_string()).or_default().quotes = true;
@@ -671,6 +847,10 @@ impl AxMdWebSocketClient {
                     m.remove(symbol);
                 }
             }
+        });
+
+        self.quote_epochs.rcu(|m| {
+            m.remove(symbol);
         });
 
         Ok(())
@@ -1108,9 +1288,71 @@ impl Drop for AxMdWebSocketClient {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
+    use nautilus_live::task::TaskGroup;
+    use nautilus_model::identifiers::InstrumentId;
+    use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
 
     use super::*;
+    use crate::{
+        book::{recovery::spawn_subscription_task, sync::BookSyncTracker},
+        websocket::data::subscription::SubscriptionOrder,
+    };
+
+    #[tokio::test]
+    async fn command_during_sender_publication_reaches_initialized_handler() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let payload: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                    let _ = received_tx.send(payload);
+                }
+            }
+        });
+
+        let url = format!("ws://{addr}");
+        let mut ws_client =
+            AxMdWebSocketClient::new(url, "startup-token", 30, TransportBackend::default(), None);
+        let observer = ws_client.clone();
+
+        let command = HandlerCommand::Subscribe {
+            request_id: 71,
+            symbol: Ustr::from("BTCUSD"),
+            spec: AxMdSubscriptionSpec::new(AxMarketDataLevel::Trades, None, None),
+        };
+
+        race_command_with_publication(
+            Arc::clone(&ws_client.cmd_tx),
+            ws_client.connect(),
+            move || command,
+            || observer.is_active(),
+        )
+        .await
+        .expect("connect failed");
+        let received = tokio::time::timeout(Duration::from_secs(2), received_rx.recv()).await;
+        ws_client.close().await.expect("disconnect failed");
+        server.abort();
+
+        let payload = received
+            .expect("startup command must reach server")
+            .unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "rid": 71,
+                "type": "subscribe",
+                "symbol": "BTCUSD",
+                "level": "TRADES"
+            })
+        );
+    }
 
     #[rstest]
     fn test_auth_token_uses_secret_string_owner() {
@@ -1141,23 +1383,22 @@ mod tests {
             None,
         );
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
+            let _dropped_tx = dropped_tx;
             started_tx.send(()).expect("started receiver");
             std::future::pending::<()>().await;
         });
-        let abort_handle = handle.abort_handle();
+
         client.task_handle.insert(handle);
         started_rx.await.expect("handler task started");
 
         drop(client);
 
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !abort_handle.is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("handler task aborted");
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+            .await
+            .expect("handler task future should be dropped")
+            .expect_err("aborted task should drop its sender");
     }
 
     #[rstest]
@@ -1327,5 +1568,239 @@ mod tests {
         assert!(client.subscriptions.all_topics().is_empty());
         assert!(client.subscriptions.pending_subscribe_topics().is_empty());
         assert!(client.subscriptions.pending_unsubscribe_topics().is_empty());
+    }
+
+    const SYMBOL: &str = "EURUSD-PERP";
+
+    // Returns a client whose handler commands the test receives, with `current` already streaming
+    async fn book_client(
+        current: SymbolDataTypes,
+    ) -> (
+        AxMdWebSocketClient,
+        tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
+    ) {
+        let client = AxMdWebSocketClient::new(
+            "ws://localhost:9999/md/ws".to_string(),
+            "test_token".to_string(),
+            30,
+            TransportBackend::default(),
+            None,
+        );
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        *client.cmd_tx.write().await = cmd_tx;
+
+        if let Some(spec) = current.effective_subscription() {
+            let topic = spec.topic(SYMBOL);
+            client.subscriptions.mark_subscribe(&topic);
+            client.subscriptions.confirm_subscribe(&topic);
+            client.symbol_data_types.insert(SYMBOL.to_string(), current);
+        }
+
+        (client, cmd_rx)
+    }
+
+    #[rstest]
+    #[case::no_stream(SymbolDataTypes::default(), None, false)]
+    #[case::quote_stream(
+        SymbolDataTypes { quotes: true, ..Default::default() },
+        Some("EURUSD-PERP:Level1:false:false"),
+        false
+    )]
+    #[case::book_stream(
+        SymbolDataTypes { book_level: Some(AxMarketDataLevel::Level2), ..Default::default() },
+        None,
+        true
+    )]
+    #[tokio::test]
+    async fn test_subscribe_book_deltas_gated_writes_book_stream(
+        #[case] current: SymbolDataTypes,
+        #[case] unsubscribed: Option<&str>,
+        #[case] replaced: bool,
+    ) {
+        let quotes = current.quotes;
+        let (client, mut cmd_rx) = book_client(current).await;
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+
+        let subscribe = client.subscribe_book_deltas_gated(
+            Ustr::from(SYMBOL),
+            AxMarketDataLevel::Level2,
+            CancellationToken::new(),
+            gate,
+        );
+
+        let handler = async {
+            let mut topics = Vec::new();
+
+            loop {
+                match cmd_rx.recv().await.expect("command queued") {
+                    HandlerCommand::Unsubscribe { topic, .. } => topics.push(topic),
+                    HandlerCommand::WriteBook {
+                        spec,
+                        unsubscribe_request_id,
+                        completion,
+                        ..
+                    } => {
+                        completion.send(Ok(())).unwrap();
+                        return (topics, spec, unsubscribe_request_id.is_some());
+                    }
+                    other => panic!("unexpected command {other:?}"),
+                }
+            }
+        };
+
+        let (result, (topics, spec, replaces)) = tokio::join!(subscribe, handler);
+        let types = client
+            .symbol_data_types
+            .load()
+            .get(SYMBOL)
+            .cloned()
+            .unwrap();
+
+        assert!(result.is_ok());
+        assert_eq!(
+            topics,
+            unsubscribed
+                .map(ToString::to_string)
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            spec,
+            AxMdSubscriptionSpec::new(AxMarketDataLevel::Level2, Some(false), Some(false))
+        );
+        assert_eq!(replaces, replaced);
+        assert_eq!(types.book_level, Some(AxMarketDataLevel::Level2));
+        assert_eq!(types.quotes, quotes);
+        assert_eq!(client.subscriptions.all_topics(), vec![spec.topic(SYMBOL)]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_book_subscription_write_failure_starts_recovery() {
+        let (client, mut cmd_rx) = book_client(SymbolDataTypes::default()).await;
+        let book_sync = BookSyncTracker::default();
+        let tasks = TaskGroup::new();
+        let instrument_id = InstrumentId::from("EURUSD-PERP.AX");
+
+        spawn_subscription_task(
+            instrument_id,
+            AxMarketDataLevel::Level2,
+            SubscriptionOrder::default().next(),
+            book_sync.clone(),
+            client.clone(),
+            Duration::from_secs(10),
+            &tasks.spawner().unwrap(),
+        );
+
+        let mut replaces = Vec::new();
+
+        for _ in 0..2 {
+            let command = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())
+                .await
+                .expect("book write queued")
+                .expect("command channel open");
+
+            let HandlerCommand::WriteBook {
+                unsubscribe_request_id,
+                completion,
+                ..
+            } = command
+            else {
+                panic!("expected a book write, was {command:?}");
+            };
+
+            replaces.push(unsubscribe_request_id.is_some());
+
+            // The initial write fails in transport, which recovery retries
+            let _ = completion.send(Err(AxWsClientError::Transport("write failed".to_string())));
+        }
+
+        let owned = book_sync.claim_recovery(instrument_id).is_none();
+        tasks.begin_shutdown();
+
+        assert_eq!(replaces, [false, true]);
+        assert!(owned, "the running recovery owns the book");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_resubscribe_book_gated_echoes_current_subscription() {
+        let current = SymbolDataTypes {
+            mark_prices: true,
+            book_level: Some(AxMarketDataLevel::Level2),
+            ..Default::default()
+        };
+
+        let (client, mut cmd_rx) = book_client(current).await;
+
+        let resubscribe = client.resubscribe_book_gated(
+            Ustr::from(SYMBOL),
+            CancellationToken::new(),
+            SnapshotGate::default(),
+        );
+
+        let handler = async {
+            match cmd_rx.recv().await.expect("command queued") {
+                HandlerCommand::WriteBook {
+                    request_id,
+                    unsubscribe_request_id,
+                    symbol,
+                    spec,
+                    completion,
+                    ..
+                } => {
+                    completion.send(Ok(())).unwrap();
+                    (request_id, unsubscribe_request_id, symbol, spec)
+                }
+                other => panic!("unexpected command {other:?}"),
+            }
+        };
+
+        let (result, (request_id, unsubscribe_request_id, symbol, spec)) =
+            tokio::join!(resubscribe, handler);
+
+        assert!(result.is_ok());
+        assert_eq!(request_id, 1);
+        assert_eq!(unsubscribe_request_id, Some(2));
+        assert_eq!(symbol, Ustr::from(SYMBOL));
+        assert_eq!(
+            spec,
+            AxMdSubscriptionSpec::new(AxMarketDataLevel::Level2, Some(false), Some(true))
+        );
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::not_subscribed(
+        SymbolDataTypes { quotes: true, ..Default::default() },
+        false,
+        "Client error: Book deltas for EURUSD-PERP are no longer subscribed"
+    )]
+    #[case::cancelled(
+        SymbolDataTypes { book_level: Some(AxMarketDataLevel::Level2), ..Default::default() },
+        true,
+        "Client error: Book recovery canceled"
+    )]
+    #[tokio::test]
+    async fn test_resubscribe_book_gated_refuses_without_write(
+        #[case] current: SymbolDataTypes,
+        #[case] cancelled: bool,
+        #[case] expected: &str,
+    ) {
+        let (client, mut cmd_rx) = book_client(current).await;
+        let cancel = CancellationToken::new();
+
+        if cancelled {
+            cancel.cancel();
+        }
+
+        let error = client
+            .resubscribe_book_gated(Ustr::from(SYMBOL), cancel, SnapshotGate::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), expected);
+        assert!(cmd_rx.try_recv().is_err());
     }
 }

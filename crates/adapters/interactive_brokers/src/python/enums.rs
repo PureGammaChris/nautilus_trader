@@ -11,22 +11,19 @@
 
 use pyo3::prelude::*;
 
-use crate::{
-    common::enums::{
-        IbAction, IbArticleType, IbAuctionStrategy, IbAuctionType, IbBondIdentifierKind,
-        IbBuilderTimeInForce, IbComboLegOpenClose, IbConditionConjunction, IbConditionKind,
-        IbExerciseAction, IbFundAssetType, IbFundDistributionPolicyIndicator, IbHistoricalBarSize,
-        IbHistoricalTickType, IbHistoricalWhatToShow, IbLegAction, IbLiquidity, IbOcaType,
-        IbOptionRight, IbOrderOpenClose, IbOrderOrigin, IbOrderStatus, IbOrderType,
-        IbRealtimeBarSize, IbRealtimeWhatToShow, IbReferencePriceType, IbRiskAversion, IbRule80A,
-        IbSecurityType, IbShortSaleSlot, IbTickType, IbTimeInForce, IbTradingHours,
-        IbTriggerMethod, IbTwapStrategyType, IbVolatilityType,
-    },
-    error::{ErrorCategory, InteractiveBrokersErrorKind},
+use crate::common::enums::{
+    IbAction, IbArticleType, IbAuctionStrategy, IbAuctionType, IbBondIdentifierKind,
+    IbBuilderTimeInForce, IbComboLegOpenClose, IbConditionConjunction, IbConditionKind,
+    IbExerciseAction, IbFundAssetType, IbFundDistributionPolicyIndicator, IbHistoricalBarSize,
+    IbHistoricalTickType, IbHistoricalWhatToShow, IbLegAction, IbLiquidity, IbOcaType,
+    IbOptionRight, IbOrderOpenClose, IbOrderOrigin, IbOrderStatus, IbOrderType, IbRealtimeBarSize,
+    IbRealtimeWhatToShow, IbReferencePriceType, IbRiskAversion, IbRule80A, IbSecurityType,
+    IbShortSaleSlot, IbTickType, IbTimeInForce, IbTradingHours, IbTriggerMethod,
+    IbTwapStrategyType, IbVolatilityType,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbAction {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> String {
@@ -34,8 +31,8 @@ impl IbAction {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbOrderStatus {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> String {
@@ -43,8 +40,8 @@ impl IbOrderStatus {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbOrderType {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> &'static str {
@@ -52,8 +49,8 @@ impl IbOrderType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbTimeInForce {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> String {
@@ -61,8 +58,8 @@ impl IbTimeInForce {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbBuilderTimeInForce {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> &'static str {
@@ -70,8 +67,8 @@ impl IbBuilderTimeInForce {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbSecurityType {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> &'static str {
@@ -79,8 +76,8 @@ impl IbSecurityType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbOptionRight {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> &'static str {
@@ -88,8 +85,8 @@ impl IbOptionRight {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbHistoricalTickType {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> &'static str {
@@ -97,8 +94,8 @@ impl IbHistoricalTickType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbTradingHours {
     #[pyo3(name = "use_rth")]
     fn py_use_rth(&self) -> bool {
@@ -106,8 +103,8 @@ impl IbTradingHours {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbHistoricalBarSize {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> String {
@@ -115,8 +112,8 @@ impl IbHistoricalBarSize {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbHistoricalWhatToShow {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> &'static str {
@@ -124,8 +121,8 @@ impl IbHistoricalWhatToShow {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbRealtimeBarSize {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> String {
@@ -133,8 +130,8 @@ impl IbRealtimeBarSize {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbRealtimeWhatToShow {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> &'static str {
@@ -142,8 +139,8 @@ impl IbRealtimeWhatToShow {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbConditionKind {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> &'static str {
@@ -151,8 +148,8 @@ impl IbConditionKind {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbConditionConjunction {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> &'static str {
@@ -165,8 +162,8 @@ impl IbConditionConjunction {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbComboLegOpenClose {
     #[pyo3(name = "as_i32")]
     fn py_as_i32(&self) -> i32 {
@@ -174,8 +171,8 @@ impl IbComboLegOpenClose {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbTriggerMethod {
     #[pyo3(name = "as_i32")]
     fn py_as_i32(&self) -> i32 {
@@ -183,8 +180,8 @@ impl IbTriggerMethod {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbOcaType {
     #[pyo3(name = "as_i32")]
     fn py_as_i32(&self) -> i32 {
@@ -192,8 +189,8 @@ impl IbOcaType {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IbLiquidity {
     #[pyo3(name = "as_i32")]
     fn py_as_i32(&self) -> i32 {
@@ -203,8 +200,8 @@ impl IbLiquidity {
 
 macro_rules! py_i32_enum {
     ($ty:ty) => {
-        #[pymethods]
         #[pyo3_stub_gen::derive::gen_stub_pymethods]
+        #[pymethods]
         impl $ty {
             #[pyo3(name = "as_i32")]
             fn py_as_i32(&self) -> i32 {
@@ -216,25 +213,12 @@ macro_rules! py_i32_enum {
 
 macro_rules! py_str_enum {
     ($ty:ty) => {
-        #[pymethods]
         #[pyo3_stub_gen::derive::gen_stub_pymethods]
+        #[pymethods]
         impl $ty {
             #[pyo3(name = "as_str")]
             fn py_as_str(&self) -> String {
                 self.to_string()
-            }
-        }
-    };
-}
-
-macro_rules! py_marker_enum {
-    ($ty:ty) => {
-        #[pymethods]
-        #[pyo3_stub_gen::derive::gen_stub_pymethods]
-        impl $ty {
-            #[pyo3(name = "as_str")]
-            fn py_as_str(&self) -> String {
-                format!("{self:?}")
             }
         }
     };
@@ -259,6 +243,3 @@ py_str_enum!(IbLegAction);
 py_str_enum!(IbFundDistributionPolicyIndicator);
 py_str_enum!(IbFundAssetType);
 py_str_enum!(IbBondIdentifierKind);
-
-py_marker_enum!(ErrorCategory);
-py_marker_enum!(InteractiveBrokersErrorKind);

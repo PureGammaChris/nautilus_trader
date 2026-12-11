@@ -26,8 +26,8 @@ use crate::{
     types::{Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl FillReport {
     /// Represents a fill report of a single order execution.
     #[new]
@@ -82,6 +82,7 @@ impl FillReport {
             ts_init.into(),
             report_id,
         );
+
         report.avg_px = avg_px;
         report
     }
@@ -196,7 +197,7 @@ impl FillReport {
     ///
     /// # Errors
     ///
-    /// Returns a Python exception if conversion from dict fails.
+    /// Returns an error if conversion from dict fails.
     #[staticmethod]
     #[pyo3(name = "from_dict")]
     pub fn py_from_dict(py: Python<'_>, values: Py<PyDict>) -> PyResult<Self> {
@@ -207,7 +208,7 @@ impl FillReport {
     ///
     /// # Errors
     ///
-    /// Returns a Python exception if conversion to dict fails.
+    /// Returns an error if conversion to dict fails.
     #[pyo3(name = "to_dict")]
     pub fn py_to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = PyDict::new(py);
@@ -225,10 +226,10 @@ impl FillReport {
             Some(avg_px) => dict.set_item("avg_px", avg_px)?,
             None => dict.set_item("avg_px", py.None())?,
         }
+
         dict.set_item("report_id", self.report_id.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
-
         match &self.client_order_id {
             Some(id) => dict.set_item("client_order_id", id.to_string())?,
             None => dict.set_item("client_order_id", py.None())?,

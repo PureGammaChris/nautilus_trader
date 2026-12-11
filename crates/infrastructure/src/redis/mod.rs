@@ -21,7 +21,11 @@ pub mod queries;
 
 mod stream_fields;
 
-use std::{fmt::Write as _, time::Duration};
+use std::{
+    fmt::Write as _,
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 
 use nautilus_common::{logging::log_task_awaiting, msgbus::MessageBusConfig};
 use nautilus_core::{UUID4, string::semver::SemVer};
@@ -34,6 +38,8 @@ const REDIS_INDEX_PATTERN: &str = ":index:";
 const REDIS_XTRIM: &str = "XTRIM";
 const REDIS_MINID: &str = "MINID";
 const REDIS_FLUSHDB: &str = "FLUSHDB";
+
+const ORDER_ACTIVATIONS: &str = "order_activations";
 
 /// Extracts the index key from a full Redis key.
 ///
@@ -51,21 +57,47 @@ pub(crate) fn get_index_key(key: &str) -> anyhow::Result<&str> {
     anyhow::bail!("Invalid index key format: {key}")
 }
 
-async fn await_handle(handle: Option<tokio::task::JoinHandle<()>>, task_name: &str) {
-    if let Some(handle) = handle {
-        log_task_awaiting(task_name);
+async fn await_handle(
+    handle: &mut Option<tokio::task::JoinHandle<()>>,
+    task_name: &str,
+    progress: Option<&Mutex<tokio::time::Instant>>,
+) {
+    let Some(task) = handle.as_mut() else {
+        return;
+    };
 
-        let timeout = Duration::from_secs(2);
-        match tokio::time::timeout(timeout, handle).await {
-            Ok(result) => {
-                if let Err(e) = result {
-                    log::error!("Error awaiting task '{task_name}': {e:?}");
-                }
+    log_task_awaiting(task_name);
+
+    let timeout = Duration::from_secs(2);
+    let start = tokio::time::Instant::now();
+    let deadline = || {
+        progress.map_or(start, |last_write| {
+            *last_write.lock().unwrap_or_else(PoisonError::into_inner)
+        }) + timeout
+    };
+
+    let mut expires_at = deadline();
+    loop {
+        if let Ok(result) = tokio::time::timeout_at(expires_at, &mut *task).await {
+            if let Err(e) = result
+                && !e.is_cancelled()
+            {
+                log::error!("Error awaiting task '{task_name}': {e:?}");
             }
-            Err(_) => {
-                log::warn!("Timeout {timeout:?} awaiting task '{task_name}'");
-            }
+
+            *handle = None;
+            return;
         }
+
+        let next = deadline();
+        if next == expires_at {
+            // Keep the handle so a later close can join after cancellation
+            task.abort();
+            log::warn!("Aborting task '{task_name}' after {timeout:?} shutdown timeout");
+            return;
+        }
+
+        expires_at = next;
     }
 }
 
@@ -85,7 +117,7 @@ pub trait RedisConnectionConfig {
 }
 
 /// Parses a Redis connection URL from the given Redis config, returning the
-/// full URL and a redacted version with the password obfuscated.
+/// full URL and a redacted version with the password replaced by `***`.
 ///
 /// Authentication matrix handled:
 /// ┌───────────┬───────────┬────────────────────────────┐
@@ -107,27 +139,15 @@ pub fn get_redis_url(config: &impl RedisConnectionConfig) -> (String, String) {
     let password = config.password().unwrap_or_default();
     let ssl = config.ssl();
 
-    // Redact the password for logging/metrics: keep the first & last two chars.
-    let redact_pw = |pw: &str| {
-        if pw.len() > 4 {
-            format!("{}...{}", &pw[..2], &pw[pw.len() - 2..])
-        } else {
-            pw.to_owned()
-        }
-    };
-
     // Build the `userinfo@` portion for both the real and redacted URLs.
     let (auth, auth_redacted) = match (username.is_empty(), password.is_empty()) {
         // user:pass@
         (false, false) => (
             format!("{username}:{password}@"),
-            format!("{username}:{}@", redact_pw(password)),
+            format!("{username}:***@"),
         ),
         // :pass@
-        (true, false) => (
-            format!(":{password}@"),
-            format!(":{}@", redact_pw(password)),
-        ),
+        (true, false) => (format!(":{password}@"), ":***@".to_string()),
         // username but no password ⇒  configuration error
         (false, true) => panic!(
             "Redis config error: username supplied without password. \
@@ -282,12 +302,12 @@ mod tests {
         let config_json = json!({
             "host": "example.com",
             "port": 6380,
-            "password": "secretpw",   // >4 chars ⇒ will be redacted
+            "password": "secretpw",
         });
         let config: RedisCacheConfig = serde_json::from_value(config_json).unwrap();
         let (url, redacted_url) = get_redis_url(&config);
         assert_eq!(url, "redis://:secretpw@example.com:6380");
-        assert_eq!(redacted_url, "redis://:se...pw@example.com:6380");
+        assert_eq!(redacted_url, "redis://:***@example.com:6380");
     }
 
     #[rstest]
@@ -302,7 +322,7 @@ mod tests {
         let config: RedisCacheConfig = serde_json::from_value(config_json).unwrap();
         let (url, redacted_url) = get_redis_url(&config);
         assert_eq!(url, "rediss://user:pass@example.com:6380");
-        assert_eq!(redacted_url, "rediss://user:pass@example.com:6380");
+        assert_eq!(redacted_url, "rediss://user:***@example.com:6380");
     }
 
     #[rstest]
@@ -317,7 +337,7 @@ mod tests {
         let config: RedisCacheConfig = serde_json::from_value(config_json).unwrap();
         let (url, redacted_url) = get_redis_url(&config);
         assert_eq!(url, "redis://username:password@example.com:6380");
-        assert_eq!(redacted_url, "redis://username:pa...rd@example.com:6380");
+        assert_eq!(redacted_url, "redis://username:***@example.com:6380");
     }
 
     #[rstest]
@@ -345,7 +365,33 @@ mod tests {
         let config: RedisCacheConfig = serde_json::from_value(config_json).unwrap();
         let (url, redacted_url) = get_redis_url(&config);
         assert_eq!(url, "redis://username:password@example.com:6380");
-        assert_eq!(redacted_url, "redis://username:pa...rd@example.com:6380");
+        assert_eq!(redacted_url, "redis://username:***@example.com:6380");
+    }
+
+    #[rstest]
+    fn test_get_redis_url_redacts_whole_password(
+        #[values("a", "ab", "abc", "abcd", "abcde", "pä", "pässwort", "größe")] password: &str,
+        #[values(None, Some("user"))] username: Option<&str>,
+    ) {
+        let config_json = json!({
+            "host": "example.com",
+            "port": 6380,
+            "username": username,
+            "password": password,
+        });
+        let config: RedisCacheConfig = serde_json::from_value(config_json).unwrap();
+        let username = username.unwrap_or_default();
+
+        let (url, redacted_url) = get_redis_url(&config);
+
+        assert_eq!(
+            url,
+            format!("redis://{username}:{password}@example.com:6380")
+        );
+        assert_eq!(
+            redacted_url,
+            format!("redis://{username}:***@example.com:6380")
+        );
     }
 
     #[rstest]

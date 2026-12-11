@@ -37,22 +37,29 @@ use nautilus_backtest::{
 };
 use nautilus_common::{
     cache::Cache,
-    clock::TestClock,
-    messages::execution::{ModifyOrder, SubmitOrder, SubmitOrderList, TradingCommand},
+    clock::VirtualClock,
+    messages::execution::{CancelOrder, ModifyOrder, SubmitOrder, SubmitOrderList, TradingCommand},
     msgbus::{
-        self, MessagingSwitchboard,
+        self, MessagingSwitchboard, ShareableMessageHandler,
         stubs::{
             TypedIntoMessageSavingHandler, get_any_saving_handler,
             get_typed_into_message_saving_handler, get_typed_message_saving_handler,
         },
-        typed_handler::TypedHandler,
+        typed_handler::{TypedHandler, TypedIntoHandler},
     },
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos, datetime::get_timezone};
-use nautilus_execution::models::{
-    fee::{FeeModelAny, MakerTakerFeeModel},
-    latency::{LatencyModelHandle, StaticLatencyModel},
+#[cfg(feature = "defi")]
+use nautilus_execution::order_manager::{OrderManagerAction, manager::OrderManager};
+use nautilus_execution::{
+    engine::ExecutionEngine,
+    models::{
+        fee::{FeeModelAny, MakerTakerFeeModel},
+        latency::{LatencyModelHandle, StaticLatencyModel},
+    },
 };
+#[cfg(feature = "defi")]
+use nautilus_model::enums::CurrencyType;
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
     data::{
@@ -68,28 +75,36 @@ use nautilus_model::{
         AccountState, FundingSettlement, OrderEventAny, OrderFilled, PositionEvent,
         order::spec::OrderPendingUpdateSpec,
     },
+    fees::MakerTakerFeeRates,
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, Symbol,
-        TradeId, TraderId, Venue,
+        TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{
         CryptoOption, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny, OptionContract,
         stubs::{
-            audusd_sim, cfd_gold, crypto_perpetual_ethusdt, futures_contract_es, gbpusd_sim,
-            xbtusd_bitmex,
+            audusd_sim, btcusd_bybit, cfd_gold, crypto_perpetual_ethusdt, default_fx_ccy,
+            futures_contract_es, gbpusd_sim,
         },
     },
     orders::{Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
     stubs::TestDefault,
     types::{
-        AccountBalance, Currency, MarginBalance, Money, Price, Quantity, money::MONEY_RAW_MAX,
+        AccountBalance, Currency, MarginBalance, Money, Price, Quantity,
+        money::{MONEY_RAW_MAX, MoneyRaw},
+        price::PRICE_UNDEF,
     },
+};
+#[cfg(feature = "defi")]
+use nautilus_model::{
+    instruments::stubs::currency_pair_btcusdt, orders::stubs::OrderFilledTestBuilder,
 };
 use nautilus_testkit::cache::TestCacheDatabaseControl;
 use parking_lot::Mutex;
 use rstest::rstest;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal_macros::dec;
 use ustr::Ustr;
 
 fn get_exchange(
@@ -109,7 +124,7 @@ fn get_exchange_with_oms(
     cache: Option<Rc<RefCell<Cache>>>,
 ) -> Rc<RefCell<SimulatedExchange>> {
     let cache = cache.unwrap_or(Rc::new(RefCell::new(Cache::default())));
-    let clock = Rc::new(RefCell::new(TestClock::new()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let config = SimulatedVenueConfig::builder()
         .venue(venue)
         .oms_type(oms_type)
@@ -117,7 +132,7 @@ fn get_exchange_with_oms(
         .book_type(book_type)
         .starting_balances(vec![Money::new(1000.0, Currency::USD())])
         .default_leverage(Decimal::ONE)
-        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel).into())
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
         .build()
         .unwrap();
     let exchange = Rc::new(RefCell::new(
@@ -125,7 +140,7 @@ fn get_exchange_with_oms(
     ));
     SimulatedExchange::register_spread_quote_endpoint(&exchange);
 
-    let clock = TestClock::new();
+    let clock = VirtualClock::new();
     let execution_client = BacktestExecutionClient::new(
         TraderId::test_default(),
         AccountId::test_default(),
@@ -305,7 +320,7 @@ fn test_liquidation_closes_all_breached_currencies_in_one_pass(
         "200.00000",
     );
     let cache = Rc::new(RefCell::new(raw_cache));
-    let clock = Rc::new(RefCell::new(TestClock::new()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let config = SimulatedVenueConfig::builder()
         .venue(Venue::new("SIM"))
         .oms_type(OmsType::Netting)
@@ -319,7 +334,7 @@ fn test_liquidation_closes_all_breached_currencies_in_one_pass(
         )
         .default_leverage(Decimal::ONE)
         .liquidation_enabled(true)
-        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel).into())
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
         .build()
         .unwrap();
     let exchange = Rc::new(RefCell::new(
@@ -330,7 +345,7 @@ fn test_liquidation_closes_all_breached_currencies_in_one_pass(
         AccountId::from("SIM-001"),
         &exchange,
         cache.clone(),
-        clock,
+        clock.clone(),
         None,
         None,
     );
@@ -370,9 +385,57 @@ fn test_liquidation_closes_all_breached_currencies_in_one_pass(
         }
     }
 
+    let parent_id = ClientOrderId::from("OTO-LIQUIDATION-PARENT");
+    let child_id = ClientOrderId::from("OTO-LIQUIDATION-CHILD");
+    let parent = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(audusd.id())
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1"))
+        .price(Price::from("0.90000"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![child_id])
+        .build();
+    let child = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(usdjpy.id())
+        .client_order_id(child_id)
+        .parent_order_id(parent_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("1"))
+        .price(Price::from("300.00000"))
+        .build();
+
+    for order in [&parent, &child] {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .update_order(&TestOrderEventStubs::submitted(
+                order,
+                AccountId::from("SIM-001"),
+            ))
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .send(TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                order,
+                TraderId::test_default(),
+                None,
+                None,
+                UUID4::new(),
+                2.into(),
+            )));
+    }
+
+    exchange.borrow_mut().process(2.into());
+
+    let _ = clock.borrow_mut().advance_time(UnixNanos::from(3), true);
     exchange
         .borrow_mut()
-        .process_liquidations(UnixNanos::from(3));
+        .process_liquidations(UnixNanos::from(3))
+        .unwrap();
 
     let mut liquidated = saving_handler
         .get_messages()
@@ -390,6 +453,402 @@ fn test_liquidation_closes_all_breached_currencies_in_one_pass(
     let mut expected = vec![audusd.id(), usdjpy.id()];
     expected.sort_unstable();
     assert_eq!(liquidated, expected);
+
+    let canceled: Vec<_> = saving_handler
+        .get_messages()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Canceled(cancel) if cancel.client_order_id == child_id => {
+                Some((cancel.instrument_id, cancel.ts_event))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(canceled, vec![(usdjpy.id(), UnixNanos::from(3))]);
+}
+
+#[rstest]
+#[case::quote(None, Some("0.99000"), None, None, true)]
+#[case::trade(None, None, Some("0.99000"), None, true)]
+#[case::bar(None, None, None, Some("0.99000"), true)]
+#[case::mark_over_quote(Some("0.99000"), Some("1.00000"), None, None, true)]
+#[case::mark_over_quote_no_breach(Some("1.00000"), Some("0.99000"), None, None, false)]
+#[case::mark_over_trade_no_breach(Some("1.00000"), None, Some("0.99000"), None, false)]
+#[case::quote_over_trade_no_breach(None, Some("1.00000"), Some("0.99000"), None, false)]
+#[case::trade_over_bar_no_breach(None, None, Some("1.00000"), Some("0.99000"), false)]
+fn test_liquidation_values_positions_with_price_fallback(
+    audusd_sim: CurrencyPair,
+    #[case] mark: Option<&str>,
+    #[case] quote: Option<&str>,
+    #[case] trade: Option<&str>,
+    #[case] bar_close: Option<&str>,
+    #[case] expected_liquidation: bool,
+) {
+    let audusd = InstrumentAny::CurrencyPair(audusd_sim);
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let (exchange, cache) = liquidation_fallback_exchange(&audusd, OrderSide::Buy, &clock);
+    let ts = UnixNanos::from(2);
+
+    if let Some(price) = bar_close {
+        let price = Price::from(price);
+        let bar = Bar::new(
+            BarType::from("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL"),
+            price,
+            price,
+            price,
+            price,
+            Quantity::from("1000000"),
+            ts,
+            ts,
+        );
+        cache.borrow_mut().add_bar(bar).unwrap();
+        exchange.borrow_mut().process_bar(bar).unwrap();
+    }
+
+    if let Some(price) = trade {
+        let trade = TradeTick::new(
+            audusd.id(),
+            Price::from(price),
+            Quantity::from("1000000"),
+            AggressorSide::Sell,
+            TradeId::from("T-FALLBACK-1"),
+            ts,
+            ts,
+        );
+        cache.borrow_mut().add_trade(trade).unwrap();
+        exchange.borrow_mut().process_trade_tick(&trade).unwrap();
+    }
+
+    if let Some(price) = quote {
+        add_fx_quote(&exchange, &cache, audusd.id(), price, price);
+    }
+
+    if let Some(price) = mark {
+        let mark = MarkPriceUpdate::new(audusd.id(), Price::from(price), ts, ts);
+        cache.borrow_mut().add_mark_price(mark).unwrap();
+        exchange.borrow_mut().process_mark_price(&mark).unwrap();
+    }
+
+    let liquidated = run_liquidation_check(&exchange, &clock, UnixNanos::from(3));
+    assert_eq!(liquidated, expected_liquidation);
+}
+
+// Bars are (bar type, close or `None` for `PRICE_UNDEF`, `ts_event` secs, `ts_init` secs)
+#[rstest]
+#[case::equal_close_bid_values_long(
+    OrderSide::Buy,
+    &[
+        ("AUD/USD.SIM-1-MINUTE-BID-EXTERNAL", Some("0.99000"), 60, 60),
+        ("AUD/USD.SIM-1-MINUTE-ASK-EXTERNAL", Some("1.00000"), 60, 60),
+    ],
+    true,
+)]
+#[case::equal_close_ask_values_short(
+    OrderSide::Sell,
+    &[
+        ("AUD/USD.SIM-1-MINUTE-BID-EXTERNAL", Some("1.00000"), 60, 60),
+        ("AUD/USD.SIM-1-MINUTE-ASK-EXTERNAL", Some("1.01000"), 60, 60),
+    ],
+    true,
+)]
+#[case::open_stamped_latest_close(
+    OrderSide::Buy,
+    &[
+        ("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL", Some("1.00000"), 3480, 3540),
+        ("AUD/USD.SIM-1-HOUR-LAST-EXTERNAL", Some("0.99000"), 0, 3600),
+    ],
+    true,
+)]
+#[case::open_stamped_latest_close_no_breach(
+    OrderSide::Buy,
+    &[
+        ("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL", Some("0.99000"), 3480, 3540),
+        ("AUD/USD.SIM-1-HOUR-LAST-EXTERNAL", Some("1.00000"), 0, 3600),
+    ],
+    false,
+)]
+#[case::undefined_close_skipped(
+    OrderSide::Buy,
+    &[
+        ("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL", Some("0.99000"), 60, 60),
+        ("AUD/USD.SIM-1-SECOND-LAST-EXTERNAL", None, 61, 61),
+    ],
+    true,
+)]
+fn test_liquidation_bar_fallback_selection(
+    audusd_sim: CurrencyPair,
+    #[case] side: OrderSide,
+    #[case] bars: &[(&str, Option<&str>, u64, u64)],
+    #[case] expected_liquidation: bool,
+) {
+    let audusd = InstrumentAny::CurrencyPair(audusd_sim);
+    let secs = |secs: u64| UnixNanos::from(secs * 1_000_000_000);
+    let ts_now = bars.iter().map(|bar| secs(bar.3)).max().unwrap();
+
+    // Each cache seeds its bar type map differently, so rebuild to cover both iteration orders
+    for _ in 0..32 {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let (exchange, cache) = liquidation_fallback_exchange(&audusd, side, &clock);
+
+        for &(bar_type, close, ts_event, ts_init) in bars {
+            let close = close.map_or_else(|| Price::from_raw(PRICE_UNDEF, 0), Price::from);
+            let bar = Bar::new(
+                BarType::from(bar_type),
+                close,
+                close,
+                close,
+                close,
+                Quantity::from("1000000"),
+                secs(ts_event),
+                secs(ts_init),
+            );
+            cache.borrow_mut().add_bar(bar).unwrap();
+            exchange.borrow_mut().process_bar(bar).unwrap();
+        }
+
+        let liquidated = run_liquidation_check(&exchange, &clock, ts_now);
+        assert_eq!(liquidated, expected_liquidation);
+    }
+}
+
+#[rstest]
+fn test_liquidation_bar_fallback_refreshes_between_checks(audusd_sim: CurrencyPair) {
+    let audusd = InstrumentAny::CurrencyPair(audusd_sim);
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let (exchange, cache) = liquidation_fallback_exchange(&audusd, OrderSide::Buy, &clock);
+    let mut actual = Vec::new();
+
+    for (bar_type, value, ts) in [
+        ("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL", "1.00000", 2),
+        ("AUD/USD.SIM-1-SECOND-LAST-INTERNAL", "0.99000", 3),
+    ] {
+        let close = Price::from(value);
+        let ts = UnixNanos::from(ts);
+
+        let bar = Bar::new(
+            BarType::from(bar_type),
+            close,
+            close,
+            close,
+            close,
+            Quantity::from("1000000"),
+            ts,
+            ts,
+        );
+        cache.borrow_mut().add_bar(bar).unwrap();
+        exchange.borrow_mut().process_bar(bar).unwrap();
+        actual.push(run_liquidation_check(&exchange, &clock, ts));
+    }
+
+    assert_eq!(actual, vec![false, true]);
+}
+
+#[rstest]
+#[case(-1, true)]
+#[case(0, true)]
+#[case(1, false)]
+fn test_liquidation_at_fixed_point_threshold(
+    audusd_sim: CurrencyPair,
+    #[case] equity_offset: i8,
+    #[case] liquidated: bool,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let (exchange, cache) = liquidation_fallback_exchange(&instrument, OrderSide::Buy, &clock);
+    let currency = Currency::USD();
+    let maintenance = Money::from_mantissa_exponent(1_000_000_000, 0, currency);
+    let total = Money::from_raw(maintenance.raw() + MoneyRaw::from(equity_offset), currency);
+    let balance = AccountBalance::new(total, Money::zero(currency), total);
+
+    let Some(AccountAny::Margin(mut account)) = cache
+        .borrow()
+        .account_for_venue_owned(&instrument.id().venue)
+    else {
+        panic!("expected margin account");
+    };
+
+    account.base.balances.insert(currency, balance);
+    account.update_margin(MarginBalance::new(
+        Money::zero(currency),
+        maintenance,
+        Some(instrument.id()),
+    ));
+    cache
+        .borrow_mut()
+        .update_account_owned(AccountAny::Margin(account))
+        .unwrap();
+    add_fx_quote(&exchange, &cache, instrument.id(), "1.00000", "1.00010");
+
+    let actual = run_liquidation_check(&exchange, &clock, UnixNanos::from(3));
+
+    assert_eq!(actual, liquidated);
+}
+
+#[cfg(feature = "defi")]
+#[rstest]
+#[case(16, true)]
+#[case(17, false)]
+#[case(18, false)]
+fn test_liquidation_checks_money_precision(
+    mut audusd_sim: CurrencyPair,
+    #[case] precision: u8,
+    #[case] supported: bool,
+    #[values("balance", "maintenance margin", "unrealized PnL")] field: &str,
+) {
+    let usd = Currency::USD();
+    let currency = Currency::new("USD", precision, 840, "US Dollar", CurrencyType::Fiat);
+    if field == "unrealized PnL" {
+        audusd_sim.quote_currency = currency;
+    }
+
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let (exchange, cache) = liquidation_fallback_exchange(&instrument, OrderSide::Buy, &clock);
+    let account = cache.borrow().account_for_venue_owned(&Venue::from("SIM"));
+
+    let Some(AccountAny::Margin(mut account)) = account else {
+        panic!("expected margin account");
+    };
+
+    let source = match field {
+        "balance" => {
+            let total = Money::from_decimal(1000.into(), currency).unwrap();
+            let balance = AccountBalance::new(total, Money::zero(currency), total);
+            account.base.balances.insert(usd, balance);
+            "balance for SIM-001 (USD)".to_string()
+        }
+        "maintenance margin" => {
+            // The margin's currency and the maintenance amount share a code, with distinct scales
+            account
+                .margins
+                .get_mut(&instrument.id())
+                .unwrap()
+                .maintenance = Money::from_decimal(10.into(), currency).unwrap();
+            format!("maintenance margin for {} (USD)", instrument.id())
+        }
+        "unrealized PnL" => {
+            format!(
+                "value for P-T-LIQUIDATION-FALLBACK ({}, USD)",
+                instrument.id()
+            )
+        }
+        _ => unreachable!(),
+    };
+
+    cache
+        .borrow_mut()
+        .update_account_owned(AccountAny::Margin(account))
+        .unwrap();
+    add_fx_quote(&exchange, &cache, instrument.id(), "0.99000", "0.99010");
+    let saver = register_order_event_saving_handler();
+    let ts = UnixNanos::from(3);
+    let _ = clock.borrow_mut().advance_time(ts, true);
+
+    let result = exchange.borrow_mut().process_liquidations(ts);
+    if supported {
+        result.unwrap();
+        assert_eq!(saver.get_messages().iter().filter(|event| matches!(event, OrderEventAny::Filled(fill) if fill.client_order_id.as_str().starts_with("LIQUIDATION-"))).count(), 1);
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "Cannot check liquidation {source}: Fixed-point precision {precision} exceeds maximum float precision 16"
+            ),
+        );
+        assert!(saver.get_messages().is_empty());
+    }
+}
+
+// Opens 100,000 AUD/USD at 1.00000 on `side` against 1,000 USD and 10 USD maintenance margin,
+// so the account is safe at 1.00000 and a 0.01000 adverse move takes equity to zero.
+fn liquidation_fallback_exchange(
+    audusd: &InstrumentAny,
+    side: OrderSide,
+    clock: &Rc<RefCell<VirtualClock>>,
+) -> (Rc<RefCell<SimulatedExchange>>, Rc<RefCell<Cache>>) {
+    let usd = Currency::USD();
+    let balance = AccountBalance::new(
+        Money::new(1_000.0, usd),
+        Money::zero(usd),
+        Money::new(1_000.0, usd),
+    );
+    let account = MarginAccount::new(
+        AccountState::new(
+            AccountId::from("SIM-001"),
+            AccountType::Margin,
+            vec![balance],
+            vec![MarginBalance::new(
+                Money::new(10.0, usd),
+                Money::new(10.0, usd),
+                Some(audusd.id()),
+            )],
+            false,
+            UUID4::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        ),
+        false,
+    );
+    let mut raw_cache = Cache::default();
+    raw_cache.add_account(AccountAny::Margin(account)).unwrap();
+    add_fx_position_with_side(
+        &mut raw_cache,
+        audusd,
+        "T-LIQUIDATION-FALLBACK",
+        side,
+        "100000",
+        "1.00000",
+    );
+    let cache = Rc::new(RefCell::new(raw_cache));
+    let config = SimulatedVenueConfig::builder()
+        .venue(Venue::new("SIM"))
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![balance.total])
+        .default_leverage(Decimal::ONE)
+        .liquidation_enabled(true)
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .build()
+        .unwrap();
+    let exchange = Rc::new(RefCell::new(
+        SimulatedExchange::new(config, cache.clone(), clock.clone()).unwrap(),
+    ));
+    let client = BacktestExecutionClient::new(
+        TraderId::test_default(),
+        AccountId::from("SIM-001"),
+        &exchange,
+        cache.clone(),
+        clock.clone(),
+        None,
+        None,
+    );
+    exchange.borrow_mut().register_client(Rc::new(client));
+    exchange
+        .borrow_mut()
+        .add_instrument(audusd.clone())
+        .unwrap();
+
+    (exchange, cache)
+}
+
+fn run_liquidation_check(
+    exchange: &Rc<RefCell<SimulatedExchange>>,
+    clock: &Rc<RefCell<VirtualClock>>,
+    ts_now: UnixNanos,
+) -> bool {
+    let saving_handler = register_order_event_saving_handler();
+    let _ = clock.borrow_mut().advance_time(ts_now, true);
+    exchange.borrow_mut().process_liquidations(ts_now).unwrap();
+
+    saving_handler.get_messages().iter().any(|event| {
+        matches!(
+            event,
+            OrderEventAny::Filled(fill) if fill.client_order_id.as_str().starts_with("LIQUIDATION-")
+        )
+    })
 }
 
 #[rstest]
@@ -655,17 +1114,25 @@ fn test_same_timestamp_fills_follow_matching_engine_registration_order(
 }
 
 #[rstest]
-fn test_exchange_process_quote_tick(crypto_perpetual_ethusdt: CryptoPerpetual) {
+#[case::registered(true)]
+#[case::lazy(false)]
+fn test_exchange_process_quote_tick(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] registered: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument.clone()).unwrap();
     let exchange = get_exchange(
         Venue::new("BINANCE"),
         AccountType::Margin,
         BookType::L1_MBP,
-        None,
+        Some(Rc::new(RefCell::new(cache))),
     );
-    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
 
-    // register instrument
-    exchange.borrow_mut().add_instrument(instrument).unwrap();
+    if registered {
+        exchange.borrow_mut().add_instrument(instrument).unwrap();
+    }
 
     // process tick
     let quote_tick = QuoteTick::new(
@@ -1266,9 +1733,11 @@ fn matching_option_contract(kind: OptionKind) -> InstrumentAny {
             .underlying(Ustr::from("AAPL"))
             .option_kind(kind)
             .strike_price(Price::from("150.00"))
-            .currency(Currency::USD())
+            .quote_currency(Currency::USD())
+            .settlement_currency(Currency::USD())
+            .strike_currency(Currency::USD())
             .activation_ns(UnixNanos::default())
-            .expiration_ns(UnixNanos::from(2_000_000_000_000_000_000u64))
+            .expiration_ns(UnixNanos::from(2_000_000_000_000_000_000_u64))
             .price_precision(2)
             .price_increment(Price::from("0.01"))
             .multiplier(Quantity::from(100))
@@ -1292,12 +1761,13 @@ fn matching_crypto_option(kind: OptionKind) -> InstrumentAny {
             .raw_symbol(Symbol::from(symbol))
             .underlying(Currency::from("BTC"))
             .quote_currency(Currency::from("USD"))
+            .strike_currency(Currency::from("USD"))
             .settlement_currency(Currency::from("BTC"))
             .is_inverse(false)
             .option_kind(kind)
             .strike_price(Price::from("50000.00"))
             .activation_ns(UnixNanos::default())
-            .expiration_ns(UnixNanos::from(2_000_000_000_000_000_000u64))
+            .expiration_ns(UnixNanos::from(2_000_000_000_000_000_000_u64))
             .price_precision(2)
             .size_precision(1)
             .price_increment(Price::from("0.01"))
@@ -1344,6 +1814,99 @@ fn matching_option_quantity(instrument: &InstrumentAny) -> Quantity {
     } else {
         Quantity::from("1.0")
     }
+}
+
+#[rstest]
+#[case::tick("TICK")]
+#[case::tick_imbalance("TICK_IMBALANCE")]
+#[case::tick_runs("TICK_RUNS")]
+#[case::volume("VOLUME")]
+#[case::volume_imbalance("VOLUME_IMBALANCE")]
+#[case::volume_runs("VOLUME_RUNS")]
+#[case::value("VALUE")]
+#[case::value_imbalance("VALUE_IMBALANCE")]
+#[case::value_runs("VALUE_RUNS")]
+#[case::renko("RENKO")]
+fn test_exchange_process_bar_rejects_non_time_aggregation(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] aggregation: &str,
+) {
+    let exchange = get_exchange(
+        Venue::new("BINANCE"),
+        AccountType::Margin,
+        BookType::L1_MBP,
+        None,
+    );
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+    exchange.borrow_mut().add_instrument(instrument).unwrap();
+    let bar_type =
+        BarType::from(format!("ETHUSDT-PERP.BINANCE-200-{aggregation}-LAST-EXTERNAL").as_str());
+
+    let bar = Bar::new(
+        bar_type,
+        Price::from("1500.00"),
+        Price::from("1505.00"),
+        Price::from("1490.00"),
+        Price::from("1502.00"),
+        Quantity::from("100.000"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    );
+
+    let error = exchange.borrow_mut().process_bar(bar).unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        format!("Bar execution requires time-aggregated bars, received {bar_type}")
+    );
+    let exchange = exchange.borrow();
+    assert_eq!(exchange.best_bid_price(crypto_perpetual_ethusdt.id), None);
+    assert_eq!(exchange.best_ask_price(crypto_perpetual_ethusdt.id), None);
+}
+
+#[rstest]
+#[case::disabled(false, BookType::L1_MBP, "LAST-EXTERNAL")]
+#[case::l2(true, BookType::L2_MBP, "LAST-EXTERNAL")]
+#[case::l3(true, BookType::L3_MBO, "LAST-EXTERNAL")]
+#[case::internal(true, BookType::L1_MBP, "LAST-INTERNAL")]
+#[case::mark(true, BookType::L1_MBP, "MARK-EXTERNAL")]
+fn test_exchange_process_bar_non_time_aggregation_without_execution(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] bar_execution: bool,
+    #[case] book_type: BookType,
+    #[case] suffix: &str,
+) {
+    let config = SimulatedVenueConfig::builder()
+        .venue(Venue::new("BINANCE"))
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(book_type)
+        .bar_execution(bar_execution)
+        .starting_balances(vec![Money::from("1_000_000 USDT")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .build()
+        .unwrap();
+    let exchange = get_exchange_with_config(config);
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+    exchange.borrow_mut().add_instrument(instrument).unwrap();
+    let bar_type = BarType::from(format!("ETHUSDT-PERP.BINANCE-200-VALUE-{suffix}").as_str());
+
+    let bar = Bar::new(
+        bar_type,
+        Price::from("1500.00"),
+        Price::from("1505.00"),
+        Price::from("1490.00"),
+        Price::from("1502.00"),
+        Quantity::from("100.000"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    );
+
+    exchange.borrow_mut().process_bar(bar).unwrap();
+
+    let exchange = exchange.borrow();
+    assert_eq!(exchange.best_bid_price(crypto_perpetual_ethusdt.id), None);
+    assert_eq!(exchange.best_ask_price(crypto_perpetual_ethusdt.id), None);
 }
 
 #[rstest]
@@ -1718,6 +2281,122 @@ fn test_adjust_account_overflow_emits_no_state() {
     assert_eq!(saving_handler.get_messages().len(), 1);
 }
 
+// The long position pays `rate` on 1000 USDT of notional, against 100 USDT of margins
+#[rstest]
+#[case::payment_below_margins("0.001", "100 USDT", "99 USDT")]
+#[case::receipt_back_to_margins("-0.001", "99 USDT", "100 USDT")]
+fn test_funding_settlement_caps_locked_margin_at_total(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] rate: &str,
+    #[case] total_before: &str,
+    #[case] total_after: &str,
+) {
+    let account_id = AccountId::from("BINANCE-001");
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+    let total_before = Money::from(total_before);
+    let instrument_margin = MarginBalance::new(
+        Money::from("40 USDT"),
+        Money::from("20 USDT"),
+        Some(crypto_perpetual_ethusdt.id),
+    );
+    let account_margin = MarginBalance::new(Money::from("20 USDT"), Money::from("20 USDT"), None);
+    let margin_account = MarginAccount::new(
+        AccountState::new(
+            account_id,
+            AccountType::Margin,
+            vec![AccountBalance::new(
+                total_before,
+                total_before,
+                Money::from("0 USDT"),
+            )],
+            vec![instrument_margin, account_margin],
+            false,
+            UUID4::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        ),
+        true,
+    );
+    let mut cache = Cache::default();
+    cache
+        .add_account(AccountAny::Margin(margin_account))
+        .unwrap();
+    cache.build_index();
+    cache.add_instrument(instrument.clone()).unwrap();
+
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(crypto_perpetual_ethusdt.id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .build();
+    let fill = TestOrderEventStubs::filled(
+        &order,
+        &instrument,
+        Some(TradeId::from("T-001")),
+        None,
+        Some(Price::from("1000.00")),
+        Some(Quantity::from("1.000")),
+        None,
+        Some(Money::from("0 USDT")),
+        Some(UnixNanos::from(1)),
+        Some(account_id),
+    );
+    let position = Position::new(&instrument, fill.into());
+    cache.add_position(&position, OmsType::Netting).unwrap();
+    cache
+        .add_mark_price(MarkPriceUpdate::new(
+            crypto_perpetual_ethusdt.id,
+            Price::from("1000.00"),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        ))
+        .unwrap();
+
+    let cache = Rc::new(RefCell::new(cache));
+    let (account_handler, account_saver) = get_typed_message_saving_handler::<AccountState>(None);
+    msgbus::register_account_state_endpoint("Portfolio.update_account".into(), account_handler);
+    let exchange = build_exchange_with_options(
+        Venue::new("BINANCE"),
+        AccountType::Margin,
+        false,
+        false,
+        cache,
+    );
+    exchange.borrow_mut().add_instrument(instrument).unwrap();
+    let settlement_ns = UnixNanos::from(3);
+    exchange
+        .borrow_mut()
+        .process_funding_rate(FundingRateUpdate::new(
+            crypto_perpetual_ethusdt.id,
+            Decimal::from_str(rate).unwrap(),
+            Some(480),
+            Some(settlement_ns),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        ))
+        .unwrap();
+    exchange
+        .borrow_mut()
+        .process_funding_settlement(crypto_perpetual_ethusdt.id, settlement_ns)
+        .unwrap();
+
+    // Locked is the 100 USDT of margins capped at the total, as the margin recompute would set it
+    let total_after = Money::from(total_after);
+    let locked_after = total_after.min(Money::from("100 USDT"));
+    let account_states = account_saver.get_messages();
+    let [state] = account_states.as_slice() else {
+        panic!("expected one account state, was {}", account_states.len());
+    };
+    let [balance] = state.balances.as_slice() else {
+        panic!("expected one balance");
+    };
+    assert_eq!(balance.total, total_after);
+    assert_eq!(balance.locked, locked_after);
+    assert_eq!(balance.free, total_after - locked_after);
+    assert_eq!(state.margins, vec![instrument_margin, account_margin]);
+}
+
 #[rstest]
 fn test_process_funding_rate_settles_open_position(crypto_perpetual_ethusdt: CryptoPerpetual) {
     let account_id = AccountId::from("BINANCE-001");
@@ -1756,12 +2435,42 @@ fn test_process_funding_rate_settles_open_position(crypto_perpetual_ethusdt: Cry
         .unwrap();
 
     let cache = Rc::new(RefCell::new(cache));
+    let publication_order = Rc::new(RefCell::new(Vec::new()));
     let (account_handler, account_saver) = get_typed_message_saving_handler::<AccountState>(None);
+    let account_order = publication_order.clone();
+    let account_cache = cache.clone();
+
+    let account_handler = TypedHandler::from(move |state: &AccountState| {
+        assert_eq!(
+            account_cache
+                .borrow()
+                .position(&position_id)
+                .unwrap()
+                .realized_pnl,
+            Some(Money::from("-1 USDT")),
+        );
+        account_order.borrow_mut().push("account");
+        account_handler.handle(state);
+    });
+
     msgbus::register_account_state_endpoint("Portfolio.update_account".into(), account_handler);
     let (position_handler, position_saver) =
         get_typed_message_saving_handler::<PositionEvent>(None);
+    let position_order = publication_order.clone();
+    let position_handler = TypedHandler::from(move |event: &PositionEvent| {
+        position_order.borrow_mut().push("position");
+        position_handler.handle(event);
+    });
+
     msgbus::subscribe_position_events("events.position.*".into(), position_handler, None);
     let (settlement_handler, settlement_saver) = get_any_saving_handler::<FundingSettlement>(None);
+    let settlement_order = publication_order.clone();
+    let settlement_handler =
+        ShareableMessageHandler::from_typed(move |event: &FundingSettlement| {
+            settlement_order.borrow_mut().push("settlement");
+            settlement_handler.handle(event);
+        });
+
     msgbus::subscribe_any(
         "events.funding_settlements.*".into(),
         settlement_handler,
@@ -1829,10 +2538,308 @@ fn test_process_funding_rate_settles_open_position(crypto_perpetual_ethusdt: Cry
     assert_eq!(adjustment.adjustment_type, PositionAdjustmentType::Funding);
     assert_eq!(adjustment.pnl_change, Some(Money::from("-1 USDT")));
     assert_eq!(account_state.balances[0].total, Money::from("999 USDT"));
+    assert_eq!(
+        *publication_order.borrow(),
+        ["account", "settlement", "position"]
+    );
+}
+
+// Opens a 1 ETH long at 1000 USDT on a single-currency margin account holding `balance`,
+// with a mark price of 1000 USDT and a 1% funding rate due at the returned boundary
+fn setup_single_currency_funding(
+    instrument: &CryptoPerpetual,
+    balance: Money,
+) -> (
+    Rc<RefCell<Cache>>,
+    Rc<RefCell<SimulatedExchange>>,
+    PositionId,
+    UnixNanos,
+) {
+    let account_id = AccountId::from("BINANCE-001");
+    let instrument_any = InstrumentAny::CryptoPerpetual(instrument.clone());
+    let mut cache = Cache::default();
+    let margin_account = MarginAccount::new(
+        AccountState::new(
+            account_id,
+            AccountType::Margin,
+            vec![AccountBalance::new(
+                balance,
+                Money::zero(balance.currency),
+                balance,
+            )],
+            vec![],
+            false,
+            UUID4::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            Some(balance.currency),
+        ),
+        false,
+    );
+    cache
+        .add_account(AccountAny::Margin(margin_account))
+        .unwrap();
+    cache.build_index();
+    cache.add_instrument(instrument_any.clone()).unwrap();
+
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .build();
+    let fill = TestOrderEventStubs::filled(
+        &order,
+        &instrument_any,
+        Some(TradeId::from("T-001")),
+        None,
+        Some(Price::from("1000.00")),
+        Some(Quantity::from("1.000")),
+        None,
+        Some(Money::from("0 USDT")),
+        Some(UnixNanos::from(1)),
+        Some(account_id),
+    );
+    let position = Position::new(&instrument_any, fill.into());
+    cache.add_position(&position, OmsType::Netting).unwrap();
+    cache
+        .add_mark_price(MarkPriceUpdate::new(
+            instrument.id,
+            Price::from("1000.00"),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        ))
+        .unwrap();
+
+    let cache = Rc::new(RefCell::new(cache));
+    let exchange = build_exchange_with_options(
+        Venue::new("BINANCE"),
+        AccountType::Margin,
+        false,
+        false,
+        cache.clone(),
+    );
+    exchange
+        .borrow_mut()
+        .add_instrument(instrument_any)
+        .unwrap();
+    let settlement_ns = UnixNanos::from(3);
+    exchange
+        .borrow_mut()
+        .process_funding_rate(FundingRateUpdate::new(
+            instrument.id,
+            Decimal::from_str("0.01").unwrap(),
+            Some(480),
+            Some(settlement_ns),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        ))
+        .unwrap();
+
+    (cache, exchange, position.id, settlement_ns)
+}
+
+fn add_usdtusd_quote(cache: &Rc<RefCell<Cache>>) {
+    let usdtusd = default_fx_ccy(Symbol::from("USDT/USD"), Some(Venue::new("BINANCE")));
+    let usdtusd_id = usdtusd.id;
+    let mut cache = cache.borrow_mut();
+    cache
+        .add_instrument(InstrumentAny::CurrencyPair(usdtusd))
+        .unwrap();
+    cache
+        .add_quote(QuoteTick::new(
+            usdtusd_id,
+            Price::from("0.99000"),
+            Price::from("1.00000"),
+            Quantity::from("1000000"),
+            Quantity::from("1000000"),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        ))
+        .unwrap();
+}
+
+// The long pays 1% of 1000 USDT, so -10 USDT. A USD account receives it at the
+// USDT/USD mid of 0.995 (bid 0.99, ask 1.00), so -9.95 USD, while a USDT account
+// needs no rate. The position's PnL stays in USDT either way.
+#[rstest]
+#[case::usd_base_converted(Money::from("1000 USD"), true, Money::from("990.05 USD"))]
+#[case::settlement_currency_base(Money::from("1000 USDT"), false, Money::from("990 USDT"))]
+fn test_process_funding_rate_settles_in_single_currency_account_base(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] balance: Money,
+    #[case] with_xrate: bool,
+    #[case] expected_total: Money,
+) {
+    let (account_handler, account_saver) = get_typed_message_saving_handler::<AccountState>(None);
+    msgbus::register_account_state_endpoint("Portfolio.update_account".into(), account_handler);
+    let (position_handler, position_saver) =
+        get_typed_message_saving_handler::<PositionEvent>(None);
+    msgbus::subscribe_position_events("events.position.*".into(), position_handler, None);
+    let (cache, exchange, position_id, settlement_ns) =
+        setup_single_currency_funding(&crypto_perpetual_ethusdt, balance);
+
+    if with_xrate {
+        add_usdtusd_quote(&cache);
+    }
+
+    exchange
+        .borrow_mut()
+        .process_funding_settlement(crypto_perpetual_ethusdt.id, settlement_ns)
+        .unwrap();
+
+    let position = cache.borrow().position_owned(&position_id).unwrap();
+    let position_events = position_saver.get_messages();
+    let [PositionEvent::PositionAdjusted(adjustment)] = position_events.as_slice() else {
+        panic!("expected one PositionAdjusted event");
+    };
+    let account_states = account_saver.get_messages();
+    let [account_state] = account_states.as_slice() else {
+        panic!("expected one AccountState");
+    };
+    assert_eq!(adjustment.pnl_change, Some(Money::from("-10 USDT")));
+    assert_eq!(position.realized_pnl, Some(Money::from("-10 USDT")));
+    assert_eq!(account_state.balances.len(), 1);
+    assert_eq!(account_state.balances[0].total, expected_total);
+    assert_eq!(account_state.balances[0].free, expected_total);
 }
 
 #[rstest]
-fn test_process_funding_rate_restores_position_when_database_update_fails(
+fn test_process_funding_rate_without_xrate_for_account_base_retries(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let (account_handler, account_saver) = get_typed_message_saving_handler::<AccountState>(None);
+    msgbus::register_account_state_endpoint("Portfolio.update_account".into(), account_handler);
+    let (settlement_handler, settlement_saver) = get_any_saving_handler::<FundingSettlement>(None);
+    msgbus::subscribe_any(
+        "events.funding_settlements.*".into(),
+        settlement_handler,
+        None,
+    );
+    let (cache, exchange, position_id, settlement_ns) =
+        setup_single_currency_funding(&crypto_perpetual_ethusdt, Money::from("1000 USD"));
+
+    exchange
+        .borrow_mut()
+        .process_funding_settlement(crypto_perpetual_ethusdt.id, settlement_ns)
+        .unwrap();
+
+    assert!(settlement_saver.get_messages().is_empty());
+    assert!(account_saver.get_messages().is_empty());
+    let position = cache.borrow().position_owned(&position_id).unwrap();
+    assert!(position.adjustments.is_empty());
+    assert_eq!(position.realized_pnl, Some(Money::from("0 USDT")));
+
+    add_usdtusd_quote(&cache);
+    exchange
+        .borrow_mut()
+        .process_funding_settlement(crypto_perpetual_ethusdt.id, settlement_ns)
+        .unwrap();
+
+    assert_eq!(settlement_saver.get_messages().len(), 1);
+    let account_states = account_saver.get_messages();
+    let [account_state] = account_states.as_slice() else {
+        panic!("expected one AccountState");
+    };
+    assert_eq!(account_state.balances[0].total, Money::from("990.05 USD"));
+}
+
+#[rstest]
+fn test_position_flip_retains_opening_leg_after_database_update_failure(audusd_sim: CurrencyPair) {
+    let (database, control) = TestCacheDatabaseControl::create();
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    pre_populate_cash_account(&mut cache, "SIM-001");
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    cache.add_instrument(instrument.clone()).unwrap();
+    let opening_order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("O-DB-OPEN"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .build();
+    let opening = TestOrderEventStubs::filled(
+        &opening_order,
+        &instrument,
+        Some(TradeId::from("T-DB-OPEN")),
+        Some(PositionId::from("P-DB-FLIP")),
+        Some(Price::from("1.00000")),
+        None,
+        None,
+        Some(Money::zero(Currency::USD())),
+        Some(UnixNanos::from(1)),
+        Some(AccountId::from("SIM-001")),
+    );
+    let position = Position::new(&instrument, opening.into());
+    cache.add_position(&position, OmsType::Netting).unwrap();
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("O-DB-REVERSE"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from(2))
+        .build();
+    cache
+        .add_order(order.clone(), Some(position.id), None, true)
+        .unwrap();
+    let cache = Rc::new(RefCell::new(cache));
+
+    let mut engine = ExecutionEngine::new(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache.clone(),
+        None,
+    );
+    let account_id = AccountId::from("SIM-001");
+    let venue_order_id = VenueOrderId::from("V-DB-REVERSE");
+    engine.process(&TestOrderEventStubs::submitted(&order, account_id));
+    engine.process(&TestOrderEventStubs::accepted(
+        &order,
+        account_id,
+        venue_order_id,
+    ));
+    let fill = TestOrderEventStubs::filled(
+        &order,
+        &instrument,
+        Some(TradeId::from("T-DB-REVERSE")),
+        Some(position.id),
+        Some(Price::from("2.00000")),
+        None,
+        None,
+        Some(Money::zero(Currency::USD())),
+        Some(UnixNanos::from(2)),
+        Some(account_id),
+    );
+    let (handler, saver) = get_typed_message_saving_handler::<PositionEvent>(None);
+    msgbus::subscribe_position_events("events.position.*".into(), handler, None);
+    control.set_fail_update_position(true);
+
+    engine.process(&fill);
+
+    let cache = cache.borrow();
+    let current = cache.position(&position.id).unwrap();
+    assert_eq!(current.signed_qty, dec!(-1));
+    assert_eq!(current.quantity, Quantity::from(1));
+    assert_eq!(current.avg_px_open, dec!(2));
+    let snapshots = cache.position_snapshots(Some(&position.id), None);
+    assert_eq!(snapshots.len(), 1);
+    assert!(snapshots[0].is_closed());
+    assert_eq!(snapshots[0].realized_pnl, Some(Money::from("1 USD")));
+    let events = saver.get_messages();
+
+    let [
+        PositionEvent::PositionClosed(closed),
+        PositionEvent::PositionOpened(opened),
+    ] = events.as_slice()
+    else {
+        panic!("expected PositionClosed and PositionOpened events");
+    };
+
+    assert_eq!(closed.position_id, position.id);
+    assert_eq!(closed.realized_pnl, Some(Money::from("1 USD")));
+    assert_eq!(opened.position_id, position.id);
+    assert_eq!(opened.quantity, Quantity::from(1));
+    assert_eq!(opened.avg_px_open, dec!(2));
+}
+
+#[rstest]
+fn test_process_funding_rate_keeps_settlement_when_database_update_fails(
     crypto_perpetual_ethusdt: CryptoPerpetual,
 ) {
     let account_id = AccountId::from("BINANCE-001");
@@ -1861,8 +2868,6 @@ fn test_process_funding_rate_restores_position_when_database_update_fails(
     );
     let position = Position::new(&instrument, fill.into());
     let position_id = position.id;
-    let adjustments_before = position.adjustments.clone();
-    let realized_pnl_before = position.realized_pnl;
     cache.add_position(&position, OmsType::Netting).unwrap();
     cache
         .add_mark_price(MarkPriceUpdate::new(
@@ -1877,6 +2882,8 @@ fn test_process_funding_rate_restores_position_when_database_update_fails(
     let (position_handler, position_saver) =
         get_typed_message_saving_handler::<PositionEvent>(None);
     msgbus::subscribe_position_events("events.position.*".into(), position_handler, None);
+    let (account_handler, account_saver) = get_typed_message_saving_handler::<AccountState>(None);
+    msgbus::register_account_state_endpoint("Portfolio.update_account".into(), account_handler);
     let (settlement_handler, settlement_saver) = get_any_saving_handler::<FundingSettlement>(None);
     msgbus::subscribe_any(
         "events.funding_settlements.*".into(),
@@ -1911,17 +2918,176 @@ fn test_process_funding_rate_restores_position_when_database_update_fails(
         .unwrap();
 
     let cached_position = cache.borrow().position_owned(&position_id).unwrap();
-    assert_eq!(cached_position.adjustments, adjustments_before);
-    assert_eq!(cached_position.realized_pnl, realized_pnl_before);
-    assert!(position_saver.get_messages().is_empty());
-    assert!(settlement_saver.get_messages().is_empty());
+    let events = position_saver.get_messages();
+
+    let [PositionEvent::PositionAdjusted(adjustment)] = events.as_slice() else {
+        panic!("expected one PositionAdjusted event");
+    };
+
+    let settlements = settlement_saver.get_messages();
+
+    let [settlement] = settlements.as_slice() else {
+        panic!("expected one FundingSettlement");
+    };
+
+    assert_eq!(cached_position.adjustments, vec![*adjustment]);
+    assert_eq!(cached_position.realized_pnl, Some(Money::from("-1 USDT")));
+    assert_eq!(adjustment.position_id, position_id);
+    assert_eq!(adjustment.adjustment_type, PositionAdjustmentType::Funding);
+    assert_eq!(adjustment.pnl_change, Some(Money::from("-1 USDT")));
+    assert_eq!(settlement.rate, Decimal::from_str("0.001").unwrap());
+    assert_eq!(settlement.ts_event, settlement_ns);
 
     database_control.set_fail_update_position(false);
     exchange
         .borrow_mut()
         .process_funding_settlement(crypto_perpetual_ethusdt.id, settlement_ns)
         .unwrap();
-    assert_eq!(settlement_saver.get_messages().len(), 1);
+    assert_eq!(settlement_saver.get_messages(), settlements);
+    assert_eq!(
+        serde_json::to_value(position_saver.get_messages()).unwrap(),
+        serde_json::to_value(&events).unwrap()
+    );
+    let after_retry = cache.borrow().position_owned(&position_id).unwrap();
+    assert_eq!(after_retry.adjustments, vec![*adjustment]);
+    assert_eq!(after_retry.realized_pnl, Some(Money::from("-1 USDT")));
+    let account_events = account_saver.get_messages();
+    assert_eq!(account_events.len(), 1);
+    assert_eq!(account_events[0].balances[0].total, Money::from("999 USDT"));
+}
+
+// Two open long positions on the instrument, in the order the exchange settles them, with
+// the cache backed by a recording test database and a mark price to value them at
+fn setup_two_position_funding(
+    instrument: &CryptoPerpetual,
+) -> (Rc<RefCell<Cache>>, TestCacheDatabaseControl, Vec<Position>) {
+    let account_id = AccountId::from("BINANCE-001");
+    let instrument_any = InstrumentAny::CryptoPerpetual(instrument.clone());
+    let (database, database_control) = TestCacheDatabaseControl::create();
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    pre_populate_margin_account_with_balance(&mut cache, "BINANCE-001", Money::from("1000 USDT"));
+    cache.add_instrument(instrument_any.clone()).unwrap();
+
+    for (index, position_id) in ["P-FUND-1", "P-FUND-2"].into_iter().enumerate() {
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from(format!("O-FUND-{index}").as_str()))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .build();
+        let fill = TestOrderEventStubs::filled(
+            &order,
+            &instrument_any,
+            Some(TradeId::from(format!("T-FUND-{index}").as_str())),
+            Some(PositionId::from(position_id)),
+            Some(Price::from("1000.00")),
+            Some(Quantity::from("1.000")),
+            None,
+            Some(Money::from("0 USDT")),
+            Some(UnixNanos::from(1)),
+            Some(account_id),
+        );
+        let position = Position::new(&instrument_any, fill.into());
+        cache.add_position(&position, OmsType::Hedging).unwrap();
+    }
+    cache
+        .add_mark_price(MarkPriceUpdate::new(
+            instrument.id,
+            Price::from("1000.00"),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        ))
+        .unwrap();
+
+    let positions: Vec<Position> = cache
+        .positions_open(
+            Some(&instrument.id.venue),
+            Some(&instrument.id),
+            None,
+            Some(&account_id),
+            None,
+        )
+        .into_iter()
+        .map(|position| position.clone_without_events())
+        .collect();
+    assert_eq!(positions.len(), 2);
+
+    (Rc::new(RefCell::new(cache)), database_control, positions)
+}
+
+fn settle_funding_once(cache: &Rc<RefCell<Cache>>, instrument: &CryptoPerpetual) {
+    let exchange = build_exchange_with_options(
+        Venue::new("BINANCE"),
+        AccountType::Margin,
+        false,
+        false,
+        cache.clone(),
+    );
+    exchange
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CryptoPerpetual(instrument.clone()))
+        .unwrap();
+    let settlement_ns = UnixNanos::from(3);
+    exchange
+        .borrow_mut()
+        .process_funding_rate(FundingRateUpdate::new(
+            instrument.id,
+            Decimal::from_str("0.001").unwrap(),
+            Some(480),
+            Some(settlement_ns),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        ))
+        .unwrap();
+    exchange
+        .borrow_mut()
+        .process_funding_settlement(instrument.id, settlement_ns)
+        .unwrap();
+}
+
+#[rstest]
+fn test_process_funding_rate_settles_all_positions_when_later_write_fails(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let (cache, database_control, positions) =
+        setup_two_position_funding(&crypto_perpetual_ethusdt);
+    let (account_handler, account_saver) = get_typed_message_saving_handler::<AccountState>(None);
+    msgbus::register_account_state_endpoint("Portfolio.update_account".into(), account_handler);
+    let (settlement_handler, settlement_saver) = get_any_saving_handler::<FundingSettlement>(None);
+    msgbus::subscribe_any(
+        "events.funding_settlements.*".into(),
+        settlement_handler,
+        None,
+    );
+    database_control.set_fail_update_position_id(Some(positions[1].id));
+
+    settle_funding_once(&cache, &crypto_perpetual_ethusdt);
+    for original in &positions {
+        let cached = cache.borrow().position_owned(&original.id).unwrap();
+        assert_eq!(cached.adjustments.len(), 1);
+        assert_eq!(
+            cached.adjustments[0].adjustment_type,
+            PositionAdjustmentType::Funding
+        );
+        assert_eq!(
+            cached.adjustments[0].pnl_change,
+            Some(Money::from("-1 USDT"))
+        );
+        assert_eq!(cached.realized_pnl, Some(Money::from("-1 USDT")));
+    }
+
+    let persisted = database_control.updated_positions();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].id, positions[0].id);
+    assert_eq!(persisted[0].realized_pnl, Some(Money::from("-1 USDT")));
+    assert_eq!(persisted[0].adjustments.len(), 1);
+    let settlements = settlement_saver.get_messages();
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(settlements[0].rate, Decimal::from_str("0.001").unwrap());
+    assert_eq!(settlements[0].ts_event, UnixNanos::from(3));
+    let account_events = account_saver.get_messages();
+    assert_eq!(account_events.len(), 1);
+    assert_eq!(account_events[0].balances[0].total, Money::from("998 USDT"));
 }
 
 #[rstest]
@@ -1964,11 +3130,11 @@ fn test_process_funding_rate_returns_instrument_boundary() {
 
 #[rstest]
 fn test_process_funding_rate_invalid_notional_emits_nothing_and_can_retry() {
-    let inverse = xbtusd_bitmex();
+    let inverse = btcusd_bybit();
     let instrument = InstrumentAny::CryptoPerpetual(inverse.clone());
-    let account_id = AccountId::from("BITMEX-001");
+    let account_id = AccountId::from("BYBIT-001");
     let mut cache = Cache::default();
-    pre_populate_margin_account_with_balance(&mut cache, "BITMEX-001", Money::from("100 BTC"));
+    pre_populate_margin_account_with_balance(&mut cache, "BYBIT-001", Money::from("100 BTC"));
     cache.add_instrument(instrument.clone()).unwrap();
 
     let order = OrderTestBuilder::new(OrderType::Market)
@@ -2007,7 +3173,7 @@ fn test_process_funding_rate_invalid_notional_emits_nothing_and_can_retry() {
         None,
     );
     let exchange = build_exchange_with_options(
-        Venue::new("BITMEX"),
+        Venue::new("BYBIT"),
         AccountType::Margin,
         false,
         false,
@@ -2423,7 +3589,7 @@ fn build_exchange_with_options(
     allow_cash_borrowing: bool,
     cache: Rc<RefCell<Cache>>,
 ) -> Rc<RefCell<SimulatedExchange>> {
-    let clock = Rc::new(RefCell::new(TestClock::new()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let config = SimulatedVenueConfig::builder()
         .venue(venue)
         .oms_type(OmsType::Netting)
@@ -2431,7 +3597,7 @@ fn build_exchange_with_options(
         .book_type(BookType::L2_MBP)
         .starting_balances(vec![Money::new(1000.0, Currency::USD())])
         .default_leverage(Decimal::ONE)
-        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel).into())
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
         .defer_option_settlement(false)
         .frozen_account(frozen_account)
         .allow_cash_borrowing(allow_cash_borrowing)
@@ -3490,7 +4656,7 @@ struct AdjustmentSimulationModule {
     sequence: Rc<RefCell<Vec<String>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FailingModuleHook {
     PreProcess,
     Process,
@@ -3637,7 +4803,7 @@ fn get_exchange_with_modules(
     modules: Vec<SimulationModuleHandle>,
 ) -> Rc<RefCell<SimulatedExchange>> {
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let clock = Rc::new(RefCell::new(TestClock::new()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
 
     // Register msgbus handler so generate_account_state works during reset
     let (handler, _saving_handler) = get_typed_message_saving_handler::<AccountState>(None);
@@ -3651,14 +4817,14 @@ fn get_exchange_with_modules(
         .starting_balances(vec![Money::new(1000.0, Currency::USD())])
         .default_leverage(Decimal::ONE)
         .modules(modules)
-        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel).into())
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
         .build()
         .unwrap();
     let exchange = Rc::new(RefCell::new(
         SimulatedExchange::new(config, cache.clone(), clock).unwrap(),
     ));
 
-    let exec_clock = TestClock::new();
+    let exec_clock = VirtualClock::new();
     let execution_client = BacktestExecutionClient::new(
         TraderId::test_default(),
         AccountId::test_default(),
@@ -3740,8 +4906,9 @@ fn test_module_hook_failures_propagate_with_context(
     };
 
     let method_error = format!("Simulation module 0 {method} failed: module boom");
+
     let expected = if hook == FailingModuleHook::Reset {
-        format!("Simulation module failure requires exchange reset: {method_error}")
+        format!("Simulation callback failure requires exchange reset: {method_error}")
     } else {
         method_error.clone()
     };
@@ -3754,7 +4921,7 @@ fn test_module_hook_failures_propagate_with_context(
                 .process_modules(UnixNanos::default())
                 .unwrap_err()
                 .to_string(),
-            format!("Simulation module failure requires exchange reset: {method_error}")
+            format!("Simulation callback failure requires exchange reset: {method_error}")
         );
     }
 }
@@ -3830,7 +4997,7 @@ fn test_process_modules_skips_when_account_adjustments_are_unavailable(
         sequence: sequence.clone(),
     })];
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let clock = Rc::new(RefCell::new(TestClock::new()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let config = SimulatedVenueConfig::builder()
         .venue(Venue::new("SIM"))
         .oms_type(OmsType::Netting)
@@ -3839,7 +5006,7 @@ fn test_process_modules_skips_when_account_adjustments_are_unavailable(
         .starting_balances(vec![Money::from("1000 USD")])
         .default_leverage(Decimal::ONE)
         .modules(modules)
-        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel).into())
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
         .frozen_account(frozen_account)
         .build()
         .unwrap();
@@ -3951,17 +5118,17 @@ fn rollover_records() -> Vec<InterestRateRecord> {
                 InterestRateRecord {
                     location: "AUS".to_string(),
                     time: time.to_string(),
-                    value: 0.75,
+                    value: dec!(0.75),
                 },
                 InterestRateRecord {
                     location: "GBR".to_string(),
                     time: time.to_string(),
-                    value: 0.50,
+                    value: dec!(0.50),
                 },
                 InterestRateRecord {
                     location: "USA".to_string(),
                     time: time.to_string(),
-                    value: 1.50,
+                    value: dec!(1.50),
                 },
             ]
         })
@@ -3993,10 +5160,21 @@ fn add_fx_position(
     quantity: &str,
     price: &str,
 ) {
+    add_fx_position_with_side(cache, instrument, trade_id, OrderSide::Buy, quantity, price);
+}
+
+fn add_fx_position_with_side(
+    cache: &mut Cache,
+    instrument: &InstrumentAny,
+    trade_id: &str,
+    side: OrderSide,
+    quantity: &str,
+    price: &str,
+) {
     cache.add_instrument(instrument.clone()).unwrap();
     let order = OrderTestBuilder::new(OrderType::Market)
         .instrument_id(instrument.id())
-        .side(OrderSide::Buy)
+        .side(side)
         .quantity(Quantity::from(quantity))
         .build();
     let fill = TestOrderEventStubs::filled(
@@ -4007,7 +5185,7 @@ fn add_fx_position(
         Some(Price::from(price)),
         Some(Quantity::from(quantity)),
         None,
-        Some(Money::new(0.0, instrument.quote_currency())),
+        Some(Money::zero(instrument.quote_currency())),
         Some(UnixNanos::from(1)),
         Some(AccountId::from("SIM-001")),
     );
@@ -4041,6 +5219,14 @@ fn process_rollover(
             adjustments
         }
     }
+}
+
+fn rollover_amount(numerator: i32) -> Money {
+    let amount = (Decimal::from(numerator) / Decimal::from(365)).round_dp_with_strategy(
+        u32::from(Currency::USD().precision),
+        RoundingStrategy::MidpointNearestEven,
+    );
+    Money::from_decimal_exact(amount, Currency::USD()).unwrap()
 }
 
 fn add_fx_quote(
@@ -4153,6 +5339,80 @@ fn test_cfd_swap_exact_long_short_and_triple_roll_balances(
     assert_eq!(state.balances[0].total, Money::from(expected_balance));
     assert_eq!(state.balances[0].free, Money::from(expected_balance));
     assert_eq!(state.balances[0].locked, Money::from("0 USD"));
+}
+
+#[rstest]
+#[case::new_york_standard_time("America/New_York", 17, 0, "2020-01-15T22:00:00Z", "-1.20 USD")]
+#[case::new_york_daylight_saving_time(
+    "America/New_York",
+    17,
+    0,
+    "2020-07-15T21:00:00Z",
+    "-1.20 USD"
+)]
+#[case::local_date_ahead_of_utc("Asia/Tokyo", 7, 0, "2020-01-14T22:00:00Z", "-1.20 USD")]
+#[case::rollover_time_in_gap("Africa/Cairo", 0, 30, "2024-04-25T22:30:00Z", "-0.40 USD")]
+#[case::rollover_time_in_fold("Africa/Cairo", 23, 30, "2024-10-31T20:30:00Z", "-0.40 USD")]
+fn test_cfd_swap_rolls_over_at_local_time_in_time_zone(
+    #[case] time_zone: &str,
+    #[case] hour: i8,
+    #[case] minute: i8,
+    #[case] rollover: &str,
+    #[case] expected_swap: &str,
+) {
+    let instrument = InstrumentAny::Cfd(cfd_gold());
+    let instrument_id = instrument.id();
+    let module = CfdSwapModule::new_with_time_zone(
+        vec![CfdSwapRate::new(
+            instrument_id,
+            Decimal::from_str("-0.0001").unwrap(),
+            Decimal::from_str("0.0002").unwrap(),
+        )],
+        Time::constant(hour, minute, 0, 0),
+        Weekday::Wednesday,
+        get_timezone(time_zone).unwrap(),
+    );
+    let exchange = get_exchange(
+        Venue::new("SIM"),
+        AccountType::Margin,
+        BookType::L1_MBP,
+        None,
+    );
+    let cache = exchange.borrow().cache().clone();
+    add_cfd_position(&mut cache.borrow_mut(), &instrument, OrderSide::Buy);
+    exchange
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    add_fx_quote(&exchange, &cache, instrument_id, "1999.00", "2001.00");
+    let instruments = AHashMap::from_iter([(instrument_id, instrument)]);
+    let rollover = UnixNanos::from(rollover);
+
+    let process = |ts_now| {
+        let exchange = exchange.borrow();
+        let cache = cache.borrow();
+        module
+            .process(
+                ts_now,
+                &ExchangeContext {
+                    venue: Venue::new("SIM"),
+                    base_currency: None,
+                    instruments: &instruments,
+                    matching_engines: exchange.get_matching_engines(),
+                    cache: &cache,
+                },
+            )
+            .unwrap()
+    };
+
+    assert_eq!(
+        process(rollover - DurationNanos::from_mins(1)),
+        SimulationModuleResult::NotReady
+    );
+    assert_eq!(
+        process(rollover),
+        SimulationModuleResult::Completed(vec![Money::from(expected_swap)])
+    );
 }
 
 #[rstest]
@@ -4341,7 +5601,7 @@ fn test_fx_rollover_retries_after_quote_arrives(audusd_sim: CurrencyPair) {
         .add_instrument(instrument.clone())
         .unwrap();
     let instruments = AHashMap::from([(instrument.id(), instrument.clone())]);
-    let module = FXRolloverInterestModule::new(rollover_records()).unwrap();
+    let module = FXRolloverInterestModule::new(rollover_records());
     let rollover = rollover_timestamp(2020, 1, 15);
 
     assert!(process_rollover(&module, &exchange, &cache, &instruments, rollover).is_empty());
@@ -4393,11 +5653,12 @@ fn test_fx_rollover_catches_up_each_economic_day_in_order(audusd_sim: CurrencyPa
         .add_instrument(instrument.clone())
         .unwrap();
     let instruments = AHashMap::from([(instrument.id(), instrument.clone())]);
+
     let records = [
-        ("AUS", "2024-01", 1.0),
-        ("USA", "2024-01", 2.0),
-        ("AUS", "2024-02", 5.0),
-        ("USA", "2024-02", 1.0),
+        ("AUS", "2024-01", dec!(1.0)),
+        ("USA", "2024-01", dec!(2.0)),
+        ("AUS", "2024-02", dec!(5.0)),
+        ("USA", "2024-02", dec!(1.0)),
     ]
     .into_iter()
     .map(|(location, time, value)| InterestRateRecord {
@@ -4406,7 +5667,8 @@ fn test_fx_rollover_catches_up_each_economic_day_in_order(audusd_sim: CurrencyPa
         value,
     })
     .collect();
-    let module = FXRolloverInterestModule::new(records).unwrap();
+
+    let module = FXRolloverInterestModule::new(records);
 
     // Wednesday's rollover is not ready because the quote is absent.
     assert!(
@@ -4432,9 +5694,9 @@ fn test_fx_rollover_catches_up_each_economic_day_in_order(audusd_sim: CurrencyPa
             rollover_timestamp(2024, 2, 2),
         ),
         vec![
-            Money::from("-8.22 USD"),
-            Money::from("10.96 USD"),
-            Money::from("32.88 USD"),
+            rollover_amount(-3000),
+            rollover_amount(4000),
+            rollover_amount(12000),
         ]
     );
 
@@ -4475,7 +5737,7 @@ fn test_fx_rollover_friday_to_monday_gap_books_monday_once(audusd_sim: CurrencyP
         .unwrap();
     add_fx_quote(&exchange, &cache, instrument.id(), "0.99990", "1.00010");
     let instruments = AHashMap::from([(instrument.id(), instrument)]);
-    let module = FXRolloverInterestModule::new(rollover_records()).unwrap();
+    let module = FXRolloverInterestModule::new(rollover_records());
 
     assert_eq!(
         process_rollover(
@@ -4485,12 +5747,12 @@ fn test_fx_rollover_friday_to_monday_gap_books_monday_once(audusd_sim: CurrencyP
             &instruments,
             rollover_timestamp(2020, 1, 17),
         ),
-        vec![Money::from("-6.16 USD")]
+        vec![rollover_amount(-2250)]
     );
     let monday = rollover_timestamp(2020, 1, 20);
     assert_eq!(
         process_rollover(&module, &exchange, &cache, &instruments, monday),
-        vec![Money::from("-2.05 USD")]
+        vec![rollover_amount(-750)]
     );
     assert!(
         process_rollover(
@@ -4544,7 +5806,7 @@ fn test_missing_xrate_retries_emit_one_module_warning_and_no_cache_errors(
     );
     exchange.borrow_mut().process_quote_tick(&quote).unwrap();
     let instruments = AHashMap::from([(instrument.id(), instrument)]);
-    let module = FXRolloverInterestModule::new(rollover_records()).unwrap();
+    let module = FXRolloverInterestModule::new(rollover_records());
     let ts_now = rollover_timestamp(2020, 1, 15);
 
     for _ in 0..2 {
@@ -4638,12 +5900,12 @@ fn test_missing_rates_skip_instrument_and_do_not_stall_later_days(
         .into_iter()
         .filter(|record| record.location != "GBR")
         .collect();
-    let module = FXRolloverInterestModule::new(records).unwrap();
+    let module = FXRolloverInterestModule::new(records);
     let first_day = rollover_timestamp(2020, 1, 15);
 
     assert_eq!(
         process_rollover(&module, &exchange, &cache, &instruments, first_day),
-        vec![Money::from("-6.16 USD")]
+        vec![rollover_amount(-2250)]
     );
 
     let only_missing = AHashMap::from([(missing_rates.id(), missing_rates)]);
@@ -4741,20 +6003,20 @@ fn test_unrepresentable_money_warns_once_without_error_across_recalculation(
         InterestRateRecord {
             location: "AUS".to_string(),
             time: "2020-01".to_string(),
-            value: f64::MAX,
+            value: Decimal::MAX,
         },
         InterestRateRecord {
             location: "GBR".to_string(),
             time: "2020-01".to_string(),
-            value: 0.5,
+            value: dec!(0.5),
         },
         InterestRateRecord {
             location: "USA".to_string(),
             time: "2020-01".to_string(),
-            value: 1.5,
+            value: dec!(1.5),
         },
     ];
-    let module = FXRolloverInterestModule::new(records).unwrap();
+    let module = FXRolloverInterestModule::new(records);
     let rollover = rollover_timestamp(2020, 1, 15);
 
     assert!(process_rollover(&module, &exchange, &cache, &instruments, rollover).is_empty());
@@ -4767,7 +6029,7 @@ fn test_unrepresentable_money_warns_once_without_error_across_recalculation(
             &instruments,
             rollover + DurationNanos::new(1),
         ),
-        vec![Money::from("-9.86 USD")]
+        vec![rollover_amount(-3600)]
     );
 
     let messages = CAPTURING_LOGGER.messages();
@@ -4824,7 +6086,7 @@ fn test_fx_rollover_is_atomic_across_instruments(
         .add_instrument(second.clone())
         .unwrap();
     let instruments = AHashMap::from([(first.id(), first.clone()), (second.id(), second.clone())]);
-    let module = FXRolloverInterestModule::new(rollover_records()).unwrap();
+    let module = FXRolloverInterestModule::new(rollover_records());
     let rollover = rollover_timestamp(2020, 1, 15);
 
     add_fx_quote(&exchange, &cache, first.id(), "0.99990", "1.00010");
@@ -4868,7 +6130,7 @@ fn test_fx_rollover_distinguishes_same_ordinal_across_years(audusd_sim: Currency
         .unwrap();
     add_fx_quote(&exchange, &cache, instrument.id(), "0.99990", "1.00010");
     let instruments = AHashMap::from([(instrument.id(), instrument)]);
-    let module = FXRolloverInterestModule::new(rollover_records()).unwrap();
+    let module = FXRolloverInterestModule::new(rollover_records());
 
     assert_eq!(
         process_rollover(
@@ -4976,12 +6238,101 @@ fn test_module_pre_process_and_process_call_order(crypto_perpetual_ethusdt: Cryp
 }
 
 #[rstest]
-#[case::oco(ContingencyType::Oco)]
-#[case::ouo(ContingencyType::Ouo)]
-#[case::oto(ContingencyType::Oto)]
+#[cfg(feature = "defi")]
+#[case("0.00000000000000001", "0.59999999999999999")]
+#[case("0.000000000000000001", "0.599999999999999999")]
+fn test_oto_quantity_preserves_wei_fee_dust(#[case] fee: &str, #[case] net_qty: &str) {
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut manager = OrderManager::new(clock, cache.clone(), true);
+    let mut instrument = currency_pair_btcusdt();
+    instrument.base_currency.precision = 18;
+    instrument.size_increment = Quantity::from("0.005000");
+    let commission =
+        Money::from_decimal_exact(fee.parse().unwrap(), instrument.base_currency).unwrap();
+    let instrument = InstrumentAny::CurrencyPair(instrument);
+    let position_id = PositionId::from("P-WEI-COMMISSION");
+    let parent_id = ClientOrderId::from("O-WEI-PARENT");
+    let child_id = ClientOrderId::from("O-WEI-CHILD");
+    let parent = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("50000.00"))
+        .quantity(Quantity::from("0.600000"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![child_id])
+        .submit(true)
+        .build();
+    let child = OrderTestBuilder::new(OrderType::StopMarket)
+        .instrument_id(instrument.id())
+        .client_order_id(child_id)
+        .side(OrderSide::Sell)
+        .trigger_price(Price::from("49000.00"))
+        .quantity(Quantity::from("0.600000"))
+        .reduce_only(true)
+        .parent_order_id(parent_id)
+        .build();
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+
+    for order in [&parent, &child] {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), Some(position_id), None, false)
+            .unwrap();
+    }
+
+    let mut builder = OrderFilledTestBuilder::new(&parent, &instrument);
+    builder
+        .trade_id(TradeId::from("T-WEI-PARENT"))
+        .position_id(position_id)
+        .last_qty(Quantity::from("0.600000"))
+        .account_id(AccountId::from("ACCOUNT-001"))
+        .commission(commission);
+    let event = builder.build();
+    cache.borrow_mut().update_order(&event).unwrap();
+
+    let OrderEventAny::Filled(fill) = &event else {
+        panic!("expected a fill event");
+    };
+
+    let position = Position::new_checked(&instrument, fill.clone()).unwrap();
+    cache
+        .borrow_mut()
+        .add_position(&position, OmsType::Netting)
+        .unwrap();
+
+    let actions = manager.handle_event(&event);
+
+    assert_eq!(actions.len(), 2);
+    assert!(matches!(
+        &actions[0],
+        OrderManagerAction::ModifyLocalQuantity { order, quantity }
+            if order.client_order_id() == child_id && *quantity == Quantity::from("0.595000")
+    ));
+    assert!(matches!(
+        &actions[1],
+        OrderManagerAction::SubmitToRisk(command)
+            if command.client_order_id == child_id && command.position_id == Some(position_id)
+    ));
+    assert_eq!(
+        cache.borrow().position(&position_id).unwrap().quantity,
+        Quantity::from(net_qty)
+    );
+}
+
+#[rstest]
+#[case::oco(ContingencyType::Oco, false)]
+#[case::ouo(ContingencyType::Ouo, false)]
+#[case::oto(ContingencyType::Oto, false)]
+#[case::oto_cross_instrument(ContingencyType::Oto, true)]
 fn test_contingent_fill_preserves_later_queued_submit(
     crypto_perpetual_ethusdt: CryptoPerpetual,
     #[case] contingency: ContingencyType,
+    #[case] cross_instrument: bool,
     #[values(false, true)] latency: bool,
 ) {
     let (handler, saving_handler) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
@@ -5004,9 +6355,24 @@ fn test_contingent_fill_preserves_later_queued_submit(
             )));
     }
 
-    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
     let instrument_id = instrument.id();
     exchange.borrow_mut().add_instrument(instrument).unwrap();
+
+    let child_instrument_id = if cross_instrument {
+        let other = InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+            id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+            raw_symbol: Symbol::from("BTCUSDT"),
+            ..crypto_perpetual_ethusdt
+        });
+
+        let id = other.id();
+        exchange.borrow_mut().add_instrument(other).unwrap();
+        id
+    } else {
+        instrument_id
+    };
+
     let parent_id = ClientOrderId::from("O-PARENT");
     let child_id = ClientOrderId::from("O-CHILD");
     let parent = OrderTestBuilder::new(OrderType::Limit)
@@ -5020,7 +6386,7 @@ fn test_contingent_fill_preserves_later_queued_submit(
         .build();
     let mut child_builder = OrderTestBuilder::new(OrderType::Limit);
     child_builder
-        .instrument_id(instrument_id)
+        .instrument_id(child_instrument_id)
         .client_order_id(child_id)
         .side(OrderSide::Buy)
         .quantity(Quantity::from("1.000"))
@@ -5102,5 +6468,1800 @@ fn test_contingent_fill_preserves_later_queued_submit(
     assert_eq!(
         cache.borrow().order(&child_id).unwrap().quantity(),
         Quantity::from("1.000")
+    );
+}
+
+#[rstest]
+#[case::first_fill(false, false)]
+#[case::full_fill(true, false)]
+#[case::reduced_to_filled(true, true)]
+fn test_cross_instrument_oto_release_uses_child_market(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] full_trigger: bool,
+    #[case] reduce_to_filled: bool,
+    #[values(false, true)] deferred: bool,
+) {
+    let parent = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+
+    let child = InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+        id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+        raw_symbol: Symbol::from("BTCUSDT"),
+        ..crypto_perpetual_ethusdt
+    });
+
+    let mut fees = MakerTakerFeeModel::new(Decimal::new(4, 4), Decimal::new(5, 4));
+    fees.set_override(
+        child.id(),
+        MakerTakerFeeRates::new(Decimal::new(2, 3), Decimal::new(3, 3)),
+    );
+    let config = SimulatedVenueConfig::builder()
+        .venue(parent.id().venue)
+        .oms_type(OmsType::Hedging)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1000000 USDT")])
+        .fee_model(FeeModelAny::MakerTaker(fees).into())
+        .oto_full_trigger(full_trigger)
+        .build()
+        .unwrap();
+
+    let exchange = get_exchange_with_config(config);
+    let cache = exchange.borrow().cache().clone();
+    for instrument in [&parent, &child] {
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+    }
+
+    let events = capture_order_events(cache.clone(), deferred);
+    let parent_id = ClientOrderId::from("OTO-ETH");
+    let child_id = ClientOrderId::from("OTO-BTC");
+    let entry = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(parent.id())
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("1500.00"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![child_id])
+        .build();
+    let exit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(child.id())
+        .client_order_id(child_id)
+        .parent_order_id(parent_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("1000.00"))
+        .build();
+
+    for order in [&entry, &exit] {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .update_order(&TestOrderEventStubs::submitted(
+                order,
+                AccountId::test_default(),
+            ))
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .send(TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                order,
+                TraderId::test_default(),
+                None,
+                None,
+                UUID4::new(),
+                0.into(),
+            )));
+    }
+
+    exchange.borrow_mut().process(0.into());
+
+    let parent_quote = |ts| {
+        QuoteTick::new(
+            parent.id(),
+            Price::from("1499.00"),
+            Price::from("1500.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            ts,
+            ts,
+        )
+    };
+
+    exchange
+        .borrow_mut()
+        .process_quote_tick(&parent_quote(1.into()))
+        .unwrap();
+    assert_eq!(
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, OrderEventAny::Filled(f) if f.client_order_id == child_id))
+            .count(),
+        0
+    );
+    assert_eq!(
+        exchange
+            .borrow()
+            .get_matching_engine(&child.id())
+            .unwrap()
+            .order_exists(child_id),
+        !full_trigger
+    );
+
+    if reduce_to_filled {
+        let pending = OrderPendingUpdateSpec::builder()
+            .instrument_id(parent.id())
+            .client_order_id(parent_id)
+            .account_id(AccountId::test_default())
+            .build();
+
+        if deferred {
+            for event in events.borrow().iter() {
+                cache.borrow_mut().update_order(event).unwrap();
+            }
+
+            events.borrow_mut().clear();
+        }
+
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingUpdate(pending))
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .send(TradingCommand::ModifyOrder(ModifyOrder::new(
+                TraderId::test_default(),
+                None,
+                StrategyId::test_default(),
+                parent.id(),
+                parent_id,
+                None,
+                Some(Quantity::from("1.000")),
+                None,
+                None,
+                UUID4::new(),
+                2.into(),
+                None,
+                None,
+            )));
+        exchange.borrow_mut().process(2.into());
+    } else if full_trigger {
+        exchange
+            .borrow_mut()
+            .process_quote_tick(&parent_quote(2.into()))
+            .unwrap();
+    }
+
+    assert!(
+        !exchange
+            .borrow()
+            .get_matching_engine(&parent.id())
+            .unwrap()
+            .order_exists(child_id)
+    );
+    assert!(
+        exchange
+            .borrow()
+            .get_matching_engine(&child.id())
+            .unwrap()
+            .order_exists(child_id)
+    );
+    assert_eq!(
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, OrderEventAny::Filled(f) if f.client_order_id == child_id))
+            .count(),
+        0
+    );
+
+    let child_quote = QuoteTick::new(
+        child.id(),
+        Price::from("30000.00"),
+        Price::from("30001.00"),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        3.into(),
+        3.into(),
+    );
+    exchange
+        .borrow_mut()
+        .process_quote_tick(&child_quote)
+        .unwrap();
+
+    let fills: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.client_order_id == child_id => Some(fill.clone()),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(fills.len(), 1);
+    let fill = &fills[0];
+    assert_eq!(fill.instrument_id, child.id());
+    assert_eq!(fill.last_px, Price::from("1000.00"));
+    assert_eq!(
+        fill.last_qty,
+        Quantity::from(if reduce_to_filled { "1.000" } else { "2.000" })
+    );
+    assert_eq!(fill.position_id, Some(PositionId::from("BINANCE-2-1")));
+    assert_eq!(fill.order_side, OrderSide::Sell);
+    assert_eq!(fill.order_type, OrderType::Limit);
+    assert_eq!(fill.currency, Currency::USDT());
+    assert_eq!(
+        fill.commission,
+        Some(Money::from(if reduce_to_filled {
+            "2 USDT"
+        } else {
+            "4 USDT"
+        }))
+    );
+    assert_eq!(fill.liquidity_side, LiquiditySide::Maker);
+    assert_eq!(cache.borrow().position_id(&child_id), None);
+    assert!(
+        !exchange
+            .borrow()
+            .get_matching_engine(&child.id())
+            .unwrap()
+            .order_exists(child_id)
+    );
+}
+
+#[rstest]
+#[case::list_oco((true, true, 1, 2, false), ("2.000", "0.000", [OrderStatus::Filled, OrderStatus::Canceled], 2, "4000.00", "7000.00"))]
+#[case::natural_full((false, false, 1, 2, false), ("2.000", "0.000", [OrderStatus::Filled, OrderStatus::Canceled], 2, "4000.00", "7000.00"))]
+#[case::natural_partial((false, false, 1, 2, false), ("1.000", "1.000", [OrderStatus::Canceled, OrderStatus::Filled], 1, "4000.00", "7000.00"))]
+#[case::list_full((true, false, 1, 2, false), ("2.000", "0.000", [OrderStatus::Filled, OrderStatus::Canceled], 2, "4000.00", "7000.00"))]
+#[case::list_partial((true, false, 1, 2, false), ("1.000", "1.000", [OrderStatus::Canceled, OrderStatus::Filled], 1, "4000.00", "7000.00"))]
+#[case::mixed_full((false, false, 0, 2, false), ("2.000", "0.000", [OrderStatus::Filled, OrderStatus::Canceled], 2, "4000.00", "7000.00"))]
+#[case::mixed_partial((false, false, 0, 2, false), ("1.000", "1.000", [OrderStatus::Canceled, OrderStatus::Filled], 1, "4000.00", "7000.00"))]
+#[case::mixed_list_full((true, false, 0, 2, false), ("2.000", "0.000", [OrderStatus::Filled, OrderStatus::Canceled], 2, "4000.00", "7000.00"))]
+#[case::mixed_list_partial((true, false, 0, 2, false), ("1.000", "1.000", [OrderStatus::Canceled, OrderStatus::Filled], 1, "4000.00", "7000.00"))]
+#[case::resting_same_book((false, false, 1, 1, true), ("2.000", "0.000", [OrderStatus::Filled, OrderStatus::Canceled], 2, "3000.00", "3000.00"))]
+fn test_cross_instrument_oto_immediate_sibling_fills(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] scenario: (bool, bool, usize, usize, bool),
+    #[case] expected: (&str, &str, [OrderStatus; 2], usize, &str, &str),
+    #[values(false, true)] deferred: bool,
+) {
+    let (list_marketable, oco, first_index, second_index, late_market) = scenario;
+    let (first_qty, second_qty, statuses, canceled_index, first_px, second_px) = expected;
+
+    let instruments = [
+        InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone()),
+        InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+            id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+            ..crypto_perpetual_ethusdt.clone()
+        }),
+        InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+            id: InstrumentId::from("SOLUSDT-PERP.BINANCE"),
+            ..crypto_perpetual_ethusdt
+        }),
+    ];
+
+    let config = SimulatedVenueConfig::builder()
+        .venue(instruments[0].id().venue)
+        .oms_type(OmsType::Hedging)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1000000 USDT")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .liquidity_consumption(!late_market)
+        .oto_full_trigger(true)
+        .build()
+        .unwrap();
+    let exchange = get_exchange_with_config(config);
+    let cache = exchange.borrow().cache().clone();
+    for instrument in &instruments {
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+    }
+
+    let events = capture_order_events(cache.clone(), deferred);
+    let parent_id = ClientOrderId::from("OTO-PARENT");
+    let first_id = ClientOrderId::from("OTO-FIRST");
+    let second_id = ClientOrderId::from("OTO-SECOND");
+    let parent = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instruments[0].id())
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("4001.00"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![first_id, second_id])
+        .build();
+    let mut orders = vec![parent];
+
+    for (index, id, sibling, price) in [
+        (first_index, first_id, second_id, "3000.00"),
+        (second_index, second_id, first_id, "3000.00"),
+    ] {
+        let mut builder = OrderTestBuilder::new(OrderType::Limit);
+        builder
+            .instrument_id(instruments[index].id())
+            .client_order_id(id)
+            .parent_order_id(parent_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("2.000"))
+            .price(Price::from(price));
+
+        if oco {
+            builder
+                .contingency_type(ContingencyType::Oco)
+                .linked_order_ids(vec![sibling]);
+        }
+
+        orders.push(builder.build());
+    }
+
+    for order in &orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .update_order(&TestOrderEventStubs::submitted(
+                order,
+                AccountId::test_default(),
+            ))
+            .unwrap();
+    }
+
+    let parent_quote = QuoteTick::new(
+        instruments[0].id(),
+        Price::from("4000.00"),
+        Price::from("4001.00"),
+        Quantity::from(first_qty),
+        Quantity::from("2.000"),
+        1.into(),
+        1.into(),
+    );
+
+    for (index, bid, ask, qty) in [
+        (1, "4000.00", "4001.00", first_qty),
+        (2, "7000.00", "7001.00", "2.000"),
+    ]
+    .into_iter()
+    .filter(|_| !late_market)
+    {
+        let quote = QuoteTick::new(
+            instruments[index].id(),
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(qty),
+            Quantity::from(qty),
+            1.into(),
+            1.into(),
+        );
+        exchange.borrow_mut().process_quote_tick(&quote).unwrap();
+    }
+
+    if list_marketable {
+        exchange
+            .borrow_mut()
+            .process_quote_tick(&parent_quote)
+            .unwrap();
+    }
+
+    let list = OrderList::new(
+        OrderListId::from("OTO-LIST"),
+        instruments[0].id(),
+        StrategyId::test_default(),
+        orders.iter().map(OrderAny::client_order_id).collect(),
+        2.into(),
+    );
+
+    let command = SubmitOrderList::new(
+        TraderId::test_default(),
+        None,
+        StrategyId::test_default(),
+        list,
+        orders.iter().map(|o| o.init_event().clone()).collect(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        2.into(),
+        None,
+    );
+    exchange
+        .borrow_mut()
+        .send(TradingCommand::SubmitOrderList(command));
+    exchange.borrow_mut().process(2.into());
+    if !list_marketable {
+        exchange
+            .borrow_mut()
+            .process_quote_tick(&parent_quote)
+            .unwrap();
+    }
+
+    if late_market {
+        let quote = QuoteTick::new(
+            instruments[first_index].id(),
+            Price::from("4000.00"),
+            Price::from("4001.00"),
+            Quantity::from("2.000"),
+            Quantity::from("2.000"),
+            3.into(),
+            3.into(),
+        );
+        exchange.borrow_mut().process_quote_tick(&quote).unwrap();
+    }
+
+    let fills: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.client_order_id != parent_id => Some((
+                fill.client_order_id,
+                fill.instrument_id,
+                fill.last_qty,
+                fill.last_px,
+            )),
+            _ => None,
+        })
+        .collect();
+
+    let cancels: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Canceled(cancel) => Some((cancel.client_order_id, cancel.instrument_id)),
+            _ => None,
+        })
+        .collect();
+
+    let expected_fills: Vec<_> = [
+        (
+            first_id,
+            instruments[first_index].id(),
+            Quantity::from(first_qty),
+            Price::from(first_px),
+        ),
+        (
+            second_id,
+            instruments[second_index].id(),
+            Quantity::from(second_qty),
+            Price::from(second_px),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, _, qty, _)| !qty.is_zero())
+    .collect();
+    assert_eq!(fills, expected_fills);
+    assert_eq!(
+        cancels,
+        vec![(
+            orders[canceled_index].client_order_id(),
+            orders[canceled_index].instrument_id()
+        )]
+    );
+
+    if deferred {
+        events
+            .borrow()
+            .iter()
+            .try_for_each(|event| cache.borrow_mut().update_order(event).map(|_| ()))
+            .unwrap();
+    }
+
+    let cache = cache.borrow();
+    let first = cache.order(&first_id).unwrap();
+    let second = cache.order(&second_id).unwrap();
+    assert_eq!(first.filled_qty(), Quantity::from(first_qty));
+    assert_eq!(second.filled_qty(), Quantity::from(second_qty));
+    assert_eq!([first.status(), second.status()], statuses);
+}
+
+#[rstest]
+fn test_cross_instrument_oto_prefill_cancel_retains_partial_fills(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] deferred: bool,
+) {
+    let instruments = [
+        InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone()),
+        InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+            id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+            ..crypto_perpetual_ethusdt.clone()
+        }),
+        InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+            id: InstrumentId::from("SOLUSDT-PERP.BINANCE"),
+            ..crypto_perpetual_ethusdt
+        }),
+    ];
+
+    let config = SimulatedVenueConfig::builder()
+        .venue(instruments[0].id().venue)
+        .oms_type(OmsType::Hedging)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1000000 USDT")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .liquidity_consumption(true)
+        .oto_full_trigger(true)
+        .build()
+        .unwrap();
+    let exchange = get_exchange_with_config(config);
+    let cache = exchange.borrow().cache().clone();
+    for instrument in &instruments {
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+    }
+
+    let events = capture_order_events(cache.clone(), deferred);
+    let parent_id = ClientOrderId::from("OTO-PARENT");
+    let ids = [
+        ClientOrderId::from("OTO-FIRST"),
+        ClientOrderId::from("OTO-SECOND"),
+        ClientOrderId::from("OTO-THIRD"),
+    ];
+    let parent = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instruments[0].id())
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("1500.00"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(ids.to_vec())
+        .build();
+    let mut orders = vec![parent];
+
+    for (id, index, price) in [
+        (ids[0], 1, "3000.00"),
+        (ids[1], 1, "3100.00"),
+        (ids[2], 2, "6000.00"),
+    ] {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instruments[index].id())
+            .client_order_id(id)
+            .parent_order_id(parent_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("2.000"))
+            .price(Price::from(price))
+            .build();
+        orders.push(order);
+    }
+
+    for order in &orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .update_order(&TestOrderEventStubs::submitted(
+                order,
+                AccountId::test_default(),
+            ))
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .send(TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                order,
+                TraderId::test_default(),
+                None,
+                None,
+                UUID4::new(),
+                0.into(),
+            )));
+    }
+
+    exchange.borrow_mut().process(0.into());
+
+    for (index, bid, ask, qty, ts) in [
+        (0, "1499.00", "1500.00", "2.000", 1),
+        (1, "4000.00", "4001.00", "1.000", 2),
+        (1, "2000.00", "2001.00", "2.000", 3),
+    ] {
+        let quote = QuoteTick::new(
+            instruments[index].id(),
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(qty),
+            Quantity::from(qty),
+            ts.into(),
+            ts.into(),
+        );
+        exchange.borrow_mut().process_quote_tick(&quote).unwrap();
+    }
+
+    if deferred {
+        events
+            .borrow()
+            .iter()
+            .filter(|event| matches!(event, OrderEventAny::Accepted(_)))
+            .try_for_each(|event| cache.borrow_mut().update_order(event).map(|_| ()))
+            .unwrap();
+    }
+
+    let pending = OrderPendingUpdateSpec::builder()
+        .instrument_id(instruments[1].id())
+        .client_order_id(ids[1])
+        .account_id(AccountId::test_default())
+        .build();
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingUpdate(pending))
+        .unwrap();
+    exchange
+        .borrow_mut()
+        .send(TradingCommand::ModifyOrder(ModifyOrder::new(
+            TraderId::test_default(),
+            None,
+            StrategyId::test_default(),
+            instruments[1].id(),
+            ids[1],
+            None,
+            None,
+            Some(Price::from("2500.00")),
+            None,
+            UUID4::new(),
+            3.into(),
+            None,
+            None,
+        )));
+    exchange.borrow_mut().process(3.into());
+
+    let quote = QuoteTick::new(
+        instruments[1].id(),
+        Price::from("4500.00"),
+        Price::from("4501.00"),
+        Quantity::from("1.000"),
+        Quantity::from("1.000"),
+        4.into(),
+        4.into(),
+    );
+    exchange.borrow_mut().process_quote_tick(&quote).unwrap();
+    assert_eq!(
+        cache.borrow().order(&ids[0]).unwrap().filled_qty(),
+        Quantity::from(if deferred { "0.000" } else { "1.000" })
+    );
+
+    let quote = QuoteTick::new(
+        instruments[2].id(),
+        Price::from("7000.00"),
+        Price::from("7001.00"),
+        Quantity::from("1.000"),
+        Quantity::from("1.000"),
+        5.into(),
+        5.into(),
+    );
+    exchange.borrow_mut().process_quote_tick(&quote).unwrap();
+
+    let fills: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.client_order_id != parent_id => Some((
+                fill.client_order_id,
+                fill.instrument_id,
+                fill.last_qty,
+                fill.last_px,
+            )),
+            _ => None,
+        })
+        .collect();
+
+    let cancels: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Canceled(cancel) => Some((cancel.client_order_id, cancel.instrument_id)),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        vec![
+            (
+                ids[0],
+                instruments[1].id(),
+                Quantity::from("1.000"),
+                Price::from("3000.00")
+            ),
+            (
+                ids[1],
+                instruments[1].id(),
+                Quantity::from("1.000"),
+                Price::from("2500.00")
+            ),
+        ]
+    );
+    assert_eq!(
+        cancels,
+        vec![(ids[0], instruments[1].id()), (ids[2], instruments[2].id())]
+    );
+
+    if deferred {
+        events
+            .borrow()
+            .iter()
+            .filter(|event| !matches!(event, OrderEventAny::Accepted(_)))
+            .try_for_each(|event| cache.borrow_mut().update_order(event).map(|_| ()))
+            .unwrap();
+    }
+
+    let cache = cache.borrow();
+    let states: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let order = cache.order(id).unwrap();
+            (order.status(), order.quantity(), order.filled_qty())
+        })
+        .collect();
+
+    assert_eq!(
+        states,
+        vec![
+            (
+                OrderStatus::Canceled,
+                Quantity::from("2.000"),
+                Quantity::from("1.000")
+            ),
+            (
+                OrderStatus::Filled,
+                Quantity::from("1.000"),
+                Quantity::from("1.000")
+            ),
+            (
+                OrderStatus::Canceled,
+                Quantity::from("1.000"),
+                Quantity::from("0.000")
+            ),
+        ]
+    );
+}
+
+#[rstest]
+fn test_cross_instrument_oto_sibling_fill_cancels_queued_release(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] deferred: bool,
+) {
+    let parent = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+
+    let child = InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+        id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+        raw_symbol: Symbol::from("BTCUSDT"),
+        ..crypto_perpetual_ethusdt
+    });
+
+    let config = SimulatedVenueConfig::builder()
+        .venue(parent.id().venue)
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1000000 USDT")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .oto_full_trigger(true)
+        .build()
+        .unwrap();
+    let exchange = get_exchange_with_config(config);
+    let cache = exchange.borrow().cache().clone();
+    for instrument in [&parent, &child] {
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+    }
+
+    let events = capture_order_events(cache.clone(), deferred);
+    let parent_id = ClientOrderId::from("OTO-PARENT");
+    let first_id = ClientOrderId::from("OTO-FIRST");
+    let second_id = ClientOrderId::from("OTO-SECOND");
+    let parent_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(parent.id())
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("1500.00"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![first_id, second_id])
+        .build();
+    let orders = [
+        parent_order,
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(child.id())
+            .client_order_id(first_id)
+            .parent_order_id(parent_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("2.000"))
+            .price(Price::from("3000.00"))
+            .build(),
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(child.id())
+            .client_order_id(second_id)
+            .parent_order_id(parent_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("2.000"))
+            .price(Price::from("3100.00"))
+            .build(),
+    ];
+
+    for order in &orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .update_order(&TestOrderEventStubs::submitted(
+                order,
+                AccountId::test_default(),
+            ))
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .send(TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                order,
+                TraderId::test_default(),
+                None,
+                None,
+                UUID4::new(),
+                0.into(),
+            )));
+    }
+
+    exchange.borrow_mut().process(0.into());
+    for quote in [
+        QuoteTick::new(
+            child.id(),
+            Price::from("4000.00"),
+            Price::from("4001.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            1.into(),
+            1.into(),
+        ),
+        QuoteTick::new(
+            parent.id(),
+            Price::from("1499.00"),
+            Price::from("1500.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            1.into(),
+            1.into(),
+        ),
+    ] {
+        exchange.borrow_mut().process_quote_tick(&quote).unwrap();
+    }
+
+    if deferred {
+        for event in events.borrow().iter() {
+            cache.borrow_mut().update_order(event).unwrap();
+        }
+
+        events.borrow_mut().clear();
+    }
+
+    let pending = OrderPendingUpdateSpec::builder()
+        .instrument_id(parent.id())
+        .client_order_id(parent_id)
+        .account_id(AccountId::test_default())
+        .build();
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingUpdate(pending))
+        .unwrap();
+    exchange
+        .borrow_mut()
+        .send(TradingCommand::ModifyOrder(ModifyOrder::new(
+            TraderId::test_default(),
+            None,
+            StrategyId::test_default(),
+            parent.id(),
+            parent_id,
+            None,
+            Some(Quantity::from("1.000")),
+            None,
+            None,
+            UUID4::new(),
+            2.into(),
+            None,
+            None,
+        )));
+    exchange.borrow_mut().process(2.into());
+    let child_events: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter(|event| event.instrument_id() == child.id())
+        .cloned()
+        .collect();
+
+    let fills: Vec<_> = child_events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].client_order_id, first_id);
+    assert_eq!(fills[0].instrument_id, child.id());
+    assert_eq!(fills[0].last_qty, Quantity::from("1.000"));
+    assert_eq!(fills[0].last_px, Price::from("4000.00"));
+    assert_eq!(fills[0].liquidity_side, LiquiditySide::Taker);
+    assert_eq!(child_events.iter().filter(|event| matches!(event, OrderEventAny::Accepted(a) if a.client_order_id == second_id)).count(), 0);
+
+    let cancels: Vec<_> = child_events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Canceled(cancel) => Some(cancel),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0].client_order_id, second_id);
+    assert_eq!(cancels[0].instrument_id, child.id());
+    assert_eq!(
+        cancels[0].venue_order_id,
+        Some(VenueOrderId::from("BINANCE-2-2"))
+    );
+
+    for id in [first_id, second_id] {
+        assert!(
+            !exchange
+                .borrow()
+                .get_matching_engine(&child.id())
+                .unwrap()
+                .order_exists(id)
+        );
+    }
+}
+
+fn get_exchange_with_config(config: SimulatedVenueConfig) -> Rc<RefCell<SimulatedExchange>> {
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let exchange = Rc::new(RefCell::new(
+        SimulatedExchange::new(config, cache.clone(), clock.clone()).unwrap(),
+    ));
+
+    let client = BacktestExecutionClient::new(
+        TraderId::test_default(),
+        AccountId::test_default(),
+        &exchange,
+        cache,
+        clock,
+        None,
+        None,
+    );
+    exchange.borrow_mut().register_client(Rc::new(client));
+    exchange
+}
+
+fn capture_order_events(
+    cache: Rc<RefCell<Cache>>,
+    deferred: bool,
+) -> Rc<RefCell<Vec<OrderEventAny>>> {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let captured = events.clone();
+    msgbus::register_order_event_endpoint(
+        MessagingSwitchboard::exec_engine_process(),
+        TypedIntoHandler::from(move |event: OrderEventAny| {
+            if !deferred {
+                cache.borrow_mut().update_order(&event).unwrap();
+            }
+
+            captured.borrow_mut().push(event);
+        }),
+    );
+
+    events
+}
+
+#[rstest]
+#[case::fill(false)]
+#[case::modify(true)]
+fn test_cross_instrument_oto_ouo_update_preserves_child_market(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] modify: bool,
+    #[values(false, true)] deferred: bool,
+    #[values(0, 3)] precision: u8,
+) {
+    let OtoExchange {
+        exchange,
+        events,
+        orders: [parent, first, second],
+    } = setup_cross_instrument_oto(
+        crypto_perpetual_ethusdt,
+        Quantity::new(2.0, precision),
+        if modify {
+            Price::from("5000.00")
+        } else {
+            Price::from("3000.00")
+        },
+        deferred,
+        true,
+        true,
+    );
+
+    let first_id = first.client_order_id();
+
+    for quote in [
+        QuoteTick::new(
+            second.instrument_id(),
+            Price::from("1000.00"),
+            Price::from("1001.00"),
+            Quantity::from("10.000"),
+            Quantity::from("10.000"),
+            1.into(),
+            1.into(),
+        ),
+        QuoteTick::new(
+            parent.instrument_id(),
+            Price::from("1499.00"),
+            Price::from("1500.00"),
+            Quantity::new(2.0, precision),
+            Quantity::new(2.0, precision),
+            1.into(),
+            1.into(),
+        ),
+        QuoteTick::new(
+            second.instrument_id(),
+            Price::from("4000.00"),
+            Price::from("4001.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            2.into(),
+            2.into(),
+        ),
+    ] {
+        exchange.borrow_mut().process_quote_tick(&quote).unwrap();
+    }
+
+    if modify {
+        if deferred {
+            let cache = exchange.borrow().cache().clone();
+            for event in events.borrow().iter() {
+                cache.borrow_mut().update_order(event).unwrap();
+            }
+
+            events.borrow_mut().clear();
+        }
+
+        exchange
+            .borrow_mut()
+            .send(TradingCommand::ModifyOrder(ModifyOrder::new(
+                TraderId::test_default(),
+                None,
+                StrategyId::test_default(),
+                second.instrument_id(),
+                second.client_order_id(),
+                None,
+                Some(Quantity::from("1.000")),
+                None,
+                None,
+                UUID4::new(),
+                2.into(),
+                None,
+                None,
+            )));
+        exchange.borrow_mut().process(2.into());
+    }
+
+    let first_fills = events
+        .borrow()
+        .iter()
+        .filter(|event| {
+            matches!(event,
+        OrderEventAny::Filled(fill) if fill.client_order_id == first_id)
+        })
+        .count();
+
+    let first_updates: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Updated(update) if update.client_order_id == first_id => Some((
+                update.instrument_id,
+                update.quantity,
+                update.quantity.precision,
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(first_fills, 0);
+    assert_eq!(
+        first_updates,
+        vec![(
+            parent.instrument_id(),
+            Quantity::new(1.0, precision),
+            precision
+        )]
+    );
+    exchange
+        .borrow_mut()
+        .process_quote_tick(&QuoteTick::new(
+            parent.instrument_id(),
+            Price::from("2500.00"),
+            Price::from("2501.00"),
+            Quantity::new(10.0, precision),
+            Quantity::new(10.0, precision),
+            3.into(),
+            3.into(),
+        ))
+        .unwrap();
+
+    let fills: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.client_order_id == first_id => Some((
+                fill.instrument_id,
+                fill.last_px,
+                fill.last_qty,
+                fill.last_qty.precision,
+                fill.position_id,
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        vec![(
+            parent.instrument_id(),
+            Price::from("2000.00"),
+            Quantity::new(1.0, precision),
+            precision,
+            Some(PositionId::from("BINANCE-1-1"))
+        )]
+    );
+}
+
+#[rstest]
+fn test_cross_instrument_oto_ouo_update_preserves_deferred_fills(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] deferred: bool,
+) {
+    let OtoExchange {
+        exchange,
+        events,
+        orders: [parent, first, second],
+    } = setup_cross_instrument_oto(
+        crypto_perpetual_ethusdt,
+        Quantity::from("10.000"),
+        Price::from("3000.00"),
+        deferred,
+        true,
+        true,
+    );
+
+    for quote in [
+        QuoteTick::new(
+            second.instrument_id(),
+            Price::from("1000.00"),
+            Price::from("1001.00"),
+            Quantity::from("10.000"),
+            Quantity::from("10.000"),
+            1.into(),
+            1.into(),
+        ),
+        QuoteTick::new(
+            parent.instrument_id(),
+            Price::from("1499.00"),
+            Price::from("1500.00"),
+            Quantity::from("10.000"),
+            Quantity::from("10.000"),
+            1.into(),
+            1.into(),
+        ),
+        QuoteTick::new(
+            first.instrument_id(),
+            Price::from("2500.00"),
+            Price::from("2501.00"),
+            Quantity::from("8.000"),
+            Quantity::from("8.000"),
+            2.into(),
+            2.into(),
+        ),
+        QuoteTick::new(
+            second.instrument_id(),
+            Price::from("4000.00"),
+            Price::from("4001.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            3.into(),
+            3.into(),
+        ),
+    ] {
+        exchange.borrow_mut().process_quote_tick(&quote).unwrap();
+    }
+
+    let first_id = first.client_order_id();
+
+    let updates: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Updated(update) if update.client_order_id == first_id => {
+                Some(update.quantity)
+            }
+            _ => None,
+        })
+        .collect();
+
+    let cancels: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Canceled(cancel) if cancel.client_order_id == first_id => Some((
+                cancel.instrument_id,
+                cancel.venue_order_id.map(|id| id.to_string()),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(updates, Vec::<Quantity>::new());
+    assert_eq!(
+        cancels,
+        vec![(first.instrument_id(), Some("BINANCE-1-2".to_string()))]
+    );
+    assert!(
+        !exchange
+            .borrow()
+            .get_matching_engine(&first.instrument_id())
+            .unwrap()
+            .order_exists(first_id)
+    );
+    let cache = exchange.borrow().cache().clone();
+
+    if deferred {
+        for event in events.borrow().iter() {
+            cache.borrow_mut().update_order(event).unwrap();
+        }
+    }
+
+    let cache = cache.borrow();
+    let first = cache.order(&first_id).unwrap();
+    assert_eq!(first.quantity(), Quantity::from("10.000"));
+    assert_eq!(first.filled_qty(), Quantity::from("8.000"));
+    assert_eq!(first.status(), OrderStatus::Canceled);
+}
+
+#[rstest]
+#[case::whole(0, "0.400", None)]
+#[case::fractional(3, "0.450", Some("0.550"))]
+fn test_cross_instrument_oto_resize_preserves_same_instrument_precision(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] precision: u8,
+    #[case] liquidity: &str,
+    #[case] remaining: Option<&str>,
+    #[values(false, true)] full_trigger: bool,
+    #[values(false, true)] deferred: bool,
+) {
+    let context = setup_cross_instrument_oto(
+        crypto_perpetual_ethusdt,
+        Quantity::new(2.0, precision),
+        Price::from("3000.00"),
+        deferred,
+        full_trigger,
+        false,
+    );
+    close_cross_instrument_oto_parent(&context, full_trigger, deferred, Quantity::from(liquidity));
+    let [_, first, second] = &context.orders;
+
+    let updates: Vec<_> = context
+        .events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Updated(update) if update.client_order_id == first.client_order_id() => {
+                Some((update.quantity, update.quantity.precision))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let cancels = context
+        .events
+        .borrow()
+        .iter()
+        .filter(|event| {
+            matches!(event,
+        OrderEventAny::Canceled(cancel) if cancel.client_order_id == first.client_order_id())
+        })
+        .count();
+
+    let fills: Vec<_> = context
+        .events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.client_order_id == second.client_order_id() => {
+                Some((fill.instrument_id, fill.last_qty, fill.last_px))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut expected_updates = Vec::new();
+    if full_trigger {
+        expected_updates.push((Quantity::new(1.0, precision), precision));
+    }
+
+    if let Some(quantity) = remaining {
+        expected_updates.push((Quantity::from(quantity), precision));
+    }
+
+    assert_eq!(updates, expected_updates);
+    assert_eq!(cancels, usize::from(remaining.is_none()));
+    assert_eq!(
+        fills,
+        if full_trigger {
+            vec![(
+                second.instrument_id(),
+                Quantity::from(liquidity),
+                Price::from("4000.00"),
+            )]
+        } else {
+            Vec::new()
+        }
+    );
+    assert_eq!(
+        context
+            .exchange
+            .borrow()
+            .get_matching_engine(&first.instrument_id())
+            .unwrap()
+            .order_exists(first.client_order_id()),
+        remaining.is_some()
+    );
+}
+
+#[rstest]
+fn test_cross_instrument_oto_resize_cancels_child_once(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] deferred: bool,
+) {
+    let context = setup_cross_instrument_oto(
+        crypto_perpetual_ethusdt,
+        Quantity::from("2.000"),
+        Price::from("3000.00"),
+        deferred,
+        true,
+        true,
+    );
+    close_cross_instrument_oto_parent(&context, true, deferred, Quantity::from("1.000"));
+    let [_, first, second] = &context.orders;
+
+    let cancels: Vec<_> = context
+        .events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Canceled(cancel)
+                if cancel.client_order_id == first.client_order_id() =>
+            {
+                Some((cancel.instrument_id, cancel.venue_order_id))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let fills: Vec<_> = context
+        .events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.client_order_id == second.client_order_id() => {
+                Some((fill.instrument_id, fill.last_qty, fill.last_px))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        cancels,
+        vec![(
+            first.instrument_id(),
+            Some(VenueOrderId::from("BINANCE-1-2"))
+        )]
+    );
+    assert_eq!(
+        fills,
+        vec![(
+            second.instrument_id(),
+            Quantity::from("1.000"),
+            Price::from("4000.00")
+        )]
+    );
+}
+
+struct OtoExchange {
+    exchange: Rc<RefCell<SimulatedExchange>>,
+    events: Rc<RefCell<Vec<OrderEventAny>>>,
+    orders: [OrderAny; 3],
+}
+
+fn setup_cross_instrument_oto(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    quantity: Quantity,
+    other_price: Price,
+    deferred: bool,
+    full_trigger: bool,
+    ouo: bool,
+) -> OtoExchange {
+    let precision = quantity.precision;
+
+    let other = InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+        id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+        raw_symbol: Symbol::from("BTCUSDT"),
+        ..crypto_perpetual_ethusdt.clone()
+    });
+
+    let instrument = InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+        size_precision: precision,
+        size_increment: if precision == 0 {
+            Quantity::from("1")
+        } else {
+            Quantity::from("0.100")
+        },
+        ..crypto_perpetual_ethusdt
+    });
+
+    let config = SimulatedVenueConfig::builder()
+        .venue(instrument.id().venue)
+        .oms_type(OmsType::Hedging)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1000000 USDT")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .oto_full_trigger(full_trigger)
+        .build()
+        .unwrap();
+    let exchange = get_exchange_with_config(config);
+    let cache = exchange.borrow().cache().clone();
+    for asset in [&instrument, &other] {
+        cache.borrow_mut().add_instrument(asset.clone()).unwrap();
+        exchange.borrow_mut().add_instrument(asset.clone()).unwrap();
+    }
+
+    let events = capture_order_events(cache.clone(), deferred);
+    let parent_id = ClientOrderId::from("OTO-OUO-PARENT");
+    let first_id = ClientOrderId::from("OTO-OUO-ETH");
+    let second_id = ClientOrderId::from("OTO-OUO-BTC");
+    let parent = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(quantity)
+        .price(Price::from("1500.00"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![first_id, second_id])
+        .build();
+    let mut first = OrderTestBuilder::new(OrderType::Limit);
+    first
+        .instrument_id(instrument.id())
+        .client_order_id(first_id)
+        .parent_order_id(parent_id)
+        .side(OrderSide::Sell)
+        .quantity(quantity)
+        .price(Price::from("2000.00"));
+
+    if ouo {
+        first
+            .contingency_type(ContingencyType::Ouo)
+            .linked_order_ids(vec![second_id]);
+    }
+
+    let first = first.build();
+    let mut second = OrderTestBuilder::new(OrderType::Limit);
+    second
+        .instrument_id(other.id())
+        .client_order_id(second_id)
+        .parent_order_id(parent_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from_raw(quantity.raw(), 3))
+        .price(other_price);
+
+    if ouo {
+        second
+            .contingency_type(ContingencyType::Ouo)
+            .linked_order_ids(vec![first_id]);
+    }
+
+    let second = second.build();
+
+    for order in [&parent, &first, &second] {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .update_order(&TestOrderEventStubs::submitted(
+                order,
+                AccountId::test_default(),
+            ))
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .send(TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                order,
+                TraderId::test_default(),
+                None,
+                None,
+                UUID4::new(),
+                0.into(),
+            )));
+    }
+
+    exchange.borrow_mut().process(0.into());
+
+    OtoExchange {
+        exchange,
+        events,
+        orders: [parent, first, second],
+    }
+}
+
+fn close_cross_instrument_oto_parent(
+    context: &OtoExchange,
+    full_trigger: bool,
+    deferred: bool,
+    liquidity: Quantity,
+) {
+    let [parent, _, second] = &context.orders;
+    for quote in [
+        QuoteTick::new(
+            second.instrument_id(),
+            Price::from("4000.00"),
+            Price::from("4001.00"),
+            liquidity,
+            liquidity,
+            1.into(),
+            1.into(),
+        ),
+        QuoteTick::new(
+            parent.instrument_id(),
+            Price::from("1499.00"),
+            Price::from("1500.00"),
+            Quantity::new(1.0, parent.quantity().precision),
+            Quantity::new(1.0, parent.quantity().precision),
+            1.into(),
+            1.into(),
+        ),
+    ] {
+        context
+            .exchange
+            .borrow_mut()
+            .process_quote_tick(&quote)
+            .unwrap();
+    }
+
+    if deferred {
+        let cache = context.exchange.borrow().cache().clone();
+        for event in context.events.borrow().iter() {
+            cache.borrow_mut().update_order(event).unwrap();
+        }
+    }
+
+    context.events.borrow_mut().clear();
+
+    let command = if full_trigger {
+        TradingCommand::ModifyOrder(ModifyOrder::new(
+            parent.trader_id(),
+            None,
+            parent.strategy_id(),
+            parent.instrument_id(),
+            parent.client_order_id(),
+            None,
+            Some(Quantity::new(1.0, parent.quantity().precision)),
+            None,
+            None,
+            UUID4::new(),
+            2.into(),
+            None,
+            None,
+        ))
+    } else {
+        TradingCommand::CancelOrder(CancelOrder::new(
+            parent.trader_id(),
+            None,
+            parent.strategy_id(),
+            parent.instrument_id(),
+            parent.client_order_id(),
+            None,
+            UUID4::new(),
+            2.into(),
+            None,
+            None,
+        ))
+    };
+
+    context.exchange.borrow_mut().send(command);
+    context.exchange.borrow_mut().process(2.into());
+}
+
+#[rstest]
+fn test_same_instrument_oto_resize_preserves_valid_quantity_precision(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] full_trigger: bool,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+        size_increment: Quantity::from("0.100"),
+        ..crypto_perpetual_ethusdt
+    });
+
+    let config = SimulatedVenueConfig::builder()
+        .venue(instrument.id().venue)
+        .oms_type(OmsType::Hedging)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1000000 USDT")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .oto_full_trigger(full_trigger)
+        .build()
+        .unwrap();
+    let exchange = get_exchange_with_config(config);
+    let cache = exchange.borrow().cache().clone();
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    exchange
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    let events = capture_order_events(cache.clone(), deferred);
+    let parent_id = ClientOrderId::from("OTO-PRECISION-PARENT");
+    let child_id = ClientOrderId::from("OTO-PRECISION-CHILD");
+    let parent = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("1500.00"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![child_id])
+        .build();
+    let child = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(child_id)
+        .parent_order_id(parent_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("2000.00"))
+        .build();
+
+    for order in [&parent, &child] {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .update_order(&TestOrderEventStubs::submitted(
+                order,
+                AccountId::test_default(),
+            ))
+            .unwrap();
+        exchange
+            .borrow_mut()
+            .send(TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                order,
+                TraderId::test_default(),
+                None,
+                None,
+                UUID4::new(),
+                0.into(),
+            )));
+    }
+
+    exchange.borrow_mut().process(0.into());
+    exchange
+        .borrow_mut()
+        .process_quote_tick(&QuoteTick::new(
+            instrument.id(),
+            Price::from("1499.00"),
+            Price::from("1500.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            1.into(),
+            1.into(),
+        ))
+        .unwrap();
+    exchange
+        .borrow_mut()
+        .process_quote_tick(&QuoteTick::new(
+            instrument.id(),
+            Price::from("1599.00"),
+            Price::from("1600.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            2.into(),
+            2.into(),
+        ))
+        .unwrap();
+
+    if deferred {
+        for event in events.borrow().iter() {
+            cache.borrow_mut().update_order(event).unwrap();
+        }
+    }
+
+    events.borrow_mut().clear();
+    exchange
+        .borrow_mut()
+        .send(TradingCommand::ModifyOrder(ModifyOrder::new(
+            parent.trader_id(),
+            None,
+            parent.strategy_id(),
+            instrument.id(),
+            parent_id,
+            None,
+            Some(Quantity::from("1.550")),
+            None,
+            None,
+            UUID4::new(),
+            2.into(),
+            None,
+            None,
+        )));
+    exchange.borrow_mut().process(2.into());
+
+    let updates: Vec<_> = events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Updated(update) => Some((
+                update.client_order_id,
+                update.quantity,
+                update.quantity.precision,
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        updates,
+        vec![
+            (parent_id, Quantity::from("1.550"), 3),
+            (child_id, Quantity::from("1.550"), 3)
+        ]
+    );
+    assert_eq!(
+        exchange
+            .borrow()
+            .get_matching_engine(&instrument.id())
+            .unwrap()
+            .order_exists(child_id),
+        !full_trigger
     );
 }

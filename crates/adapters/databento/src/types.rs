@@ -29,7 +29,7 @@ use ustr::Ustr;
 use super::enums::{DatabentoStatisticType, DatabentoStatisticUpdateAction};
 
 /// Subscription acknowledgement event from the Databento gateway.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SubscriptionAckEvent {
     /// The schema that was acknowledged.
     pub schema: String,
@@ -342,5 +342,22 @@ impl CustomDataTrait for DatabentoStatistics {
     fn from_json(value: serde_json::Value) -> anyhow::Result<Arc<dyn CustomDataTrait>> {
         let parsed: Self = serde_json::from_value(value)?;
         Ok(Arc::new(parsed))
+    }
+}
+
+/// Registers Databento custom data types.
+///
+/// Safe to call multiple times (idempotent via internal `Once` guards).
+pub fn register_databento_custom_data() {
+    #[cfg(feature = "arrow")]
+    {
+        nautilus_serialization::ensure_custom_data_registered::<DatabentoImbalance>();
+        nautilus_serialization::ensure_custom_data_registered::<DatabentoStatistics>();
+    }
+
+    #[cfg(not(feature = "arrow"))]
+    {
+        let _ = nautilus_model::data::ensure_custom_data_json_registered::<DatabentoImbalance>();
+        let _ = nautilus_model::data::ensure_custom_data_json_registered::<DatabentoStatistics>();
     }
 }

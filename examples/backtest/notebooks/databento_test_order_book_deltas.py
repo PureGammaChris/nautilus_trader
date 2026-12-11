@@ -22,28 +22,33 @@ Example of databento test order book deltas.
 # # Databento order-book deltas
 #
 # Load the tracked ESM4 MBO sample and replay it through the Rust-native book
-# imbalance actor with an L3 matching engine.
+# imbalance strategy in explicit dry-run mode with an L3 matching engine.
+# Signals are reported; no order commands are sent, including during shutdown.
 
 # %%
+from decimal import Decimal
 from pathlib import Path
 
 from nautilus_trader.adapters.databento import DatabentoDataLoader
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.config import BacktestEngineConfig
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import BookType
 from nautilus_trader.model import Currency
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import Quantity
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import Venue
-from nautilus_trader.trading import BookImbalanceActorConfig
+from nautilus_trader.trading import OrderBookImbalanceConfig
 
 
 # %%
 if __name__ == "__main__":
     repo_root = Path(__file__).resolve().parents[3]
     data_dir = repo_root / "test_data" / "databento" / "order_book_deltas_catalog" / "databento"
+
     loader = DatabentoDataLoader(
         repo_root / "crates" / "adapters" / "databento" / "publishers.json",
     )
@@ -59,6 +64,7 @@ if __name__ == "__main__":
     engine = BacktestEngine(
         BacktestEngineConfig(trader_id=TraderId.from_str("BACKTESTER-001")),
     )
+
     XCME = Venue("XCME")
     USD = Currency.from_str("USD")
     engine.add_venue(
@@ -68,15 +74,22 @@ if __name__ == "__main__":
         base_currency=USD,
         starting_balances=[Money(1_000_000, USD)],
         book_type=BookType.L3_MBO,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
 
     for instrument in instruments:
         engine.add_instrument(instrument)
     engine.add_data(deltas)
-    engine.add_builtin_actor(
-        "BookImbalanceActor",
-        BookImbalanceActorConfig(
-            instrument_ids=[instruments[0].id],
+    engine.add_builtin_strategy(
+        "OrderBookImbalance",
+        OrderBookImbalanceConfig(
+            instrument_id=instruments[0].id,
+            max_trade_size=Quantity.from_str("1"),
+            book_type=BookType.L3_MBO,
+            dry_run=True,
             log_interval=1_000,
         ),
     )

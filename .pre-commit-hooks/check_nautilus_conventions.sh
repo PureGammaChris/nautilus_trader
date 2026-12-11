@@ -6,6 +6,7 @@
 # 3. std::fmt conventions: import Debug/Display (use as `impl Debug`/`impl Display`),
 #    but fully qualify std::fmt::Formatter and std::fmt::Result (do not import them)
 # 4. debug_struct should always use stringify! macro for its value
+# 5. Deprecated Atomic::fetch_update is banned (renamed to try_update upstream)
 #
 # Use '// nautilus-import-ok' comment to allow specific exceptions
 
@@ -16,6 +17,9 @@ if ! command -v rg &> /dev/null; then
   echo "WARNING: ripgrep not found, skipping Nautilus convention checks"
   exit 0
 fi
+
+# shellcheck source=.pre-commit-hooks/workspace_search.bash
+source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
 
 # Color output
 RED='\033[0;31m'
@@ -29,9 +33,9 @@ echo "Checking for fully qualified Nautilus types..."
 # Use rg with context (-B 5) to get surrounding lines in one pass
 # Format: file:line:content (with -- separators for context)
 # Exclude nautilus_macros: proc-macros generate code for other crates; fully qualified paths required
-output=$(rg -n -B 5 \
+output=$(rg_workspace -n -B 5 \
   --no-heading \
-  --glob '!crates/persistence/macros/**' \
+  --glob '!crates/macros/**' \
   'nautilus_[a-z_]+(?:::[a-z_]+)+::[A-Z][A-Za-z0-9_]+' \
   crates examples \
   --type rust \
@@ -133,7 +137,7 @@ fi # end of if [[ -z "$output" ]]
 echo "Checking for box-style banner comments..."
 
 BANNER_VIOLATIONS=0
-banner_output=$(rg -n --no-heading '^\s*// ={5,}' crates --type rust 2> /dev/null || true)
+banner_output=$(rg_workspace -n --no-heading '^\s*// ={5,}' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$banner_output" ]]; then
   echo
@@ -164,7 +168,7 @@ echo "Checking for std::fmt convention violations..."
 FMT_VIOLATIONS=0
 
 # Check 1: impl std::fmt::Debug should be impl Debug
-fmt_debug_output=$(rg -n --no-heading 'impl\s+std::fmt::Debug' crates --type rust 2> /dev/null || true)
+fmt_debug_output=$(rg_workspace -n --no-heading 'impl\s+std::fmt::Debug' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$fmt_debug_output" ]]; then
   echo
@@ -181,7 +185,7 @@ if [[ -n "$fmt_debug_output" ]]; then
 fi
 
 # Check 1b: impl std::fmt::Display should be impl Display
-fmt_display_output=$(rg -n --no-heading 'impl\s+std::fmt::Display' crates --type rust 2> /dev/null || true)
+fmt_display_output=$(rg_workspace -n --no-heading 'impl\s+std::fmt::Display' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$fmt_display_output" ]]; then
   echo
@@ -199,7 +203,7 @@ fi
 
 # Check 2: Formatter and Result should not be imported from std::fmt
 # Match patterns like: use std::fmt::Formatter, use std::fmt::{..., Formatter, ...}
-fmt_import_output=$(rg -n --no-heading 'use\s+std::fmt::\{[^}]*(Formatter|Result)[^}]*\}|use\s+std::fmt::(Formatter|Result)\b' crates --type rust 2> /dev/null || true)
+fmt_import_output=$(rg_workspace -n --no-heading 'use\s+std::fmt::\{[^}]*(Formatter|Result)[^}]*\}|use\s+std::fmt::(Formatter|Result)\b' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$fmt_import_output" ]]; then
   echo
@@ -218,7 +222,7 @@ fi
 
 # Check 3: fmt::Formatter and fmt::Result should be std::fmt::Formatter and std::fmt::Result
 # This catches the pattern where someone does `use std::fmt;` then uses `fmt::Formatter`
-fmt_shorthand_output=$(rg -n --no-heading '\bfmt::(Formatter|Result)\b' crates --type rust 2> /dev/null | grep -v 'std::fmt::' | grep -v '::core::fmt::' | grep -v 'core::fmt::' || true)
+fmt_shorthand_output=$(rg_workspace -n --no-heading '\bfmt::(Formatter|Result)\b' crates --type rust 2> /dev/null | grep -v 'std::fmt::' | grep -v '::core::fmt::' | grep -v 'core::fmt::' || true)
 
 if [[ -n "$fmt_shorthand_output" ]]; then
   echo
@@ -237,7 +241,7 @@ fi
 # Check 4: Bare Formatter< usage (not preceded by std::fmt:: or core::fmt:: or fmt::)
 # This catches direct usage like `f: &mut Formatter<'_>` without qualification
 # Excludes fmt::Formatter which is caught by Check 3
-bare_formatter_output=$(rg -n --no-heading '\bFormatter<' crates --type rust 2> /dev/null | grep -v 'std::fmt::Formatter' | grep -v '::core::fmt::Formatter' | grep -v 'core::fmt::Formatter' | grep -v 'fmt::Formatter' | grep -v '/generated/' || true)
+bare_formatter_output=$(rg_workspace -n --no-heading '\bFormatter<' crates --type rust 2> /dev/null | grep -v 'std::fmt::Formatter' | grep -v '::core::fmt::Formatter' | grep -v 'core::fmt::Formatter' | grep -v 'fmt::Formatter' | grep -v '/generated/' || true)
 
 if [[ -n "$bare_formatter_output" ]]; then
   echo
@@ -255,7 +259,7 @@ fi
 
 # Check 5: debug_struct should use stringify! macro, not string literals
 # Catches: debug_struct("TypeName") - should be debug_struct(stringify!(TypeName))
-debug_struct_output=$(rg -n --no-heading 'debug_struct\("[A-Z]' crates --type rust 2> /dev/null || true)
+debug_struct_output=$(rg_workspace -n --no-heading 'debug_struct\("[A-Z]' crates --type rust 2> /dev/null || true)
 
 if [[ -n "$debug_struct_output" ]]; then
   echo
@@ -289,7 +293,7 @@ fi
 echo "Checking for ', got' phrasing..."
 
 # Search for ", got" followed by space, punctuation, or end-of-line
-got_output=$(rg -n ', got[[:space:][:punct:]]|, got$' \
+got_output=$(rg_workspace -n ', got[[:space:][:punct:]]|, got$' \
   crates python examples \
   --type rust --type py \
   --glob '!docs/**' \
@@ -316,7 +320,7 @@ fi
 echo "Checking for fully qualified macro calls..."
 
 MACRO_VIOLATIONS=0
-macro_output=$(rg -n --no-heading \
+macro_output=$(rg_workspace -n --no-heading \
   'nautilus_(common|trading)::(nautilus_actor|nautilus_strategy)!' \
   crates examples \
   --type rust \
@@ -362,27 +366,29 @@ echo "Checking Python submodule registrations..."
 # plumbing) must not appear here: register a single class into an existing submodule instead, as
 # nautilus-system does for `Controller` in the trading module.
 EXPECTED_PYO3_MODULES="analysis nautilus_analysis::python::analysis
+aperiodic nautilus_aperiodic::python::aperiodic
 architect_ax nautilus_architect_ax::python::architect_ax
 backtest nautilus_backtest::python::backtest
 betfair nautilus_betfair::python::betfair
 binance nautilus_binance::python::binance
-bitmex nautilus_bitmex::python::bitmex
 blockchain nautilus_blockchain::python::blockchain
 bybit nautilus_bybit::python::bybit
+coinapi nautilus_coinapi::python::coinapi
 coinbase nautilus_coinbase::python::coinbase
 common nautilus_common::python::common
 core nautilus_core::python::core
-cryptography nautilus_cryptography::python::cryptography
 data nautilus_data::python::data
 databento nautilus_databento::python::databento
 deribit nautilus_deribit::python::deribit
 derive nautilus_derive::python::derive
 dydx nautilus_dydx::python::dydx
 execution nautilus_execution::python::execution
+finfeed nautilus_finfeed::python::finfeed
 hyperliquid nautilus_hyperliquid::python::hyperliquid
 indicators nautilus_indicators::python::indicators
 infrastructure nautilus_infrastructure::python::infrastructure
 interactive_brokers nautilus_interactive_brokers::python::interactive_brokers
+kalshi nautilus_kalshi::python::kalshi
 kraken nautilus_kraken::python::kraken
 lighter nautilus_lighter::python::lighter
 live nautilus_live::python::live
@@ -413,12 +419,13 @@ if [ -f "$PYO3_LIB" ]; then
       t = substr($0, RSTART, RLENGTH); gsub(/wrap_pymodule!\(|\)/, "", t)
       print name " " t; name = ""
     }
-  ' | sort)
+  ' | LC_ALL=C sort)
 
-  expected_pairs=$(echo "$EXPECTED_PYO3_MODULES" | sed '/^$/d' | sort)
+  expected_pairs=$(echo "$EXPECTED_PYO3_MODULES" | sed '/^$/d' | LC_ALL=C sort)
 
-  added=$(comm -13 <(echo "$expected_pairs") <(echo "$actual_pairs") || true)
-  removed=$(comm -23 <(echo "$expected_pairs") <(echo "$actual_pairs") || true)
+  # comm returns zero for differences, so a failed comparison must stop the check
+  added=$(LC_ALL=C comm -13 <(echo "$expected_pairs") <(echo "$actual_pairs"))
+  removed=$(LC_ALL=C comm -23 <(echo "$expected_pairs") <(echo "$actual_pairs"))
 
   if [[ -n "$added" ]]; then
     while IFS= read -r pair; do
@@ -474,8 +481,35 @@ else
   echo "Python submodule registrations skipped ($PYO3_LIB not found)"
 fi
 
+# Check for deprecated Atomic::fetch_update (renamed to try_update upstream)
+echo "Checking for deprecated fetch_update usage..."
+
+FETCH_UPDATE_VIOLATIONS=0
+fetch_update_output=$(rg_workspace -n --no-heading '\.fetch_update\b' crates examples --type rust 2> /dev/null | grep -v ':[0-9]*:[[:space:]]*//' || true)
+
+if [[ -n "$fetch_update_output" ]]; then
+  echo
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^([^:]+):([0-9]+):(.*)$ ]]; then
+      file="${BASH_REMATCH[1]}"
+      line_num="${BASH_REMATCH[2]}"
+      line_content="${BASH_REMATCH[3]}"
+      echo -e "${RED}Error:${NC} Use try_update instead of deprecated fetch_update in $file:$line_num"
+      echo "  ${line_content:0:100}"
+      FETCH_UPDATE_VIOLATIONS=$((FETCH_UPDATE_VIOLATIONS + 1))
+    fi
+  done <<< "$fetch_update_output"
+
+  echo
+  echo -e "${RED}Found $FETCH_UPDATE_VIOLATIONS deprecated fetch_update violation(s)${NC}"
+  echo
+  echo -e "${YELLOW}To fix:${NC} Replace .fetch_update( with .try_update( (drop-in rename)"
+else
+  echo "No deprecated fetch_update usage found"
+fi
+
 # Exit with error if any violations found
-if [ $VIOLATIONS -gt 0 ] || [ $BANNER_VIOLATIONS -gt 0 ] || [ $FMT_VIOLATIONS -gt 0 ] || [ "$GOT_VIOLATIONS" -gt 0 ] || [ $MACRO_VIOLATIONS -gt 0 ] || [ $MODULE_VIOLATIONS -gt 0 ]; then
+if [ $VIOLATIONS -gt 0 ] || [ $BANNER_VIOLATIONS -gt 0 ] || [ $FMT_VIOLATIONS -gt 0 ] || [ "$GOT_VIOLATIONS" -gt 0 ] || [ $MACRO_VIOLATIONS -gt 0 ] || [ $MODULE_VIOLATIONS -gt 0 ] || [ $FETCH_UPDATE_VIOLATIONS -gt 0 ]; then
   exit 1
 fi
 

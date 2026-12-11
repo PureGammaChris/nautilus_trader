@@ -40,7 +40,7 @@ pub mod tokenized_asset;
 #[cfg(any(test, feature = "test-support"))]
 pub mod stubs;
 
-use std::{fmt::Display, str::FromStr};
+use std::{any::Any, fmt::Display, str::FromStr};
 
 use enum_dispatch::enum_dispatch;
 use nautilus_core::{
@@ -53,6 +53,7 @@ use nautilus_core::{
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
+use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
 pub use crate::instruments::{
@@ -77,12 +78,65 @@ pub use crate::instruments::{
     synthetic::{SyntheticInstrument, SyntheticInstrumentError},
     tick_scheme::{
         FixedTickScheme, TickScheme, TickSchemeError, TickSchemeRule, TieredTickScheme,
-        tick_scheme_rule_from_name,
+        get_tick_scheme, list_tick_schemes, register_tick_scheme, tick_scheme_rule_from_name,
     },
     tokenized_asset::TokenizedAsset,
 };
+
+/// Instrument family selector used by streaming persistence filters.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, strum::EnumIter, Serialize, Deserialize,
+)]
+pub enum NautilusInstrumentType {
+    BettingInstrument,
+    BinaryOption,
+    Cfd,
+    Commodity,
+    CryptoFuture,
+    CryptoFuturesSpread,
+    CryptoOption,
+    CryptoOptionSpread,
+    CryptoPerpetual,
+    CurrencyPair,
+    Equity,
+    FuturesContract,
+    FuturesSpread,
+    IndexInstrument,
+    OptionContract,
+    OptionSpread,
+    PerpetualContract,
+    TokenizedAsset,
+}
+
+impl FromStr for NautilusInstrumentType {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "BettingInstrument" | "Betting" | "betting_instrument" => Ok(Self::BettingInstrument),
+            "BinaryOption" | "binary_option" => Ok(Self::BinaryOption),
+            "Cfd" | "cfd" => Ok(Self::Cfd),
+            "Commodity" | "commodity" => Ok(Self::Commodity),
+            "CryptoFuture" | "crypto_future" => Ok(Self::CryptoFuture),
+            "CryptoFuturesSpread" | "crypto_futures_spread" => Ok(Self::CryptoFuturesSpread),
+            "CryptoOption" | "crypto_option" => Ok(Self::CryptoOption),
+            "CryptoOptionSpread" | "crypto_option_spread" => Ok(Self::CryptoOptionSpread),
+            "CryptoPerpetual" | "crypto_perpetual" => Ok(Self::CryptoPerpetual),
+            "CurrencyPair" | "currency_pair" => Ok(Self::CurrencyPair),
+            "Equity" | "equity" => Ok(Self::Equity),
+            "FuturesContract" | "futures_contract" => Ok(Self::FuturesContract),
+            "FuturesSpread" | "futures_spread" => Ok(Self::FuturesSpread),
+            "IndexInstrument" | "index_instrument" => Ok(Self::IndexInstrument),
+            "OptionContract" | "option_contract" => Ok(Self::OptionContract),
+            "OptionSpread" | "option_spread" => Ok(Self::OptionSpread),
+            "PerpetualContract" | "perpetual_contract" => Ok(Self::PerpetualContract),
+            "TokenizedAsset" | "tokenized_asset" => Ok(Self::TokenizedAsset),
+            _ => anyhow::bail!("Invalid `NautilusInstrumentType`: '{s}'"),
+        }
+    }
+}
 use crate::{
-    enums::{AssetClass, InstrumentClass, OptionKind},
+    enums::{AssetClass, InstrumentClass, OptionKind, OrderSide},
     identifiers::{InstrumentId, Symbol, Venue},
     types::{
         Currency, ERROR_PRICE, Money, Price, Quantity,
@@ -194,7 +248,7 @@ fn is_usd_equivalent_currency(currency: Currency) -> bool {
 }
 
 #[enum_dispatch]
-pub trait Instrument: 'static + Send {
+pub trait Instrument: Any + Send {
     fn tick_scheme(&self) -> Option<Ustr> {
         None
     }
@@ -213,20 +267,27 @@ pub trait Instrument: 'static + Send {
     }
 
     fn id(&self) -> InstrumentId;
+
     fn symbol(&self) -> Symbol {
         self.id().symbol
     }
+
     fn venue(&self) -> Venue {
         self.id().venue
     }
 
     fn raw_symbol(&self) -> Symbol;
+
     fn asset_class(&self) -> AssetClass;
+
     fn instrument_class(&self) -> InstrumentClass;
 
     fn underlying(&self) -> Option<Ustr>;
+
     fn base_currency(&self) -> Option<Currency>;
+
     fn quote_currency(&self) -> Currency;
+
     fn settlement_currency(&self) -> Currency;
 
     /// # Panics
@@ -244,24 +305,38 @@ pub trait Instrument: 'static + Send {
     }
 
     fn isin(&self) -> Option<Ustr>;
+
     fn option_kind(&self) -> Option<OptionKind>;
+
     fn exchange(&self) -> Option<Ustr>;
+
     fn strike_price(&self) -> Option<Price>;
+
+    fn strike_currency(&self) -> Option<Currency> {
+        None
+    }
+
     fn strategy_type(&self) -> Option<Ustr> {
         None
     }
 
     fn activation_ns(&self) -> Option<UnixNanos>;
+
     fn expiration_ns(&self) -> Option<UnixNanos>;
+
     fn has_expiration(&self) -> bool {
         self.instrument_class().has_expiration()
     }
 
     fn allows_negative_price(&self) -> bool {
-        self.instrument_class().allows_negative_price()
+        // Inverse valuation divides by price, so it requires a positive price
+        let instrument_class = self.instrument_class();
+        instrument_class.allows_negative_price()
+            && !instrument_class.divides_notional_by_price(self.is_inverse())
     }
 
     fn is_inverse(&self) -> bool;
+
     fn is_quanto(&self) -> bool {
         self.base_currency().is_some_and(|base_currency| {
             self.settlement_currency() != base_currency
@@ -273,29 +348,34 @@ pub trait Instrument: 'static + Send {
     }
 
     fn price_precision(&self) -> u8;
+
     fn size_precision(&self) -> u8;
+
     fn price_increment(&self) -> Price;
+
     fn size_increment(&self) -> Quantity;
 
     fn multiplier(&self) -> Quantity;
+
     fn lot_size(&self) -> Option<Quantity>;
+
     fn max_quantity(&self) -> Option<Quantity>;
+
     fn min_quantity(&self) -> Option<Quantity>;
+
     fn max_notional(&self) -> Option<Money>;
+
     fn min_notional(&self) -> Option<Money>;
+
     fn max_price(&self) -> Option<Price>;
+
     fn min_price(&self) -> Option<Price>;
 
     fn margin_init(&self) -> Decimal {
         dec!(0)
     }
+
     fn margin_maint(&self) -> Decimal {
-        dec!(0)
-    }
-    fn maker_fee(&self) -> Decimal {
-        dec!(0)
-    }
-    fn taker_fee(&self) -> Decimal {
         dec!(0)
     }
 
@@ -303,6 +383,7 @@ pub trait Instrument: 'static + Send {
     fn info(&self) -> Option<&Params>;
 
     fn ts_event(&self) -> UnixNanos;
+
     fn ts_init(&self) -> UnixNanos;
 
     fn min_price_increment_precision(&self) -> u8 {
@@ -355,10 +436,10 @@ pub trait Instrument: 'static + Send {
     ///
     /// # Errors
     ///
-    /// Returns an error when `price` is a sentinel value or would require rounding.
+    /// Returns an error if `price` is a sentinel value or would require rounding.
     #[inline(always)]
     fn try_normalize_price(&self, price: Price) -> CorrectnessResult<Price> {
-        if price == ERROR_PRICE {
+        if price.precision == ERROR_PRICE.precision {
             return Err(CorrectnessError::InvalidValue {
                 param: "price".to_string(),
                 value: "ERROR_PRICE".to_string(),
@@ -405,7 +486,6 @@ pub trait Instrument: 'static + Send {
 
         let precision_diff = FIXED_PRECISION.saturating_sub(precision);
         let scale = PriceRaw::pow(10, u32::from(precision_diff));
-
         if price.raw() % scale != 0 {
             return Err(CorrectnessError::PredicateViolation {
                 message: format!(
@@ -480,7 +560,7 @@ pub trait Instrument: 'static + Send {
     ///
     /// # Errors
     ///
-    /// Returns an error when `quantity` is undefined or would require rounding.
+    /// Returns an error if `quantity` is undefined or would require rounding.
     #[inline(always)]
     fn try_normalize_qty(&self, quantity: Quantity) -> CorrectnessResult<Quantity> {
         if quantity.is_undefined() {
@@ -514,7 +594,6 @@ pub trait Instrument: 'static + Send {
 
         let precision_diff = FIXED_PRECISION.saturating_sub(precision);
         let scale = QuantityRaw::pow(10, u32::from(precision_diff));
-
         if !quantity.raw().is_multiple_of(scale) {
             return Err(CorrectnessError::PredicateViolation {
                 message: format!(
@@ -547,8 +626,12 @@ pub trait Instrument: 'static + Send {
         if last_px.is_zero() {
             anyhow::bail!("`last_price` was zero when calculating base quantity");
         }
+
         let precision = u32::from(self.min_size_increment_precision());
-        let value = (quantity.as_decimal() / last_px)
+        let value = quantity
+            .as_decimal()
+            .checked_div(last_px)
+            .ok_or_else(|| anyhow::anyhow!("Base quantity exceeds Decimal bounds"))?
             .round_dp_with_strategy(precision, RoundingStrategy::MidpointNearestEven);
         Quantity::from_decimal_dp(value, self.size_precision()).map_err(Into::into)
     }
@@ -564,10 +647,16 @@ pub trait Instrument: 'static + Send {
 
     /// Calculates the notional value for the given quantity and price.
     ///
+    /// Inverse instruments value notional in the base currency as `quantity * multiplier / price`,
+    /// or as `quantity` in the quote currency when `use_quote_for_inverse` is set. Premium-based
+    /// inverse instruments, such as coin-settled options, quote the premium in the base currency,
+    /// so their base notional is `quantity * multiplier * price`.
+    ///
     /// # Errors
     ///
-    /// Returns an error if base-denominated inverse valuation lacks a base currency or positive
-    /// price, or if the result cannot be represented as [`Money`].
+    /// Returns an error if base-denominated inverse valuation lacks a base currency, if a
+    /// non-premium inverse instrument receives a nonpositive price, or if the result cannot be
+    /// represented as [`Money`].
     #[inline(always)]
     fn try_calculate_notional_value(
         &self,
@@ -594,6 +683,7 @@ pub trait Instrument: 'static + Send {
             quantity,
             price,
             self.multiplier(),
+            self.instrument_class(),
             self.is_inverse(),
             use_quote_inverse,
             currency,
@@ -628,6 +718,7 @@ pub trait Instrument: 'static + Send {
             if increment.is_zero() {
                 return None;
             }
+
             let base = (value / increment).floor() * increment;
             let result = base - Decimal::from(n) * increment;
             Price::from_decimal_dp(result, self.price_precision()).ok()?
@@ -656,6 +747,7 @@ pub trait Instrument: 'static + Send {
             if increment.is_zero() {
                 return None;
             }
+
             let base = (value / increment).ceil() * increment;
             let result = base + Decimal::from(n) * increment;
             Price::from_decimal_dp(result, self.price_precision()).ok()?
@@ -670,10 +762,33 @@ pub trait Instrument: 'static + Send {
         Some(price)
     }
 
+    /// Returns the tick at or below a buy limit or at or above a sell limit,
+    /// then steps `n` ticks away from the limit. Returns `None` outside the price grid.
+    fn next_price_from_decimal(&self, side: OrderSide, value: Decimal, n: i32) -> Option<Price> {
+        let precision = self.price_precision();
+        let price = match self.tick_scheme_rule() {
+            Some(rule) => rule.next_price_from_decimal(side, value, n, precision)?,
+            None => tick_scheme::next_price_on_increment(
+                side,
+                value,
+                n,
+                self.price_increment(),
+                precision,
+            )?,
+        };
+
+        if self.min_price().is_some_and(|min| price < min)
+            || self.max_price().is_some_and(|max| price > max)
+        {
+            return None;
+        }
+
+        Some(price)
+    }
+
     #[inline]
     fn next_bid_prices(&self, value: f64, n: usize) -> Vec<Price> {
         let mut prices = Vec::with_capacity(n);
-
         for i in 0..n {
             let Ok(i) = i32::try_from(i) else { break };
             if let Some(price) = self.next_bid_price(value, i) {
@@ -689,7 +804,6 @@ pub trait Instrument: 'static + Send {
     #[inline]
     fn next_ask_prices(&self, value: f64, n: usize) -> Vec<Price> {
         let mut prices = Vec::with_capacity(n);
-
         for i in 0..n {
             let Ok(i) = i32::try_from(i) else { break };
             if let Some(price) = self.next_ask_price(value, i) {
@@ -707,11 +821,14 @@ pub(crate) fn try_notional_value(
     quantity: Quantity,
     price: Price,
     multiplier: Quantity,
+    instrument_class: InstrumentClass,
     is_inverse: bool,
     use_quote_for_inverse: bool,
     currency: Currency,
 ) -> anyhow::Result<Money> {
-    let amount = if is_inverse && !use_quote_for_inverse {
+    let amount = if is_inverse && use_quote_for_inverse {
+        quantity.as_decimal()
+    } else if instrument_class.divides_notional_by_price(is_inverse) {
         anyhow::ensure!(
             price.is_positive(),
             "price must be positive for inverse notional valuation"
@@ -721,8 +838,6 @@ pub(crate) fn try_notional_value(
             .checked_mul(multiplier.as_decimal())
             .and_then(|value| value.checked_div(price.as_decimal()))
             .ok_or_else(|| anyhow::anyhow!("inverse notional calculation overflow"))?
-    } else if is_inverse {
-        quantity.as_decimal()
     } else {
         quantity
             .as_decimal()
@@ -768,8 +883,46 @@ mod tests {
         types::{ERROR_PRICE, Money, PRICE_ERROR, PRICE_UNDEF, QUANTITY_UNDEF},
     };
 
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_try_normalize_price_rejects_wei_scale_against_standard_instrument(
+        audusd_sim: CurrencyPair,
+    ) {
+        let wei_price =
+            Price::from_wei(alloy_primitives::U256::from(1_000_000_000_000_000_000_u64));
+
+        let error = audusd_sim.try_normalize_price(wei_price).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`price` raw scale does not match instrument price precision, price precision was 18, instrument price precision was {}",
+                audusd_sim.price_precision()
+            )
+        );
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_try_normalize_qty_rejects_wei_scale_against_standard_instrument(
+        audusd_sim: CurrencyPair,
+    ) {
+        let wei_qty =
+            Quantity::from_wei(alloy_primitives::U256::from(1_000_000_000_000_000_000_u64));
+
+        let error = audusd_sim.try_normalize_qty(wei_qty).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`quantity` raw scale does not match instrument size precision, quantity precision was 18, instrument size precision was {}",
+                audusd_sim.size_precision()
+            )
+        );
+    }
+
     pub(super) fn default_price_increment(precision: u8) -> Price {
-        let step = 10f64.powi(-i32::from(precision));
+        let step = 10_f64.powi(-i32::from(precision));
         Price::new(step, precision)
     }
 
@@ -889,6 +1042,8 @@ mod tests {
     #[rstest]
     #[case(Price::from("10000"), "10000.00")]
     #[case(Price::from("10000.0000"), "10000.00")]
+    #[case(Price::from("0"), "0.00")]
+    #[case(Price::from("0.0000"), "0.00")]
     fn try_normalize_price_rewrites_grid_aligned_values(
         currency_pair_btcusdt: CurrencyPair,
         #[case] input: Price,
@@ -1145,6 +1300,23 @@ mod tests {
     }
 
     #[rstest]
+    #[case(OrderSide::Buy, dec!(10000.000000000000000001), 0, "10000.00")]
+    #[case(OrderSide::Sell, dec!(10000.000000000000000001), 0, "10000.01")]
+    #[case(OrderSide::Buy, dec!(10000.00), 1, "9999.99")]
+    #[case(OrderSide::Sell, dec!(10000.00), 1, "10000.01")]
+    fn decimal_tick_navigation(
+        currency_pair_btcusdt: CurrencyPair,
+        #[case] side: OrderSide,
+        #[case] value: Decimal,
+        #[case] offset: i32,
+        #[case] expected: &str,
+    ) {
+        let result = currency_pair_btcusdt.next_price_from_decimal(side, value, offset);
+
+        assert_eq!(result, Some(Price::from(expected)));
+    }
+
+    #[rstest]
     fn tick_navigation_uses_tick_scheme() {
         let instrument = CurrencyPair::builder()
             .instrument_id(InstrumentId::from("TEST.VENUE"))
@@ -1167,6 +1339,10 @@ mod tests {
         );
         assert_eq!(instrument.next_bid_price(1.23, 0), Some(Price::new(1.2, 2)));
         assert_eq!(instrument.next_ask_price(1.23, 0), Some(Price::new(1.3, 2)));
+        assert_eq!(
+            instrument.next_price_from_decimal(OrderSide::Sell, dec!(1.200000000000000001), 0),
+            Some(Price::from("1.30")),
+        );
     }
 
     #[rstest]
@@ -1303,6 +1479,34 @@ mod tests {
     }
 
     #[rstest]
+    fn base_quantity_out_of_range_returns_error(currency_pair_btcusdt: CurrencyPair) {
+        let error = currency_pair_btcusdt
+            .try_calculate_base_quantity(Quantity::from("1000000000"), Price::from("0.00001"))
+            .unwrap_err();
+
+        let expected = Quantity::from_decimal_dp(
+            dec!(100000000000000),
+            currency_pair_btcusdt.size_precision(),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.downcast_ref::<CorrectnessError>(), Some(&expected));
+    }
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn base_quantity_decimal_overflow_returns_error(currency_pair_btcusdt: CurrencyPair) {
+        let error = currency_pair_btcusdt
+            .try_calculate_base_quantity(
+                Quantity::from("10000000000000"),
+                Price::from("0.0000000000000001"),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "Base quantity exceeds Decimal bounds");
+    }
+
+    #[rstest]
     #[case(f64::NAN)]
     #[case(f64::INFINITY)]
     #[case(1e30)] // Finite but not representable as a Decimal
@@ -1333,6 +1537,7 @@ mod tests {
         let start = 10_000.0;
         let bids = currency_pair_btcusdt.next_bid_prices(start, 5);
         assert_eq!(bids.len(), 5);
+
         for i in 1..bids.len() {
             assert!(bids[i] < bids[i - 1]);
         }
@@ -1343,6 +1548,7 @@ mod tests {
         let start = 10_000.0;
         let asks = currency_pair_btcusdt.next_ask_prices(start, 5);
         assert_eq!(asks.len(), 5);
+
         for i in 1..asks.len() {
             assert!(asks[i] > asks[i - 1]);
         }
@@ -1506,7 +1712,7 @@ mod tests {
             currency_pair_btcusdt.price_precision(),
             currency_pair_btcusdt.min_price_increment_precision(),
         );
-        let step = 10f64.powi(-i32::from(rounding_precision));
+        let step = 10_f64.powi(-i32::from(rounding_precision));
         let base_even_multiple = 42.0;
         let base_value = step * base_even_multiple;
         let delta = step / 2000.0;
@@ -1587,30 +1793,46 @@ mod tests {
     }
 
     #[rstest]
-    fn notional_inverse_base(xbtusd_inverse_perp: CryptoPerpetual) {
-        let quantity = xbtusd_inverse_perp.make_qty(100.0, None);
-        let price = xbtusd_inverse_perp.make_price(50_000.0);
-        let notional = xbtusd_inverse_perp.calculate_notional_value(quantity, price, Some(false));
+    fn notional_inverse_base(btcusd_inverse_perp: CryptoPerpetual) {
+        let quantity = btcusd_inverse_perp.make_qty(100.0, None);
+        let price = btcusd_inverse_perp.make_price(50_000.0);
+        let notional = btcusd_inverse_perp.calculate_notional_value(quantity, price, Some(false));
+
         let expected = Money::new(
-            100.0 * xbtusd_inverse_perp.multiplier().as_f64() * (1.0 / 50_000.0),
-            xbtusd_inverse_perp.base_currency().unwrap(),
+            100.0 * btcusd_inverse_perp.multiplier().as_f64() * (1.0 / 50_000.0),
+            btcusd_inverse_perp.base_currency().unwrap(),
         );
+
         assert_eq!(notional, expected);
     }
 
     #[rstest]
-    fn notional_inverse_quote_use_quote(xbtusd_inverse_perp: CryptoPerpetual) {
-        let quantity = xbtusd_inverse_perp.make_qty(100.0, None);
-        let price = xbtusd_inverse_perp.make_price(50_000.0);
-        let notional = xbtusd_inverse_perp.calculate_notional_value(quantity, price, Some(true));
-        let expected = Money::new(100.0, xbtusd_inverse_perp.quote_currency());
+    fn notional_inverse_quote_use_quote(btcusd_inverse_perp: CryptoPerpetual) {
+        let quantity = btcusd_inverse_perp.make_qty(100.0, None);
+        let price = btcusd_inverse_perp.make_price(50_000.0);
+        let notional = btcusd_inverse_perp.calculate_notional_value(quantity, price, Some(true));
+        let expected = Money::new(100.0, btcusd_inverse_perp.quote_currency());
         assert_eq!(notional, expected);
     }
 
     #[rstest]
-    fn try_notional_inverse_zero_price_returns_error(xbtusd_inverse_perp: CryptoPerpetual) {
-        let result = xbtusd_inverse_perp.try_calculate_notional_value(
-            xbtusd_inverse_perp.make_qty(100.0, None),
+    fn notional_inverse_option_values_premium_in_base(mut crypto_option_btc_deribit: CryptoOption) {
+        crypto_option_btc_deribit.is_inverse = true;
+        crypto_option_btc_deribit.multiplier = Quantity::from("0.01");
+
+        let notional = crypto_option_btc_deribit.calculate_notional_value(
+            Quantity::from("10.0"),
+            Price::from("0.020"),
+            None,
+        );
+
+        assert_eq!(notional, Money::from("0.002 BTC"));
+    }
+
+    #[rstest]
+    fn try_notional_inverse_zero_price_returns_error(btcusd_inverse_perp: CryptoPerpetual) {
+        let result = btcusd_inverse_perp.try_calculate_notional_value(
+            btcusd_inverse_perp.make_qty(100.0, None),
             Price::new(0.0, 1),
             Some(false),
         );
@@ -1638,6 +1860,7 @@ mod tests {
             Quantity::from("9000000000"),
             Price::from("9000000000"),
             Quantity::from("9000000000"),
+            InstrumentClass::Spot,
             false,
             false,
             Currency::USD(),
@@ -1809,7 +2032,7 @@ mod tests {
 
     proptest! {
         #[rstest]
-        fn make_price_qty_fuzz(input in 0.0001f64..1e8) {
+        fn make_price_qty_fuzz(input in 0.0001_f64..1e8) {
             let instrument = currency_pair_btcusdt();
             let price = instrument.make_price(input);
             prop_assert!(price.as_f64().is_finite());
@@ -1938,12 +2161,12 @@ mod tests {
     #[case::dp14(Decimal::new(100_000_000_000_000_000, 14), Decimal::new(2, 0), 500.0)]
     #[case::dp15(Decimal::new(1_000_000_000_000_000_000, 15), Decimal::new(2, 0), 500.0)]
     #[case::dp16(
-        Decimal::from_i128_with_scale(10_000_000_000_000_000_000i128, 16),
+        Decimal::from_i128_with_scale(10_000_000_000_000_000_000_i128, 16),
         Decimal::new(2, 0),
         500.0
     )]
     #[case::dp17(
-        Decimal::from_i128_with_scale(100_000_000_000_000_000_000i128, 17),
+        Decimal::from_i128_with_scale(100_000_000_000_000_000_000_i128, 17),
         Decimal::new(2, 0),
         500.0
     )]
@@ -2101,5 +2324,27 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(instrument_class.has_expiration(), expected);
+    }
+
+    #[rstest]
+    #[case::linear(false, true)]
+    #[case::inverse(true, false)]
+    fn test_crypto_future_allows_negative_price(
+        mut crypto_future_btcusdt: CryptoFuture,
+        #[case] is_inverse: bool,
+        #[case] expected: bool,
+    ) {
+        crypto_future_btcusdt.is_inverse = is_inverse;
+
+        assert_eq!(crypto_future_btcusdt.allows_negative_price(), expected);
+    }
+
+    #[rstest]
+    fn test_inverse_crypto_option_allows_negative_price(
+        mut crypto_option_btc_deribit: CryptoOption,
+    ) {
+        crypto_option_btc_deribit.is_inverse = true;
+
+        assert!(crypto_option_btc_deribit.allows_negative_price());
     }
 }

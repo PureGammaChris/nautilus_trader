@@ -395,6 +395,10 @@ impl Order for MarketIfTouchedOrder {
         self.voided_qty
     }
 
+    fn non_reopened_voided_qty(&self) -> Quantity {
+        self.non_reopened_voided_qty
+    }
+
     fn leaves_qty(&self) -> Quantity {
         self.leaves_qty
     }
@@ -435,8 +439,22 @@ impl Order for MarketIfTouchedOrder {
         self.ts_last
     }
 
+    fn has_pending_update_command(&self) -> bool {
+        self.core.has_pending_update_command()
+    }
+
+    fn has_pending_cancel_command(&self) -> bool {
+        self.core.has_pending_cancel_command()
+    }
+
     fn events(&self) -> Vec<&OrderEventAny> {
         self.events.iter().collect()
+    }
+
+    fn last_event(&self) -> &OrderEventAny {
+        self.events
+            .last()
+            .expect("Order invariant violated: no events")
     }
 
     fn commissions(&self) -> &IndexMap<Currency, Money> {
@@ -464,7 +482,6 @@ impl Order for MarketIfTouchedOrder {
         };
 
         self.core.apply(event.clone())?;
-
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }
@@ -488,8 +505,7 @@ impl Order for MarketIfTouchedOrder {
             self.trigger_price = trigger_price;
         }
 
-        self.quantity = event.quantity;
-        self.leaves_qty = self.quantity.saturating_sub(self.filled_qty);
+        self.core.apply_updated_quantity(event.quantity);
     }
 
     fn is_triggered(&self) -> Option<bool> {
@@ -541,6 +557,7 @@ impl TryFrom<OrderInitialized> for MarketIfTouchedOrder {
                         "`trigger_price` is required for `MarketIfTouchedOrder` initialization"
                             .to_string(),
                 })?;
+
         let trigger_type =
             event
                 .trigger_type
@@ -548,7 +565,8 @@ impl TryFrom<OrderInitialized> for MarketIfTouchedOrder {
                     message: "`trigger_type` is required for `MarketIfTouchedOrder` initialization"
                         .to_string(),
                 })?;
-        Self::new_checked(
+
+        let mut order = Self::new_checked(
             event.trader_id,
             event.strategy_id,
             event.instrument_id,
@@ -573,7 +591,9 @@ impl TryFrom<OrderInitialized> for MarketIfTouchedOrder {
             event.tags,
             event.event_id,
             event.ts_event,
-        )
+        )?;
+        order.set_init_metadata(event.reconciliation, event.causation_id, event.ts_init);
+        Ok(order)
     }
 }
 
@@ -728,12 +748,14 @@ mod tests {
             .trigger_price(Price::new(100.0, 2))
             .build();
         let mut accepted_order = TestOrderStubs::make_accepted_order(&order);
+
         let state = (
             accepted_order.status(),
             accepted_order.previous_status(),
             accepted_order.ts_last(),
             accepted_order.events().len(),
         );
+
         let event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),

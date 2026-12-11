@@ -106,6 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::info!("Bootstrapped venue next_nonce={next_nonce}");
 
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
+
     let tx = ApproveIntegratorTxInfo {
         context: TxContext {
             account_index: credential.account_index(),
@@ -122,7 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         skip_nonce: 0,
     };
 
-    let l2_signed = sign_tx(&tx, chain_id, &credential.private_key()?, fresh_k());
+    let l2_signed = sign_tx(&tx, chain_id, &credential.private_key()?, fresh_k()?)?;
     let tx_info_str = TxInfoJson::approve_integrator(&tx, &l2_signed, "");
     let request = LighterSendTxRequest::new(tx.tx_type() as u8, tx_info_str);
     log::info!(

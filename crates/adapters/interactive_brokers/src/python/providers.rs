@@ -15,22 +15,24 @@
 
 //! Python bindings for the Interactive Brokers instrument provider.
 
+use nautilus_common::python::config_error_to_pyvalue_err;
 use nautilus_core::python::to_pyruntime_err;
 use nautilus_model::{identifiers::InstrumentId, python::instruments::instrument_any_to_pyobject};
 use pyo3::{prelude::*, types::PyList};
 
 use crate::{
+    config::InteractiveBrokersInstrumentProviderConfig,
     providers::instruments::InteractiveBrokersInstrumentProvider,
     python::conversion::{contract_details_to_pyobject, py_to_contract},
 };
 
 #[cfg(feature = "python")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl InteractiveBrokersInstrumentProvider {
     #[new]
-    fn py_new(config: crate::config::InteractiveBrokersInstrumentProviderConfig) -> Self {
-        Self::new(config)
+    fn py_new(config: InteractiveBrokersInstrumentProviderConfig) -> PyResult<Self> {
+        Self::new(config).map_err(config_error_to_pyvalue_err)
     }
 
     fn __repr__(&self) -> String {
@@ -87,9 +89,8 @@ impl InteractiveBrokersInstrumentProvider {
 
     /// Determine venue from contract using provider configuration.
     #[pyo3(name = "determine_venue")]
-    #[allow(clippy::needless_pass_by_value)]
-    fn py_determine_venue(&self, py: Python<'_>, contract: Py<PyAny>) -> PyResult<String> {
-        let rust_contract = py_to_contract(contract.bind(py))?;
+    fn py_determine_venue(&self, contract: &Bound<'_, PyAny>) -> PyResult<String> {
+        let rust_contract = py_to_contract(contract)?;
         Ok(self.determine_venue(&rust_contract, None).to_string())
     }
 
@@ -107,10 +108,6 @@ impl InteractiveBrokersInstrumentProvider {
     }
 
     /// Save the current instrument cache to disk.
-    ///
-    /// # Arguments
-    ///
-    /// * `cache_path` - Path to the cache file
     ///
     /// # Errors
     ///
@@ -131,10 +128,6 @@ impl InteractiveBrokersInstrumentProvider {
     }
 
     /// Load instrument cache from disk if valid.
-    ///
-    /// # Arguments
-    ///
-    /// * `cache_path` - Path to the cache file
     ///
     /// # Returns
     ///

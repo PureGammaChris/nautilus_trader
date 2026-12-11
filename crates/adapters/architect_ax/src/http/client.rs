@@ -23,20 +23,24 @@ use std::{
         Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use arc_swap::ArcSwapOption;
-use http::{Method, header::USER_AGENT};
+use http::Method;
 use jiff::{Timestamp, civil::Date};
 use nautilus_core::{
-    AtomicMap, AtomicTime, UUID4, consts::NAUTILUS_USER_AGENT, nanos::UnixNanos,
-    string::secret::SecretString, time::get_atomic_clock_realtime,
+    AtomicMap, AtomicTime, UUID4,
+    nanos::UnixNanos,
+    string::secret::{REDACTED, SecretString},
+    time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BookOrder, FundingRateUpdate, TradeTick},
-    enums::{BookType, OrderSide, OrderType, TimeInForce},
+    data::{Bar, BookOrder, FundingRateUpdate, IndexPriceUpdate, TradeTick},
+    enums::{BookType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::AccountState,
+    fees::MakerTakerFeeRates,
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, any::InstrumentAny},
     orderbook::OrderBook,
@@ -44,7 +48,8 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use nautilus_network::{
-    http::HttpClient,
+    backoff::ExponentialBackoff,
+    http::{HttpClient, HttpClientError, HttpRedirectPolicy, create_standard_nautilus_headers},
     ratelimiter::quota::Quota,
     retry::{RetryConfig, RetryError, RetryManager},
 };
@@ -55,33 +60,39 @@ use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use super::{
-    error::AxHttpError,
+    error::{AxErrorResponse, AxHttpError},
     models::{
         AuthenticateApiKeyRequest, AxAuthenticateResponse, AxBalancesResponse, AxBookResponse,
         AxCancelAllOrdersResponse, AxCancelOrderResponse, AxCandle, AxCandleResponse,
         AxCandlesResponse, AxFillsResponse, AxFundingRatesResponse, AxFundingSlotsResponse,
         AxInitialMarginRequirementResponse, AxInstrument, AxInstrumentsResponse,
-        AxOpenOrdersResponse, AxOrderStatusQueryResponse, AxOrdersResponse, AxPlaceOrderResponse,
-        AxPositionsResponse, AxPreviewAggressiveLimitOrderResponse, AxReplaceOrderResponse,
-        AxRiskSnapshotResponse, AxTicker, AxTickerResponse, AxTickersResponse, AxTradesResponse,
-        AxTransactionsResponse, AxWhoAmI, CancelAllOrdersRequest, CancelOrderRequest,
+        AxOpenOrdersResponse, AxOrderDetail, AxOrderRejectReason, AxOrderStatusDetail,
+        AxOrderStatusQueryResponse, AxOrdersResponse, AxPlaceOrderResponse, AxPositionsResponse,
+        AxPreviewAggressiveLimitOrderResponse, AxReplaceOrderResponse, AxRiskSnapshotResponse,
+        AxTicker, AxTickerResponse, AxTickersResponse, AxTradesResponse, AxTransactionsResponse,
+        AxUnderlyingPricesResponse, AxWhoAmI, CancelAllOrdersRequest, CancelOrderRequest,
         PlaceOrderRequest, PreviewAggressiveLimitOrderRequest, ReplaceOrderRequest,
     },
     parse::{
-        parse_account_state, parse_bar, parse_fill_report, parse_funding_rate, parse_instrument,
-        parse_order_detail_status_report, parse_order_status_report, parse_position_status_report,
-        parse_trade_tick,
+        parse_account_state, parse_bar, parse_fill_report, parse_funding_rate, parse_index_price,
+        parse_instrument, parse_order_detail_status_report, parse_order_status,
+        parse_order_status_report, parse_position_status_report, parse_trade_tick,
+        update_order_report_timestamps,
     },
     query::{
         GetBookParams, GetCandleParams, GetCandlesParams, GetFillsParams, GetFundingRatesParams,
         GetFundingSlotsParams, GetInstrumentParams, GetOpenOrdersParams, GetOrderStatusParams,
         GetOrdersParams, GetTickerParams, GetTickersParams, GetTradesParams, GetTransactionsParams,
+        GetUnderlyingPricesParams,
     },
 };
 use crate::common::{
-    consts::{AX_FILLS_MAX_LOOKBACK_DAYS, AX_HTTP_URL, AX_ORDERS_URL},
+    consts::{
+        AX_FILLS_MAX_LOOKBACK_DAYS, AX_HTTP_SANDBOX_URL, AX_HTTP_URL, AX_ORDERS_SANDBOX_URL,
+        AX_ORDERS_URL,
+    },
     credential::Credential,
-    enums::{AxCandleWidth, AxInstrumentState},
+    enums::{AxCandleWidth, AxOrderStatus},
     parse::{ax_timestamp_stn_to_unix_nanos, cid_to_client_order_id, client_order_id_to_cid},
 };
 
@@ -98,9 +109,10 @@ const AX_GLOBAL_RATE_KEY: &str = "architect:global";
 ///
 /// This client handles request/response operations with the AX Exchange API,
 /// returning venue-specific response types. It does not parse to Nautilus domain types.
+/// Order-management operations require `orders_base_url` when `base_url` is a custom endpoint.
 pub struct AxRawHttpClient {
     base_url: String,
-    orders_base_url: String,
+    orders_base_url: Option<String>,
     client: HttpClient,
     credential: Option<Credential>,
     session_token: RwLock<Option<SecretString>>,
@@ -132,6 +144,15 @@ impl AxRawHttpClient {
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    fn orders_base_url(&self) -> Result<&str, AxHttpError> {
+        self.orders_base_url.as_deref().ok_or_else(|| {
+            AxHttpError::ValidationError(
+                "Orders base URL is required for order-management operations with a custom API base URL"
+                    .to_string(),
+            )
+        })
     }
 
     /// Returns a masked version of the API key for logging purposes.
@@ -171,23 +192,20 @@ impl AxRawHttpClient {
         retry_delay_max_ms: u64,
         proxy_url: Option<String>,
     ) -> Result<Self, AxHttpError> {
-        let retry_config = RetryConfig {
+        let retry_config = retry_config(
+            timeout_secs,
             max_retries,
-            initial_delay_ms: retry_delay_ms,
-            max_delay_ms: retry_delay_max_ms,
-            backoff_factor: 2.0,
-            jitter_ms: 1000,
-            operation_timeout_ms: Some(60_000),
-            immediate_first: false,
-            max_elapsed_ms: Some(180_000),
-        };
-
+            retry_delay_ms,
+            retry_delay_max_ms,
+        )?;
         let retry_manager = RetryManager::new(retry_config);
+        let (base_url, orders_base_url) = resolve_base_urls(base_url, orders_base_url);
 
         Ok(Self {
-            base_url: base_url.unwrap_or_else(|| AX_HTTP_URL.to_string()),
-            orders_base_url: orders_base_url.unwrap_or_else(|| AX_ORDERS_URL.to_string()),
+            base_url,
+            orders_base_url,
             client: HttpClient::builder()
+                .redirect_policy(HttpRedirectPolicy::Reject)
                 .headers(Self::default_headers())
                 .keyed_quotas(Self::rate_limiter_quotas())
                 .default_quota(*AX_REST_QUOTA)
@@ -221,23 +239,20 @@ impl AxRawHttpClient {
         retry_delay_max_ms: u64,
         proxy_url: Option<String>,
     ) -> Result<Self, AxHttpError> {
-        let retry_config = RetryConfig {
+        let retry_config = retry_config(
+            timeout_secs,
             max_retries,
-            initial_delay_ms: retry_delay_ms,
-            max_delay_ms: retry_delay_max_ms,
-            backoff_factor: 2.0,
-            jitter_ms: 1000,
-            operation_timeout_ms: Some(60_000),
-            immediate_first: false,
-            max_elapsed_ms: Some(180_000),
-        };
-
+            retry_delay_ms,
+            retry_delay_max_ms,
+        )?;
         let retry_manager = RetryManager::new(retry_config);
+        let (base_url, orders_base_url) = resolve_base_urls(base_url, orders_base_url);
 
         Ok(Self {
-            base_url: base_url.unwrap_or_else(|| AX_HTTP_URL.to_string()),
-            orders_base_url: orders_base_url.unwrap_or_else(|| AX_ORDERS_URL.to_string()),
+            base_url,
+            orders_base_url,
             client: HttpClient::builder()
+                .redirect_policy(HttpRedirectPolicy::Reject)
                 .headers(Self::default_headers())
                 .keyed_quotas(Self::rate_limiter_quotas())
                 .default_quota(*AX_REST_QUOTA)
@@ -261,15 +276,11 @@ impl AxRawHttpClient {
         *self.session_token.write() = Some(token);
     }
 
-    pub(crate) fn has_session_token(&self) -> bool {
-        self.session_token.read().is_some()
-    }
-
     fn default_headers() -> HashMap<String, String> {
-        HashMap::from([
-            (USER_AGENT.to_string(), NAUTILUS_USER_AGENT.to_string()),
-            ("Accept".to_string(), "application/json".to_string()),
-        ])
+        let mut headers: HashMap<String, String> =
+            create_standard_nautilus_headers().into_iter().collect();
+        headers.insert("Accept".to_string(), "application/json".to_string());
+        headers
     }
 
     fn rate_limiter_quotas() -> Vec<(String, Quota)> {
@@ -395,19 +406,10 @@ impl AxRawHttpClient {
         let is_idempotent = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
         let should_retry = |error: &AxHttpError| -> bool { is_idempotent && error.is_retryable() };
 
-        let create_error = |error: RetryError| -> AxHttpError {
-            match error {
-                RetryError::Canceled => {
-                    AxHttpError::Canceled("Adapter disconnecting or shutting down".to_string())
-                }
-                error => AxHttpError::NetworkError(error.to_string()),
-            }
-        };
-
         let cancel_token = self.cancellation_token.read().clone();
 
         self.retry_manager
-            .invocation(endpoint.as_str(), operation, should_retry, create_error)
+            .invocation(endpoint.as_str(), operation, should_retry, retry_error)
             .cancellation_token(&cancel_token)
             .execute()
             .await
@@ -545,17 +547,62 @@ impl AxRawHttpClient {
     ) -> Result<AxAuthenticateResponse, AxHttpError> {
         let request = AuthenticateApiKeyRequest::new(api_key, api_secret, expiration_seconds);
 
-        let body = serde_json::to_vec(&request)
-            .map_err(|e| AxHttpError::JsonError(format!("Failed to serialize request: {e}")))?;
+        let body = serde_json::to_string(&request)
+            .map(SecretString::from)
+            .map_err(|_| {
+                AxHttpError::JsonError("Failed to serialize authentication request".into())
+            })?;
 
-        self.send_request::<AxAuthenticateResponse, ()>(
-            Method::POST,
-            "/authenticate",
-            None,
-            Some(body),
-            false,
-        )
-        .await
+        let endpoint = "/authenticate";
+        let url = format!("{}{endpoint}", self.base_url);
+        let mut headers = Self::default_headers();
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+        let rate_limit_keys = Self::rate_limit_keys(endpoint);
+
+        let operation = || async {
+            let response = self
+                .client
+                .request_with_secret_body(
+                    Method::POST,
+                    url.clone(),
+                    None,
+                    Some(headers.clone()),
+                    body.clone(),
+                    None,
+                    Some(rate_limit_keys.clone()),
+                )
+                .await
+                .map_err(|e| {
+                    let message = match e {
+                        HttpClientError::TimeoutError(_) => "Authentication request timed out",
+                        _ => "Authentication HTTP request failed",
+                    };
+
+                    AxHttpError::NetworkError(message.to_string())
+                })?;
+
+            let status = response.status.as_u16();
+            if !response.status.is_success() {
+                return Err(AxHttpError::UnexpectedStatus {
+                    status,
+                    body: REDACTED.to_string(),
+                });
+            }
+
+            serde_json::from_slice(&response.body).map_err(|_| {
+                AxHttpError::JsonError(format!(
+                    "Failed to deserialize authentication response (HTTP {status})"
+                ))
+            })
+        };
+
+        let cancel_token = self.cancellation_token.read().clone();
+
+        self.retry_manager
+            .invocation(endpoint, operation, |_| false, retry_error)
+            .cancellation_token(&cancel_token)
+            .execute()
+            .await
     }
 
     /// Authenticates using stored credentials or environment variables.
@@ -569,9 +616,9 @@ impl AxRawHttpClient {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - No credentials are available from either source
-    /// - The HTTP request fails
-    /// - The credentials are invalid
+    /// - No credentials are available from either source.
+    /// - The HTTP request fails.
+    /// - The credentials are invalid.
     pub async fn authenticate_auto(
         &self,
         expiration_seconds: i32,
@@ -618,7 +665,7 @@ impl AxRawHttpClient {
         let body = serde_json::to_vec(request)
             .map_err(|e| AxHttpError::JsonError(format!("Failed to serialize request: {e}")))?;
         self.send_request_to_url::<AxPlaceOrderResponse, ()>(
-            &self.orders_base_url,
+            self.orders_base_url()?,
             Method::POST,
             "/place-order",
             None,
@@ -641,7 +688,7 @@ impl AxRawHttpClient {
         let body = serde_json::to_vec(&request)
             .map_err(|e| AxHttpError::JsonError(format!("Failed to serialize request: {e}")))?;
         self.send_request_to_url::<AxCancelOrderResponse, ()>(
-            &self.orders_base_url,
+            self.orders_base_url()?,
             Method::POST,
             "/cancel-order",
             None,
@@ -669,7 +716,7 @@ impl AxRawHttpClient {
         let body = serde_json::to_vec(request)
             .map_err(|e| AxHttpError::JsonError(format!("Failed to serialize request: {e}")))?;
         self.send_request_to_url::<AxReplaceOrderResponse, ()>(
-            &self.orders_base_url,
+            self.orders_base_url()?,
             Method::POST,
             "/replace-order",
             None,
@@ -694,7 +741,7 @@ impl AxRawHttpClient {
         let body = serde_json::to_vec(request)
             .map_err(|e| AxHttpError::JsonError(format!("Failed to serialize request: {e}")))?;
         self.send_request_to_url::<AxCancelAllOrdersResponse, ()>(
-            &self.orders_base_url,
+            self.orders_base_url()?,
             Method::POST,
             "/cancel-all-orders",
             None,
@@ -726,7 +773,7 @@ impl AxRawHttpClient {
         params: &GetOpenOrdersParams,
     ) -> Result<AxOpenOrdersResponse, AxHttpError> {
         self.send_request_to_url::<AxOpenOrdersResponse, _>(
-            &self.orders_base_url,
+            self.orders_base_url()?,
             Method::GET,
             "/open-orders",
             Some(params),
@@ -845,6 +892,28 @@ impl AxRawHttpClient {
         Ok(response.candle)
     }
 
+    /// Fetches underlying (index) prices for a symbol.
+    ///
+    /// # Endpoint
+    /// `GET /underlying-prices`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the response cannot be parsed.
+    pub async fn get_underlying_prices(
+        &self,
+        params: &GetUnderlyingPricesParams,
+    ) -> Result<AxUnderlyingPricesResponse, AxHttpError> {
+        self.send_request::<AxUnderlyingPricesResponse, _>(
+            Method::GET,
+            "/underlying-prices",
+            Some(params),
+            None,
+            true,
+        )
+        .await
+    }
+
     /// Fetches the default page of funding rates for a symbol.
     ///
     /// # Endpoint
@@ -961,7 +1030,7 @@ impl AxRawHttpClient {
     /// Returns an error if the request fails or the response cannot be parsed.
     pub async fn get_transactions(
         &self,
-        transaction_types: Vec<String>,
+        transaction_types: Vec<Ustr>,
         start_timestamp_ns: i64,
         end_timestamp_ns: i64,
     ) -> Result<AxTransactionsResponse, AxHttpError> {
@@ -1040,7 +1109,7 @@ impl AxRawHttpClient {
     ) -> Result<AxOrderStatusQueryResponse, AxHttpError> {
         let params = GetOrderStatusParams::by_order_id(order_id);
         self.send_request_to_url::<AxOrderStatusQueryResponse, _>(
-            &self.orders_base_url,
+            self.orders_base_url()?,
             Method::GET,
             "/order-status",
             Some(&params),
@@ -1064,7 +1133,7 @@ impl AxRawHttpClient {
     ) -> Result<AxOrderStatusQueryResponse, AxHttpError> {
         let params = GetOrderStatusParams::by_client_order_id(client_order_id);
         self.send_request_to_url::<AxOrderStatusQueryResponse, _>(
-            &self.orders_base_url,
+            self.orders_base_url()?,
             Method::GET,
             "/order-status",
             Some(&params),
@@ -1087,7 +1156,7 @@ impl AxRawHttpClient {
         params: &GetOrdersParams,
     ) -> Result<AxOrdersResponse, AxHttpError> {
         self.send_request_to_url::<AxOrdersResponse, _>(
-            &self.orders_base_url,
+            self.orders_base_url()?,
             Method::GET,
             "/orders",
             Some(params),
@@ -1112,7 +1181,7 @@ impl AxRawHttpClient {
         let body = serde_json::to_vec(request)
             .map_err(|e| AxHttpError::JsonError(format!("Failed to serialize request: {e}")))?;
         self.send_request_to_url::<AxInitialMarginRequirementResponse, ()>(
-            &self.orders_base_url,
+            self.orders_base_url()?,
             Method::POST,
             "/initial-margin-requirement",
             None,
@@ -1121,6 +1190,79 @@ impl AxRawHttpClient {
         )
         .await
     }
+}
+
+fn retry_error(e: RetryError) -> AxHttpError {
+    match e {
+        RetryError::Canceled => {
+            AxHttpError::Canceled("Adapter disconnecting or shutting down".to_string())
+        }
+        e => AxHttpError::NetworkError(e.to_string()),
+    }
+}
+
+fn retry_config(
+    timeout_secs: u64,
+    max_retries: u32,
+    retry_delay_ms: u64,
+    retry_delay_max_ms: u64,
+) -> Result<RetryConfig, AxHttpError> {
+    if timeout_secs == 0 {
+        return Err(AxHttpError::ValidationError(
+            "HTTP timeout must be non-zero".to_string(),
+        ));
+    }
+
+    let operation_timeout_ms = timeout_secs.checked_mul(1_000).ok_or_else(|| {
+        AxHttpError::ValidationError("HTTP timeout in milliseconds exceeds u64::MAX".to_string())
+    })?;
+
+    ExponentialBackoff::new(
+        Duration::from_millis(retry_delay_ms),
+        Duration::from_millis(retry_delay_max_ms),
+        2.0,
+        1_000,
+        false,
+    )
+    .map_err(|e| AxHttpError::ValidationError(format!("Invalid retry configuration: {e}")))?;
+
+    Ok(RetryConfig {
+        max_retries,
+        initial_delay_ms: retry_delay_ms,
+        max_delay_ms: retry_delay_max_ms,
+        backoff_factor: 2.0,
+        jitter_ms: 1_000,
+        operation_timeout_ms: Some(operation_timeout_ms),
+        immediate_first: false,
+        max_elapsed_ms: None,
+    })
+}
+
+fn resolve_base_urls(
+    base_url: Option<String>,
+    orders_base_url: Option<String>,
+) -> (String, Option<String>) {
+    let base_url = base_url.map_or_else(|| AX_HTTP_URL.to_string(), normalize_base_url);
+
+    let orders_base_url = match orders_base_url {
+        Some(url) => Some(normalize_base_url(url)),
+        None => match base_url.as_str() {
+            AX_HTTP_URL => Some(AX_ORDERS_URL.to_string()),
+            AX_HTTP_SANDBOX_URL => Some(AX_ORDERS_SANDBOX_URL.to_string()),
+            _ => None,
+        },
+    };
+
+    (base_url, orders_base_url)
+}
+
+fn normalize_base_url(url: String) -> String {
+    let normalized = url.trim_end_matches('/');
+    if normalized.ends_with(':') {
+        return url;
+    }
+
+    normalized.to_string()
 }
 
 /// High-level HTTP client for the Ax REST API.
@@ -1139,9 +1281,9 @@ impl AxRawHttpClient {
 pub struct AxHttpClient {
     pub(crate) inner: Arc<AxRawHttpClient>,
     pub(crate) instruments_cache: Arc<AtomicMap<Ustr, InstrumentAny>>,
+    pub(crate) account_fee_rates: Arc<AtomicMap<Option<Ustr>, MakerTakerFeeRates>>,
     clock: &'static AtomicTime,
     cache_initialized: Arc<AtomicBool>,
-    account_fees: Arc<ArcSwapOption<(Decimal, Decimal)>>,
 }
 
 impl Clone for AxHttpClient {
@@ -1149,9 +1291,9 @@ impl Clone for AxHttpClient {
         Self {
             inner: self.inner.clone(),
             instruments_cache: self.instruments_cache.clone(),
-            cache_initialized: self.cache_initialized.clone(),
+            account_fee_rates: self.account_fee_rates.clone(),
             clock: self.clock,
-            account_fees: self.account_fees.clone(),
+            cache_initialized: self.cache_initialized.clone(),
         }
     }
 }
@@ -1189,9 +1331,9 @@ impl AxHttpClient {
                 proxy_url,
             )?),
             instruments_cache: Arc::new(AtomicMap::new()),
-            cache_initialized: Arc::new(AtomicBool::new(false)),
+            account_fee_rates: Arc::new(AtomicMap::new()),
             clock: get_atomic_clock_realtime(),
-            account_fees: Arc::new(ArcSwapOption::empty()),
+            cache_initialized: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1225,9 +1367,9 @@ impl AxHttpClient {
                 proxy_url,
             )?),
             instruments_cache: Arc::new(AtomicMap::new()),
-            cache_initialized: Arc::new(AtomicBool::new(false)),
+            account_fee_rates: Arc::new(AtomicMap::new()),
             clock: get_atomic_clock_realtime(),
-            account_fees: Arc::new(ArcSwapOption::empty()),
+            cache_initialized: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1295,6 +1437,33 @@ impl AxHttpClient {
         self.cache_initialized.store(true, Ordering::Release);
     }
 
+    pub(crate) fn cache_fresh_instruments(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> Vec<InstrumentAny> {
+        let mut accepted = Vec::with_capacity(instruments.len());
+        self.instruments_cache.rcu(|cache| {
+            accepted.clear();
+
+            for instrument in instruments {
+                let symbol = instrument.raw_symbol().inner();
+                if cache
+                    .get(&symbol)
+                    .is_none_or(|current| current.ts_init() <= instrument.ts_init())
+                {
+                    cache.insert(symbol, instrument.clone());
+                    accepted.push(instrument.clone());
+                }
+            }
+        });
+
+        if !accepted.is_empty() {
+            self.cache_initialized.store(true, Ordering::Release);
+        }
+
+        accepted
+    }
+
     /// Caches a single instrument.
     ///
     /// Any existing instrument with the same symbol will be replaced.
@@ -1339,9 +1508,9 @@ impl AxHttpClient {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - No credentials are available from either source
-    /// - The HTTP request fails
-    /// - The credentials are invalid
+    /// - No credentials are available from either source.
+    /// - The HTTP request fails.
+    /// - The credentials are invalid.
     pub async fn authenticate_auto(
         &self,
         expiration_seconds: i32,
@@ -1360,9 +1529,10 @@ impl AxHttpClient {
     /// Resolves the maker and taker fee rates for the account behind the current credentials.
     ///
     /// AX reports fee rates per account rather than per user, and returns the accounts the
-    /// credentials can act on. The first entry is used, which is the account AX resolves when a
-    /// request carries no explicit selector. The rates are retained so later instrument requests,
-    /// including the periodic refresh, keep reporting them.
+    /// credentials can act on. The first entry's rates are returned and serve as the default
+    /// for fill payloads without an account identifier. Each successful call replaces the
+    /// cached rates for every listed account that supplies both maker and taker rates.
+    /// Instruments do not carry these rates.
     ///
     /// Requires an authenticated client.
     ///
@@ -1385,7 +1555,7 @@ impl AxHttpClient {
 
         if whoami.accounts.len() > 1 {
             log::warn!(
-                "AX credentials cover {} accounts, using fee rates from {}",
+                "AX credentials cover {} accounts, using {} as the fallback for fills without an account ID",
                 whoami.accounts.len(),
                 account.id,
             );
@@ -1396,36 +1566,39 @@ impl AxHttpClient {
         };
 
         let fees = (maker_fee, taker_fee);
-        self.account_fees.store(Some(Arc::new(fees)));
+        let mut rates = AHashMap::new();
+        rates.insert(None, MakerTakerFeeRates::new(maker_fee, taker_fee));
+
+        for account in &whoami.accounts {
+            if let (Some(maker), Some(taker)) = (account.maker_fee, account.taker_fee) {
+                rates.insert(Some(account.id), MakerTakerFeeRates::new(maker, taker));
+            }
+        }
+
+        self.account_fee_rates.store(rates);
 
         Ok(fees)
     }
 
     /// Requests all instruments from Ax.
     ///
-    /// Fee rates fall back to the rates last resolved from `GET /whoami`, and to zero when no
-    /// rates have been resolved.
-    ///
     /// # Errors
     ///
     /// Returns an error if the HTTP request fails or instrument parsing fails.
-    pub async fn request_instruments(
-        &self,
-        maker_fee: Option<Decimal>,
-        taker_fee: Option<Decimal>,
-    ) -> anyhow::Result<Vec<InstrumentAny>> {
+    pub async fn request_instruments(&self) -> anyhow::Result<Vec<InstrumentAny>> {
+        let ts_init = self.generate_ts_init();
         let resp = self
             .inner
             .get_instruments()
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let (maker_fee, taker_fee) = self.resolve_fees(maker_fee, taker_fee);
-        let ts_init = self.generate_ts_init();
+        let ts_event = self.generate_ts_init();
 
         let mut instruments: Vec<InstrumentAny> = Vec::new();
+
         for inst in &resp.instruments {
-            if inst.state == AxInstrumentState::Delisted {
+            if inst.delisted_at.is_some() {
                 log::debug!("Skipping delisted instrument: {}", inst.symbol);
                 continue;
             }
@@ -1436,7 +1609,7 @@ impl AxHttpClient {
                 continue;
             }
 
-            match parse_instrument(inst, maker_fee, taker_fee, ts_init, ts_init) {
+            match parse_instrument(inst, ts_event, ts_init) {
                 Ok(instrument) => instruments.push(instrument),
                 Err(e) => {
                     log::warn!("Failed to parse instrument {}: {e}", inst.symbol);
@@ -1449,56 +1622,20 @@ impl AxHttpClient {
 
     /// Requests a single instrument from Ax by symbol.
     ///
-    /// Fee rates fall back to the rates last resolved from `GET /whoami`, and to zero when no
-    /// rates have been resolved.
-    ///
     /// # Errors
     ///
     /// Returns an error if the HTTP request fails or instrument parsing fails.
-    pub async fn request_instrument(
-        &self,
-        symbol: Ustr,
-        maker_fee: Option<Decimal>,
-        taker_fee: Option<Decimal>,
-    ) -> anyhow::Result<InstrumentAny> {
+    pub async fn request_instrument(&self, symbol: Ustr) -> anyhow::Result<InstrumentAny> {
+        let ts_init = self.generate_ts_init();
         let resp = self
             .inner
             .get_instrument(symbol)
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let (maker_fee, taker_fee) = self.resolve_fees(maker_fee, taker_fee);
-        let ts_init = self.generate_ts_init();
+        let ts_event = self.generate_ts_init();
 
-        parse_instrument(&resp, maker_fee, taker_fee, ts_init, ts_init)
-    }
-
-    fn resolve_fees(
-        &self,
-        maker_fee: Option<Decimal>,
-        taker_fee: Option<Decimal>,
-    ) -> (Decimal, Decimal) {
-        let resolved = self.account_fees.load();
-
-        let Some(&(resolved_maker, resolved_taker)) = resolved.as_deref() else {
-            // Either rate missing becomes zero, so warn on a partial argument too
-            if (maker_fee.is_none() || taker_fee.is_none()) && self.inner.has_session_token() {
-                log::warn!(
-                    "Building instruments with zero fees: authenticated but account fee rates \
-                     were never resolved"
-                );
-            }
-
-            return (
-                maker_fee.unwrap_or(Decimal::ZERO),
-                taker_fee.unwrap_or(Decimal::ZERO),
-            );
-        };
-
-        (
-            maker_fee.unwrap_or(resolved_maker),
-            taker_fee.unwrap_or(resolved_taker),
-        )
+        parse_instrument(&resp, ts_event, ts_init)
     }
 
     /// Requests an order book snapshot from Ax and builds a Nautilus [`OrderBook`].
@@ -1579,7 +1716,7 @@ impl AxHttpClient {
     /// - The instrument is not found in the cache.
     /// - The HTTP request fails.
     /// - Trade parsing fails.
-    pub async fn request_trade_ticks(
+    pub async fn request_trades(
         &self,
         symbol: Ustr,
         limit: Option<i32>,
@@ -1666,6 +1803,48 @@ impl AxHttpClient {
         }
 
         Ok(bars)
+    }
+
+    /// Requests the latest underlying price for an instrument as a Nautilus [`IndexPriceUpdate`].
+    ///
+    /// AX publishes underlying prices only while the underlying trades, so the latest price can
+    /// be hours old. Returns `None` when AX has no underlying price for the symbol.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument is not cached, the HTTP request fails, AX returns a row
+    /// for another symbol, or the price cannot be parsed.
+    pub async fn request_index_price(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<Option<IndexPriceUpdate>> {
+        let symbol = instrument_id.symbol.inner();
+        let mut params = GetUnderlyingPricesParams::new(symbol);
+        params.limit = Some(1);
+        params.sort_ts = Some("desc".to_string());
+
+        let response = self
+            .inner
+            .get_underlying_prices(&params)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let Some(latest) = response.underlying_prices.first() else {
+            return Ok(None);
+        };
+
+        anyhow::ensure!(
+            latest.symbol == symbol,
+            "AX underlying price for {symbol} carried symbol {}",
+            latest.symbol
+        );
+
+        // Resolve after the response so a refresh during the request sets the precision
+        let instrument = self
+            .get_instrument(&symbol)
+            .ok_or_else(|| anyhow::anyhow!("Instrument {symbol} not found in cache"))?;
+        let ts_init = self.generate_ts_init();
+        parse_index_price(latest, &instrument, ts_init).map(Some)
     }
 
     /// Requests funding rates from Ax and parses them to Nautilus types.
@@ -1856,14 +2035,38 @@ impl AxHttpClient {
         &self,
         account_id: AccountId,
     ) -> anyhow::Result<AccountState> {
-        let response = self
-            .inner
-            .get_balances()
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?;
+        // Time-bound the snapshot so a hung /risk-snapshot cannot stall connect
+        const RISK_SNAPSHOT_TIMEOUT_SECS: u64 = 10;
+
+        let (balances, risk) = tokio::join!(
+            self.inner.get_balances(),
+            tokio::time::timeout(
+                Duration::from_secs(RISK_SNAPSHOT_TIMEOUT_SECS),
+                self.inner.get_risk_snapshot(),
+            ),
+        );
+
+        let response = balances.map_err(|e| anyhow::anyhow!(e))?;
+
+        let risk = match risk {
+            Ok(Ok(snapshot)) => Some(snapshot.risk_snapshot),
+            Ok(Err(e)) => {
+                log::warn!(
+                    "AX risk snapshot unavailable, account state reports zero locked margin: {e}"
+                );
+                None
+            }
+            Err(_) => {
+                log::warn!(
+                    "AX risk snapshot timed out after {RISK_SNAPSHOT_TIMEOUT_SECS}s, \
+                     account state reports zero locked margin"
+                );
+                None
+            }
+        };
 
         let ts_init = self.generate_ts_init();
-        parse_account_state(&response, account_id, ts_init, ts_init)
+        parse_account_state(&response, risk.as_ref(), account_id, ts_init, ts_init)
     }
 
     /// Checks the initial margin requirement for a proposed order.
@@ -1888,12 +2091,15 @@ impl AxHttpClient {
     ///
     /// The caller must supply `order_side`, `order_type`, and `time_in_force`
     /// because the endpoint does not return these fields.
+    /// Canceled, expired, and rejected orders with no remaining quantity use `/orders`
+    /// to recover their original quantity.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - Neither `venue_order_id` nor `client_order_id` is provided.
     /// - The HTTP request fails.
+    /// - The original quantity is unavailable in order history.
     #[expect(clippy::too_many_arguments)]
     pub async fn request_order_status(
         &self,
@@ -1905,6 +2111,30 @@ impl AxHttpClient {
         order_type: OrderType,
         time_in_force: TimeInForce,
     ) -> anyhow::Result<OrderStatusReport> {
+        self.request_order_status_with_detail(
+            account_id,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+            order_side,
+            order_type,
+            time_in_force,
+        )
+        .await
+        .map(|(report, _)| report)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn request_order_status_with_detail(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: Option<VenueOrderId>,
+        order_side: Option<OrderSide>,
+        order_type: OrderType,
+        time_in_force: TimeInForce,
+    ) -> anyhow::Result<(OrderStatusReport, AxOrderStatusDetail)> {
         let resp = if let Some(ref voi) = venue_order_id {
             self.inner.get_order_status_by_id(voi.as_str()).await
         } else if let Some(ref coid) = client_order_id {
@@ -1921,16 +2151,47 @@ impl AxHttpClient {
             .map_or(0, |i| i.size_precision());
 
         let voi = VenueOrderId::new(&detail.order_id);
-        let order_status = detail.state.into();
+        let order_status = parse_order_status(detail.state, time_in_force)?;
         let filled = detail.filled_quantity.unwrap_or(0);
         let remaining = detail.remaining_quantity.unwrap_or(0);
-        let quantity = Quantity::new((filled + remaining) as f64, size_precision);
-        let filled_qty = Quantity::new(filled as f64, size_precision);
+
+        let total = if remaining == 0
+            && matches!(
+                order_status,
+                OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Rejected
+            ) {
+            let response = self
+                .inner
+                .get_orders(&GetOrdersParams {
+                    order_id: Some(detail.order_id.clone()),
+                    limit: Some(1),
+                    ..Default::default()
+                })
+                .await?;
+
+            let order = response
+                .orders
+                .iter()
+                .find(|order| order.oid == detail.order_id)
+                .with_context(|| {
+                    format!(
+                        "AX order {} original quantity unavailable in history",
+                        detail.order_id
+                    )
+                })?;
+
+            Decimal::from(order.q)
+        } else {
+            Decimal::from(filled) + Decimal::from(remaining)
+        };
+
+        let quantity = Quantity::from_decimal_dp(total, size_precision)?;
+        let filled_qty = Quantity::from_decimal_dp(Decimal::from(filled), size_precision)?;
         let ts_init = self.generate_ts_init();
 
         let resolved_coid = client_order_id.or_else(|| detail.clord_id.map(cid_to_client_order_id));
 
-        Ok(OrderStatusReport::new(
+        let mut report = OrderStatusReport::new(
             account_id,
             instrument_id,
             resolved_coid,
@@ -1945,7 +2206,78 @@ impl AxHttpClient {
             ts_init,
             ts_init,
             Some(UUID4::new()),
-        ))
+        );
+
+        if let Some(reason) =
+            AxOrderRejectReason::reason_str(detail.reject_reason, detail.reject_message.as_deref())
+        {
+            report = report.with_cancel_reason(reason);
+        }
+
+        Ok((report, detail))
+    }
+
+    pub(crate) async fn request_order_report<F>(
+        &self,
+        account_id: AccountId,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: Option<VenueOrderId>,
+        cid_resolver: Option<F>,
+    ) -> anyhow::Result<Option<(OrderStatusReport, AxOrderStatus)>>
+    where
+        F: Fn(u64) -> Option<ClientOrderId>,
+    {
+        let response = if let Some(order_id) = venue_order_id {
+            self.inner.get_order_status_by_id(order_id.as_str()).await
+        } else if let Some(client_order_id) = client_order_id {
+            let cid = client_order_id_to_cid(&client_order_id);
+            self.inner.get_order_status_by_cid(cid).await
+        } else {
+            anyhow::bail!("Either venue_order_id or client_order_id must be provided")
+        };
+
+        let status = match response {
+            Ok(response) => response.status,
+            Err(AxHttpError::UnexpectedStatus { status: 404, body })
+                if serde_json::from_str::<AxErrorResponse>(&body).is_ok_and(|response| {
+                    response.error.as_deref() == Some("no matching orders")
+                }) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let params = GetOrdersParams {
+            order_id: Some(status.order_id.clone()),
+            ..Default::default()
+        };
+
+        let orders = self.request_order_details(params).await?;
+        let order = orders
+            .iter()
+            .find(|order| order.oid == status.order_id)
+            .context("AX order status exists but its complete history record is unavailable")?;
+        let instrument = self.resolve_report_instrument(order.s).await?;
+        let ts_init = self.generate_ts_init();
+        let mut report = parse_order_detail_status_report(
+            order,
+            account_id,
+            &instrument,
+            ts_init,
+            cid_resolver.as_ref(),
+        )?;
+
+        if let Some(client_order_id) = client_order_id {
+            report.client_order_id = Some(client_order_id);
+        }
+
+        if report.order_status.is_closed() && !report.filled_qty.is_zero() {
+            let fills = self.request_fill_reports(account_id, None, None).await?;
+            update_order_report_timestamps(std::slice::from_mut(&mut report), &fills);
+        }
+
+        Ok(Some((report, order.o)))
     }
 
     /// Requests open orders from Ax and parses them to Nautilus [`OrderStatusReport`].
@@ -1960,10 +2292,7 @@ impl AxHttpClient {
     /// Returns an error if:
     /// - The HTTP request fails.
     /// - An order's instrument cannot be fetched or parsed.
-    ///
-    /// # Notes
-    ///
-    /// Order parsing failures are skipped with a warning.
+    /// - An order cannot be mapped to a complete status report.
     pub async fn request_order_status_reports<F>(
         &self,
         account_id: AccountId,
@@ -2073,18 +2402,15 @@ impl AxHttpClient {
         for order in &orders {
             let instrument = self.resolve_report_instrument(order.s).await?;
 
-            match parse_order_status_report(
+            let report = parse_order_status_report(
                 order,
                 account_id,
                 &instrument,
                 ts_init,
                 cid_resolver.as_ref(),
-            ) {
-                Ok(report) => reports.push(report),
-                Err(e) => {
-                    log::warn!("Failed to parse order {}: {e}", order.oid);
-                }
-            }
+            )
+            .with_context(|| format!("failed to parse AX order {}", order.oid))?;
+            reports.push(report);
         }
 
         Ok(reports)
@@ -2093,7 +2419,11 @@ impl AxHttpClient {
     /// Requests historical orders from Ax and parses them to Nautilus
     /// [`OrderStatusReport`].
     ///
-    /// Missing instruments are requested from Ax and cached before parsing order details.
+    /// Closed orders with fills trigger a `/fills` request in the same window to set
+    /// a lower bound for `ts_last`. The fill window is capped at seven days; without
+    /// a matching fill, creation time remains because `/orders` has no terminal timestamp.
+    ///
+    /// Missing instruments are requested from Ax and cached before parsing orders or fills.
     ///
     /// The `cid_resolver` parameter is an optional function that resolves a `cid` (u64)
     /// to a `ClientOrderId`. This is needed for correlating orders submitted via WebSocket.
@@ -2102,11 +2432,9 @@ impl AxHttpClient {
     ///
     /// Returns an error if:
     /// - The HTTP request or pagination contract fails.
-    /// - An order's instrument cannot be fetched or parsed.
-    ///
-    /// # Notes
-    ///
-    /// Order parsing failures are skipped with a warning.
+    /// - An order or fill's instrument cannot be fetched or parsed.
+    /// - An order or fill cannot be mapped to a complete report.
+    /// - A `start` or `end` timestamp exceeds `i64::MAX` nanoseconds.
     pub async fn request_historical_order_status_reports<F>(
         &self,
         account_id: AccountId,
@@ -2117,17 +2445,99 @@ impl AxHttpClient {
     where
         F: Fn(u64) -> Option<ClientOrderId>,
     {
-        const PAGE_SIZE: i32 = 100;
+        let (reports, _) = self
+            .request_order_history_with_fill_timestamps(account_id, start, end, cid_resolver)
+            .await?;
+        Ok(reports)
+    }
 
-        let mut params = GetOrdersParams {
-            start_timestamp_ns: start.map(|timestamp| timestamp.as_i64()),
-            end_timestamp_ns: end.map(|timestamp| timestamp.as_i64()),
-            limit: Some(PAGE_SIZE),
+    pub(crate) async fn request_order_history_with_fill_timestamps<F>(
+        &self,
+        account_id: AccountId,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        cid_resolver: Option<F>,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, AHashSet<VenueOrderId>)>
+    where
+        F: Fn(u64) -> Option<ClientOrderId>,
+    {
+        let (mut reports, replaced) = self
+            .request_order_history(account_id, start, end, cid_resolver)
+            .await?;
+
+        if reports
+            .iter()
+            .any(|report| report.order_status.is_closed() && !report.filled_qty.is_zero())
+        {
+            let fills = self.request_fill_reports(account_id, start, end).await?;
+            update_order_report_timestamps(&mut reports, &fills);
+        }
+
+        Ok((reports, replaced))
+    }
+
+    pub(crate) async fn request_order_history<F>(
+        &self,
+        account_id: AccountId,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        cid_resolver: Option<F>,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, AHashSet<VenueOrderId>)>
+    where
+        F: Fn(u64) -> Option<ClientOrderId>,
+    {
+        let params = GetOrdersParams {
+            start_timestamp_ns: start
+                .map(|timestamp| i64::try_from(timestamp.as_u64()))
+                .transpose()
+                .context("start timestamp exceeds the signed nanosecond range")?,
+            end_timestamp_ns: end
+                .map(|timestamp| i64::try_from(timestamp.as_u64()))
+                .transpose()
+                .context("end timestamp exceeds the signed nanosecond range")?,
             ..Default::default()
         };
+
+        let orders = self.request_order_details(params).await?;
+
+        let ts_init = self.generate_ts_init();
+        let mut reports = Vec::with_capacity(orders.len());
+        let mut replaced = AHashSet::new();
+
+        for order in &orders {
+            let instrument = self.resolve_report_instrument(order.s).await?;
+
+            let mut report = parse_order_detail_status_report(
+                order,
+                account_id,
+                &instrument,
+                ts_init,
+                cid_resolver.as_ref(),
+            )
+            .with_context(|| format!("failed to parse AX order {}", order.oid))?;
+
+            // AX keeps the CID on replacement, so only the venue ID identifies the old leg
+            if order.o == AxOrderStatus::Replaced {
+                report.client_order_id = None;
+                replaced.insert(report.venue_order_id);
+            }
+
+            reports.push(report);
+        }
+
+        Ok((reports, replaced))
+    }
+
+    async fn request_order_details(
+        &self,
+        mut params: GetOrdersParams,
+    ) -> anyhow::Result<Vec<AxOrderDetail>> {
+        const PAGE_SIZE: i32 = 100;
+        params.limit = Some(PAGE_SIZE);
         let mut orders = Vec::new();
         let mut seen_cursors = HashSet::new();
         let mut seen_order_ids = HashSet::new();
+        let mut expected_total = None;
 
         loop {
             let response = self
@@ -2135,6 +2545,39 @@ impl AxHttpClient {
                 .get_orders(&params)
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
+
+            let page_len = response.orders.len();
+            anyhow::ensure!(
+                page_len <= PAGE_SIZE as usize,
+                "AX orders page length {page_len} exceeds requested limit {PAGE_SIZE}"
+            );
+
+            if let Some(limit) = response.limit {
+                anyhow::ensure!(
+                    (0..=PAGE_SIZE).contains(&limit),
+                    "AX orders applied limit must be between 0 and {PAGE_SIZE}, was {limit}"
+                );
+                anyhow::ensure!(
+                    page_len <= limit as usize,
+                    "AX orders page length {page_len} exceeds applied limit {limit}"
+                );
+            }
+
+            if let Some(total_count) = response.total_count {
+                anyhow::ensure!(
+                    total_count >= 0,
+                    "AX orders total_count must be non-negative, was {total_count}"
+                );
+
+                if let Some(expected) = expected_total {
+                    anyhow::ensure!(
+                        total_count == expected,
+                        "AX orders total_count changed during pagination: expected {expected}, was {total_count}"
+                    );
+                } else {
+                    expected_total = Some(total_count);
+                }
+            }
 
             for order in response.orders {
                 anyhow::ensure!(
@@ -2145,8 +2588,20 @@ impl AxHttpClient {
                 orders.push(order);
             }
 
+            if let Some(total_count) = expected_total {
+                anyhow::ensure!(
+                    orders.len() as i64 <= total_count,
+                    "AX orders pagination returned more unique rows ({}) than total_count {total_count}",
+                    orders.len()
+                );
+            }
+
             match response.next_cursor {
                 Some(next_cursor) => {
+                    anyhow::ensure!(
+                        !next_cursor.is_empty(),
+                        "AX orders returned an empty next_cursor"
+                    );
                     anyhow::ensure!(
                         seen_cursors.insert(next_cursor.clone()),
                         "AX orders pagination repeated cursor {next_cursor:?}"
@@ -2157,27 +2612,15 @@ impl AxHttpClient {
             }
         }
 
-        let ts_init = self.generate_ts_init();
-        let mut reports = Vec::with_capacity(orders.len());
-
-        for order in &orders {
-            let instrument = self.resolve_report_instrument(order.s).await?;
-
-            match parse_order_detail_status_report(
-                order,
-                account_id,
-                &instrument,
-                ts_init,
-                cid_resolver.as_ref(),
-            ) {
-                Ok(report) => reports.push(report),
-                Err(e) => {
-                    log::warn!("Failed to parse order {}: {e}", order.oid);
-                }
-            }
+        if let Some(total_count) = expected_total {
+            anyhow::ensure!(
+                orders.len() as i64 == total_count,
+                "AX orders pagination returned {} unique rows, expected {total_count}",
+                orders.len()
+            );
         }
 
-        Ok(reports)
+        Ok(orders)
     }
 
     /// Requests fills from Ax and parses them to Nautilus [`FillReport`].
@@ -2192,6 +2635,7 @@ impl AxHttpClient {
     /// - The HTTP request fails.
     /// - A fill's instrument cannot be fetched or parsed.
     /// - Fill parsing fails.
+    /// - A `start` or `end` timestamp exceeds `i64::MAX` nanoseconds.
     pub async fn request_fill_reports(
         &self,
         account_id: AccountId,
@@ -2202,9 +2646,15 @@ impl AxHttpClient {
 
         // The AX `/fills` endpoint requires a bounded time range and caps the span at 7 days
         let max_span_ns = AX_FILLS_MAX_LOOKBACK_DAYS * 24 * 60 * 60 * 1_000_000_000;
-        let end_ns = end.map_or_else(|| self.generate_ts_init().as_i64(), |e| e.as_i64());
+        let end_ns = i64::try_from(end.unwrap_or_else(|| self.generate_ts_init()).as_u64())
+            .context("end timestamp exceeds the signed nanosecond range")?;
         let floor_ns = end_ns - max_span_ns;
-        let start_ns = start.map_or(floor_ns, |s| s.as_i64().max(floor_ns));
+        let start_ns = start
+            .map(|timestamp| i64::try_from(timestamp.as_u64()))
+            .transpose()
+            .context("start timestamp exceeds the signed nanosecond range")?
+            .unwrap_or(floor_ns)
+            .max(floor_ns);
         let mut params = GetFillsParams::new(start_ns, end_ns);
         params.limit = Some(PAGE_SIZE);
         params.sort_ts = Some("desc".to_string());
@@ -2321,10 +2771,7 @@ impl AxHttpClient {
     /// Returns an error if:
     /// - The HTTP request fails.
     /// - A position's instrument cannot be fetched or parsed.
-    ///
-    /// # Notes
-    ///
-    /// Position parsing failures are skipped with a warning.
+    /// - A position cannot be parsed.
     pub async fn request_position_reports(
         &self,
         account_id: AccountId,
@@ -2339,19 +2786,14 @@ impl AxHttpClient {
         let mut reports = Vec::with_capacity(response.positions.len());
 
         for position in &response.positions {
-            // Skip flat positions (zero quantity)
-            if position.signed_quantity == 0 {
-                continue;
-            }
-
             let instrument = self.resolve_report_instrument(position.symbol).await?;
 
-            match parse_position_status_report(position, account_id, &instrument, ts_init) {
-                Ok(report) => reports.push(report),
-                Err(e) => {
-                    log::warn!("Failed to parse position for {}: {e}", position.symbol);
-                }
-            }
+            let report = parse_position_status_report(position, account_id, &instrument, ts_init)
+                .with_context(|| {
+                format!("failed to parse AX position for {}", position.symbol)
+            })?;
+
+            reports.push(report);
         }
 
         Ok(reports)
@@ -2362,14 +2804,20 @@ impl AxHttpClient {
             return Ok(instrument);
         }
 
-        let instrument = self
-            .request_instrument(symbol, None, None)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("Failed to resolve AX instrument {symbol} via GET /instrument: {e}")
-            })?;
-        self.cache_instrument(instrument.clone());
-        Ok(instrument)
+        let instrument = self.request_instrument(symbol).await.map_err(|e| {
+            anyhow::anyhow!("Failed to resolve AX instrument {symbol} via GET /instrument: {e}")
+        })?;
+
+        let mut current = instrument.clone();
+        self.instruments_cache.rcu(|cache| {
+            current = cache
+                .entry(instrument.raw_symbol().inner())
+                .or_insert_with(|| instrument.clone())
+                .clone();
+        });
+
+        self.cache_initialized.store(true, Ordering::Release);
+        Ok(current)
     }
 
     /// Cancels all open orders for an instrument.
@@ -2381,5 +2829,225 @@ impl AxHttpClient {
         let request = CancelAllOrdersRequest::new().with_symbol(instrument_id.symbol.inner());
         self.inner.cancel_all_orders(&request).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::common::enums::{AxOrderSide, AxTimeInForce};
+
+    #[derive(Clone, Copy, Debug)]
+    enum OrderOperation {
+        Place,
+        Cancel,
+        Replace,
+        CancelAll,
+        OpenOrders,
+        OrderStatusById,
+        OrderStatusByCid,
+        Orders,
+        InitialMargin,
+    }
+
+    fn custom_api_client() -> AxRawHttpClient {
+        AxRawHttpClient::new(
+            Some("http://mock".to_string()),
+            None,
+            60,
+            3,
+            1_000,
+            10_000,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[rstest]
+    #[case::production_defaults(None, None, AX_HTTP_URL, Some(AX_ORDERS_URL))]
+    #[case::sandbox_default_orders(
+        Some(AX_HTTP_SANDBOX_URL),
+        None,
+        AX_HTTP_SANDBOX_URL,
+        Some(AX_ORDERS_SANDBOX_URL)
+    )]
+    #[case::sandbox_trailing_slash(
+        Some("https://gateway.sandbox.architect.exchange/api/"),
+        None,
+        AX_HTTP_SANDBOX_URL,
+        Some(AX_ORDERS_SANDBOX_URL)
+    )]
+    #[case::custom_without_orders(Some("http://mock/"), None, "http://mock", None)]
+    #[case::explicit_orders(
+        Some("http://mock/"),
+        Some("http://orders/"),
+        "http://mock",
+        Some("http://orders")
+    )]
+    fn test_resolve_base_urls(
+        #[case] base_url: Option<&str>,
+        #[case] orders_base_url: Option<&str>,
+        #[case] expected_base: &str,
+        #[case] expected_orders: Option<&str>,
+    ) {
+        let (base, orders) = resolve_base_urls(
+            base_url.map(str::to_string),
+            orders_base_url.map(str::to_string),
+        );
+
+        assert_eq!(base, expected_base);
+        assert_eq!(orders.as_deref(), expected_orders);
+    }
+
+    #[rstest]
+    fn test_custom_base_url_without_orders_url_rejects_order_route() {
+        let client = custom_api_client();
+
+        let error = client.orders_base_url().unwrap_err();
+
+        assert!(matches!(error, AxHttpError::ValidationError(_)));
+    }
+
+    #[rstest]
+    #[case::place(OrderOperation::Place)]
+    #[case::cancel(OrderOperation::Cancel)]
+    #[case::replace(OrderOperation::Replace)]
+    #[case::cancel_all(OrderOperation::CancelAll)]
+    #[case::open_orders(OrderOperation::OpenOrders)]
+    #[case::order_status_by_id(OrderOperation::OrderStatusById)]
+    #[case::order_status_by_cid(OrderOperation::OrderStatusByCid)]
+    #[case::orders(OrderOperation::Orders)]
+    #[case::initial_margin(OrderOperation::InitialMargin)]
+    #[tokio::test]
+    async fn test_order_operations_require_orders_url_for_custom_api_url(
+        #[case] operation: OrderOperation,
+    ) {
+        let client = custom_api_client();
+
+        let place_request = PlaceOrderRequest::new(
+            AxOrderSide::Buy,
+            Decimal::from(100),
+            1,
+            Ustr::from("XAU-PERP"),
+            AxTimeInForce::Gtc,
+            false,
+        );
+
+        let result = match operation {
+            OrderOperation::Place => client.place_order(&place_request).await.map(|_| ()),
+            OrderOperation::Cancel => client.cancel_order("OID-1").await.map(|_| ()),
+            OrderOperation::Replace => client
+                .replace_order(&ReplaceOrderRequest::new("OID-1"))
+                .await
+                .map(|_| ()),
+            OrderOperation::CancelAll => client
+                .cancel_all_orders(&CancelAllOrdersRequest::new())
+                .await
+                .map(|_| ()),
+            OrderOperation::OpenOrders => client.get_open_orders().await.map(|_| ()),
+            OrderOperation::OrderStatusById => {
+                client.get_order_status_by_id("OID-1").await.map(|_| ())
+            }
+            OrderOperation::OrderStatusByCid => {
+                client.get_order_status_by_cid(123).await.map(|_| ())
+            }
+            OrderOperation::Orders => client
+                .get_orders(&GetOrdersParams::default())
+                .await
+                .map(|_| ()),
+            OrderOperation::InitialMargin => client
+                .check_initial_margin(&place_request)
+                .await
+                .map(|_| ()),
+        };
+
+        let error = result.unwrap_err();
+        match error {
+            AxHttpError::ValidationError(message) => assert_eq!(
+                message,
+                "Orders base URL is required for order-management operations with a custom API base URL"
+            ),
+            other => panic!("Expected validation error, was {other}"),
+        }
+    }
+
+    #[rstest]
+    #[case::new(false)]
+    #[case::with_credentials(true)]
+    fn test_raw_http_constructors_reject_invalid_timing(#[case] with_credentials: bool) {
+        let result = if with_credentials {
+            AxRawHttpClient::with_credentials(
+                "key".to_string(),
+                "secret".to_string(),
+                None,
+                None,
+                0,
+                3,
+                1_000,
+                10_000,
+                None,
+            )
+        } else {
+            AxRawHttpClient::new(None, None, 0, 3, 1_000, 10_000, None)
+        };
+
+        assert!(matches!(
+            result.unwrap_err(),
+            AxHttpError::ValidationError(_)
+        ));
+    }
+
+    #[rstest]
+    fn test_low_level_http_accepts_socks_proxy() {
+        let result = AxRawHttpClient::new(
+            None,
+            None,
+            60,
+            3,
+            1_000,
+            10_000,
+            Some("socks5://127.0.0.1:1080".to_string()),
+        );
+
+        assert!(result.is_ok());
+    }
+
+    #[rstest]
+    fn test_retry_config_uses_configured_timeout_without_hidden_elapsed_cap() {
+        let config = retry_config(120, 4, 2_000, 8_000).unwrap();
+
+        assert_eq!(config.max_retries, 4);
+        assert_eq!(config.initial_delay_ms, 2_000);
+        assert_eq!(config.max_delay_ms, 8_000);
+        assert_eq!(config.backoff_factor, 2.0);
+        assert_eq!(config.jitter_ms, 1_000);
+        assert_eq!(config.operation_timeout_ms, Some(120_000));
+        assert!(!config.immediate_first);
+        assert_eq!(config.max_elapsed_ms, None);
+    }
+
+    #[rstest]
+    #[case::zero_timeout(0, 3, 1_000, 10_000)]
+    #[case::timeout_overflow(u64::MAX, 3, 1_000, 10_000)]
+    #[case::zero_initial_delay(60, 3, 0, 10_000)]
+    #[case::zero_initial_delay_without_retries(60, 0, 0, 10_000)]
+    #[case::reversed_delays(60, 3, 10_001, 10_000)]
+    fn test_retry_config_rejects_invalid_timing(
+        #[case] timeout_secs: u64,
+        #[case] max_retries: u32,
+        #[case] retry_delay_ms: u64,
+        #[case] retry_delay_max_ms: u64,
+    ) {
+        let error = retry_config(
+            timeout_secs,
+            max_retries,
+            retry_delay_ms,
+            retry_delay_max_ms,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, AxHttpError::ValidationError(_)));
     }
 }

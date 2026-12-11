@@ -15,11 +15,14 @@
 
 //! Configuration types for Kraken data and execution clients.
 
+use std::fmt::Debug;
+
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
+use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_model::{enums::AccountType, identifiers::AccountId};
-use nautilus_network::websocket::TransportBackend;
+use nautilus_network::{url_origin, websocket::TransportBackend};
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
@@ -28,7 +31,7 @@ use crate::common::{
 };
 
 /// Configuration for the Kraken data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -50,11 +53,14 @@ pub struct KrakenDataClientConfig {
     pub ws_private_url: Option<String>,
     /// Override for the L3 WebSocket URL. Defaults to `wss://ws-l3.kraken.com/v2`.
     pub ws_l3_url: Option<String>,
+    /// Optional proxy URL for HTTP and WebSocket transports.
+    pub proxy_url: Option<SecretString>,
     /// Validate Kraken's CRC32 checksum on each L3 update.
     #[builder(default = true)]
     pub validate_l3_checksum: bool,
-    /// Optional proxy URL for HTTP and WebSocket transports.
-    pub proxy_url: Option<SecretString>,
+    /// Validate Kraken's CRC32 checksum on each Spot L2 `book` snapshot and update.
+    #[builder(default = true)]
+    pub validate_l2_checksum: bool,
     #[builder(default = 30)]
     pub timeout_secs: u64,
     #[builder(default = 30)]
@@ -83,6 +89,42 @@ pub struct KrakenDataClientConfig {
     pub max_requests_per_second: Option<u32>,
     #[builder(default)]
     pub transport_backend: TransportBackend,
+    /// Time to wait for a book snapshot in seconds. Zero disables snapshot deadlines.
+    #[builder(default = DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS)]
+    pub book_snapshot_timeout_secs: u64,
+}
+
+impl Debug for KrakenDataClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(KrakenDataClientConfig))
+            .field("api_key", &self.api_key)
+            .field("api_secret", &self.api_secret)
+            .field("product_type", &self.product_type)
+            .field("environment", &self.environment)
+            .field("base_url", &self.base_url.as_deref().map(url_origin))
+            .field(
+                "ws_public_url",
+                &self.ws_public_url.as_deref().map(url_origin),
+            )
+            .field(
+                "ws_private_url",
+                &self.ws_private_url.as_deref().map(url_origin),
+            )
+            .field("ws_l3_url", &self.ws_l3_url.as_deref().map(url_origin))
+            .field("proxy_url", &self.proxy_url)
+            .field("validate_l3_checksum", &self.validate_l3_checksum)
+            .field("validate_l2_checksum", &self.validate_l2_checksum)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
+            .field("ws_idle_timeout_ms", &self.ws_idle_timeout_ms)
+            .field("max_requests_per_second", &self.max_requests_per_second)
+            .field("transport_backend", &self.transport_backend)
+            .field(
+                "book_snapshot_timeout_secs",
+                &self.book_snapshot_timeout_secs,
+            )
+            .finish()
+    }
 }
 
 #[cfg(feature = "python")]
@@ -91,11 +133,13 @@ nautilus_core::impl_pyo3_config_getters!(KrakenDataClientConfig {
     environment: KrakenEnvironment,
     base_url: Option<String>,
     validate_l3_checksum: bool,
+    validate_l2_checksum: bool,
     timeout_secs: u64,
     heartbeat_interval_secs: u64,
     ws_idle_timeout_ms: u64,
     max_requests_per_second: Option<u32>,
     transport_backend: TransportBackend,
+    book_snapshot_timeout_secs: u64,
 });
 
 impl Default for KrakenDataClientConfig {
@@ -149,7 +193,7 @@ impl KrakenDataClientConfig {
 }
 
 /// Configuration for the Kraken execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -213,7 +257,10 @@ pub struct KrakenExecutionClientConfig {
 
     /// Quote currency used for synthetic spot position reports.
     ///
-    /// Only relevant when `use_spot_position_reports` is `true`.
+    /// Only relevant when `use_spot_position_reports` is `true`. The bulk read reports only
+    /// instruments quoted in this currency, and the client declares bulk position coverage for
+    /// exactly those, so an instrument quoted in anything else is never reconciled to flat from
+    /// a missing report.
     #[builder(default = "USDT".to_string())]
     pub spot_positions_quote_currency: String,
 
@@ -242,6 +289,37 @@ pub struct KrakenExecutionClientConfig {
     /// also send a best-effort compensating cancel.
     #[builder(default = 5)]
     pub ws_request_timeout_secs: u64,
+}
+
+impl Debug for KrakenExecutionClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(KrakenExecutionClientConfig))
+            .field("account_id", &self.account_id)
+            .field("api_key", &self.api_key)
+            .field("api_secret", &self.api_secret)
+            .field("product_type", &self.product_type)
+            .field("environment", &self.environment)
+            .field("base_url", &self.base_url.as_deref().map(url_origin))
+            .field("ws_url", &self.ws_url.as_deref().map(url_origin))
+            .field("proxy_url", &self.proxy_url)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
+            .field("auth_timeout_secs", &self.auth_timeout_secs)
+            .field("max_requests_per_second", &self.max_requests_per_second)
+            .field("max_retries", &self.max_retries)
+            .field("transport_backend", &self.transport_backend)
+            .field("spot_account_type", &self.spot_account_type)
+            .field("default_leverage", &self.default_leverage)
+            .field("use_spot_position_reports", &self.use_spot_position_reports)
+            .field(
+                "spot_positions_quote_currency",
+                &self.spot_positions_quote_currency,
+            )
+            .field("margin_balance_asset", &self.margin_balance_asset)
+            .field("use_ws_trade", &self.use_ws_trade)
+            .field("ws_request_timeout_secs", &self.ws_request_timeout_secs)
+            .finish()
+    }
 }
 
 #[cfg(feature = "python")]
@@ -314,9 +392,22 @@ fn validate_product_environment(
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use nautilus_common::cache::Cache;
+    use nautilus_live::ExecutionClientCore;
+    use nautilus_model::{
+        enums::OmsType,
+        identifiers::{ClientId, TraderId, Venue},
+    };
     use rstest::rstest;
 
     use super::*;
+    use crate::{
+        data::{KrakenFuturesDataClient, KrakenSpotDataClient},
+        execution::{KrakenFuturesExecutionClient, KrakenSpotExecutionClient},
+        websocket::spot_v2::client::KrakenSpotWebSocketClient,
+    };
 
     const DATA_API_KEY: &str = "data-api-key-sentinel";
     const DATA_API_SECRET: &str = "data-api-secret-sentinel";
@@ -352,6 +443,14 @@ mod tests {
             api_secret: EXEC_API_SECRET.into(),
             product_type: KrakenProductType::Futures,
             timeout_secs: 43,
+            base_url: Some(
+                "https://SYN-user:SYN-password@api.example.com:8443/SYN-path?token=SYN-query"
+                    .to_string(),
+            ),
+            ws_url: Some(
+                "wss://SYN-user:SYN-password@stream.example.com:9443/SYN-path?token=SYN-query"
+                    .to_string(),
+            ),
             ..Default::default()
         };
 
@@ -365,6 +464,9 @@ mod tests {
         assert!(debug_output.contains(&api_secret_marker));
         assert!(debug_output.contains("product_type: Futures"));
         assert!(debug_output.contains("timeout_secs: 43"));
+        assert!(debug_output.contains("base_url: Some(\"https://api.example.com:8443\")"));
+        assert!(debug_output.contains("ws_url: Some(\"wss://stream.example.com:9443\")"));
+        assert!(!debug_output.contains("SYN-"));
     }
 
     #[rstest]
@@ -420,6 +522,16 @@ validate_l3_checksum = false
     }
 
     #[rstest]
+    #[case::default("", 10)]
+    #[case::disabled("book_snapshot_timeout_secs = 0", 0)]
+    #[case::configured("book_snapshot_timeout_secs = 37", 37)]
+    fn test_data_config_book_snapshot_timeout(#[case] input: &str, #[case] expected: u64) {
+        let config: KrakenDataClientConfig = toml::from_str(input).unwrap();
+
+        assert_eq!(config.book_snapshot_timeout_secs, expected);
+    }
+
+    #[rstest]
     fn test_exec_config_toml_empty_uses_defaults() {
         let config: KrakenExecutionClientConfig = toml::from_str("").unwrap();
         let expected = KrakenExecutionClientConfig::default();
@@ -435,5 +547,83 @@ validate_l3_checksum = false
         );
         assert_eq!(config.use_ws_trade, expected.use_ws_trade);
         assert_eq!(config.transport_backend, expected.transport_backend);
+    }
+
+    #[rstest]
+    #[case::spot(false)]
+    #[case::futures(true)]
+    fn test_data_constructor_rejects_invalid_config(#[case] futures: bool) {
+        let config = KrakenDataClientConfig {
+            product_type: KrakenProductType::Spot,
+            environment: KrakenEnvironment::Demo,
+            ..Default::default()
+        };
+
+        let expected = config.validate().unwrap_err().to_string();
+        let client_id = ClientId::from("KRAKEN");
+        let error = if futures {
+            KrakenFuturesDataClient::new(client_id, config).err()
+        } else {
+            KrakenSpotDataClient::new(client_id, config).err()
+        }
+        .expect("invalid config must fail before client setup");
+
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::plain(false)]
+    #[case::level3(true)]
+    fn test_websocket_constructor_rejects_invalid_config(#[case] level3: bool) {
+        let config = KrakenDataClientConfig {
+            product_type: KrakenProductType::Spot,
+            environment: KrakenEnvironment::Demo,
+            ..Default::default()
+        };
+
+        let expected = config.validate().unwrap_err().to_string();
+        let cancellation_token = tokio_util::sync::CancellationToken::new();
+        let result = if level3 {
+            KrakenSpotWebSocketClient::l3(config, cancellation_token, None)
+        } else {
+            KrakenSpotWebSocketClient::new(config, cancellation_token, None)
+        };
+
+        let error = result.unwrap_err();
+
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::spot(false)]
+    #[case::futures(true)]
+    fn test_execution_constructor_rejects_invalid_config(#[case] futures: bool) {
+        let config = KrakenExecutionClientConfig {
+            product_type: KrakenProductType::Spot,
+            environment: KrakenEnvironment::Demo,
+            ..Default::default()
+        };
+
+        let expected = config.validate().unwrap_err().to_string();
+
+        let core = ExecutionClientCore::new(
+            TraderId::from("TESTER-001"),
+            ClientId::from("KRAKEN"),
+            Venue::from("KRAKEN"),
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Margin,
+            None,
+            Rc::new(RefCell::new(Cache::default())),
+        );
+
+        let error = if futures {
+            KrakenFuturesExecutionClient::new(core, config).err()
+        } else {
+            KrakenSpotExecutionClient::new(core, config).err()
+        }
+        .expect("invalid config must fail before credentials or client setup");
+
+        assert_eq!(error.to_string(), expected);
     }
 }

@@ -54,8 +54,6 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-// ----- decode-only (whichever JSON tokenizer is active via features) -------
-
 fn bench_decode_trade(c: &mut Criterion) {
     let mut group = c.benchmark_group("decode_only");
     group.bench_function("trade", |b| {
@@ -65,6 +63,7 @@ fn bench_decode_trade(c: &mut Criterion) {
             black_box(frame);
         });
     });
+
     group.finish();
 }
 
@@ -77,10 +76,9 @@ fn bench_decode_book(c: &mut Criterion) {
             black_box(frame);
         });
     });
+
     group.finish();
 }
-
-// ----- parse-only (skip JSON; start from pre-decoded typed input) ----------
 
 fn bench_parse_trade(c: &mut Criterion) {
     let instrument = eth_perp();
@@ -98,6 +96,7 @@ fn bench_parse_trade(c: &mut Criterion) {
             black_box(tick);
         });
     });
+
     group.finish();
 }
 
@@ -127,10 +126,9 @@ fn bench_parse_book_deltas(c: &mut Criterion) {
             black_box(deltas);
         });
     });
+
     group.finish();
 }
-
-// ----- atomic costs: Decimal / Price / Quantity construction ---------------
 
 fn bench_decimal_from_str(c: &mut Criterion) {
     let s = "2064.54";
@@ -192,8 +190,6 @@ fn bench_uuid4_new(c: &mut Criterion) {
     });
 }
 
-// ----- signing component micros --------------------------------------------
-
 // Pure hash cost: drives the Poseidon2 permutation over the preimage size
 // each tx kind feeds in. Use to localize regressions in `exec_pipeline`
 // numbers between the encode + hash stage and the signing stage.
@@ -201,8 +197,12 @@ fn bench_compute_tx_hash_create_order(c: &mut Criterion) {
     let tx = create_order_tx();
     let mut group = c.benchmark_group("signing");
     group.bench_function("compute_tx_hash_create_order", |b| {
-        b.iter(|| compute_tx_hash(black_box(&tx), black_box(CHAIN_ID)));
+        b.iter(|| {
+            compute_tx_hash(black_box(&tx), black_box(CHAIN_ID))
+                .expect("benchmark transaction attributes are valid")
+        });
     });
+
     group.finish();
 }
 
@@ -210,8 +210,12 @@ fn bench_compute_tx_hash_cancel_order(c: &mut Criterion) {
     let tx = cancel_order_tx();
     let mut group = c.benchmark_group("signing");
     group.bench_function("compute_tx_hash_cancel_order", |b| {
-        b.iter(|| compute_tx_hash(black_box(&tx), black_box(CHAIN_ID)));
+        b.iter(|| {
+            compute_tx_hash(black_box(&tx), black_box(CHAIN_ID))
+                .expect("benchmark transaction attributes are valid")
+        });
     });
+
     group.finish();
 }
 
@@ -222,6 +226,7 @@ fn bench_hash_to_quintic_extension(c: &mut Criterion) {
     group.bench_function("hash_to_quintic_extension_16", |b| {
         b.iter(|| hash_to_quintic_extension(black_box(elems.as_slice())));
     });
+
     group.finish();
 }
 
@@ -232,6 +237,7 @@ fn bench_hash_two_to_quintic(c: &mut Criterion) {
     group.bench_function("hash_two_to_quintic", |bencher| {
         bencher.iter(|| hash_two_to_quintic(black_box(a), black_box(b_val)));
     });
+
     group.finish();
 }
 
@@ -244,6 +250,7 @@ fn bench_mulgen_ct(c: &mut Criterion) {
     group.bench_function("mulgen_ct", |b| {
         b.iter(|| Point::mulgen_ct(black_box(k)));
     });
+
     group.finish();
 }
 
@@ -255,8 +262,12 @@ fn bench_sign_tx_create_order(c: &mut Criterion) {
     let tx = create_order_tx();
     let mut group = c.benchmark_group("signing");
     group.bench_function("sign_tx_create_order", |b| {
-        b.iter(|| sign_tx(black_box(&tx), CHAIN_ID, &sk, k));
+        b.iter(|| {
+            sign_tx(black_box(&tx), CHAIN_ID, &sk, k)
+                .expect("benchmark transaction attributes are valid")
+        });
     });
+
     group.finish();
 }
 
@@ -266,11 +277,13 @@ fn bench_render_create_order_json(c: &mut Criterion) {
     let sk = fixed_sk();
     let k = fixed_k();
     let tx = create_order_tx();
-    let signed = sign_tx(&tx, CHAIN_ID, &sk, k);
+    let signed =
+        sign_tx(&tx, CHAIN_ID, &sk, k).expect("benchmark transaction attributes are valid");
     let mut group = c.benchmark_group("signing");
     group.bench_function("render_create_order_json", |b| {
         b.iter(|| TxInfoJson::create_order(black_box(&tx), black_box(&signed)));
     });
+
     group.finish();
 }
 
@@ -282,7 +295,8 @@ fn bench_wire_wrap_create_order_value(c: &mut Criterion) {
     let sk = fixed_sk();
     let k = fixed_k();
     let tx = create_order_tx();
-    let signed = sign_tx(&tx, CHAIN_ID, &sk, k);
+    let signed =
+        sign_tx(&tx, CHAIN_ID, &sk, k).expect("benchmark transaction attributes are valid");
     let json = TxInfoJson::create_order(&tx, &signed);
     let mut group = c.benchmark_group("signing");
     group.bench_function("wire_wrap_value", |b| {
@@ -291,6 +305,7 @@ fn bench_wire_wrap_create_order_value(c: &mut Criterion) {
             black_box(v);
         });
     });
+
     group.finish();
 }
 
@@ -298,7 +313,8 @@ fn bench_wire_wrap_create_order_raw(c: &mut Criterion) {
     let sk = fixed_sk();
     let k = fixed_k();
     let tx = create_order_tx();
-    let signed = sign_tx(&tx, CHAIN_ID, &sk, k);
+    let signed =
+        sign_tx(&tx, CHAIN_ID, &sk, k).expect("benchmark transaction attributes are valid");
     let mut group = c.benchmark_group("signing");
     group.bench_function("wire_wrap_raw", |b| {
         b.iter(|| {
@@ -309,6 +325,7 @@ fn bench_wire_wrap_create_order_raw(c: &mut Criterion) {
             black_box(raw);
         });
     });
+
     group.finish();
 }
 

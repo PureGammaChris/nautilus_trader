@@ -129,10 +129,12 @@ impl MarginModel for MarginModelHandle {
 }
 
 /// Enum dispatch for [`MarginModel`] implementations.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum MarginModelAny {
     Standard(StandardMarginModel),
     Leveraged(LeveragedMarginModel),
+    #[cfg(feature = "python")]
+    Python(crate::python::account::margin_model::PythonMarginModel),
 }
 
 impl MarginModel for MarginModelAny {
@@ -140,6 +142,8 @@ impl MarginModel for MarginModelAny {
         match self {
             Self::Standard(model) => model.name(),
             Self::Leveraged(model) => model.name(),
+            #[cfg(feature = "python")]
+            Self::Python(model) => model.name(),
         }
     }
 
@@ -160,6 +164,14 @@ impl MarginModel for MarginModelAny {
                 use_quote_for_inverse,
             ),
             Self::Leveraged(m) => m.calculate_initial_margin(
+                instrument,
+                quantity,
+                price,
+                leverage,
+                use_quote_for_inverse,
+            ),
+            #[cfg(feature = "python")]
+            Self::Python(m) => m.calculate_initial_margin(
                 instrument,
                 quantity,
                 price,
@@ -192,6 +204,14 @@ impl MarginModel for MarginModelAny {
                 leverage,
                 use_quote_for_inverse,
             ),
+            #[cfg(feature = "python")]
+            Self::Python(m) => m.calculate_maintenance_margin(
+                instrument,
+                quantity,
+                price,
+                leverage,
+                use_quote_for_inverse,
+            ),
         }
     }
 }
@@ -214,29 +234,12 @@ impl From<MarginModelAny> for MarginModelHandle {
     }
 }
 
-/// Resolves the margin currency based on instrument properties.
-fn margin_currency(
-    instrument: &dyn Instrument,
-    use_quote_for_inverse: bool,
-) -> anyhow::Result<crate::types::Currency> {
-    if instrument.is_inverse() && !use_quote_for_inverse {
-        instrument.base_currency().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Inverse instrument {} has no base currency",
-                instrument.id()
-            )
-        })
-    } else {
-        Ok(instrument.quote_currency())
-    }
-}
-
 /// Uses fixed margin percentages without leverage division.
 ///
 /// Margin is calculated as `notional_value * margin_rate`, ignoring the
-/// account leverage. Appropriate for traditional brokers where margin
+/// account leverage. Appropriate for execution providers where margin
 /// requirements are fixed percentages of notional value.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -269,8 +272,7 @@ impl MarginModel for StandardMarginModel {
             .abs()
             .checked_mul(instrument.margin_init())
             .ok_or_else(|| anyhow::anyhow!("initial margin calculation overflow"))?;
-        let currency = margin_currency(instrument, use_quote)?;
-        Money::from_decimal(margin, currency).map_err(Into::into)
+        Money::from_decimal(margin, notional.currency).map_err(Into::into)
     }
 
     fn calculate_maintenance_margin(
@@ -288,8 +290,7 @@ impl MarginModel for StandardMarginModel {
             .abs()
             .checked_mul(instrument.margin_maint())
             .ok_or_else(|| anyhow::anyhow!("maintenance margin calculation overflow"))?;
-        let currency = margin_currency(instrument, use_quote)?;
-        Money::from_decimal(margin, currency).map_err(Into::into)
+        Money::from_decimal(margin, notional.currency).map_err(Into::into)
     }
 }
 
@@ -298,7 +299,7 @@ impl MarginModel for StandardMarginModel {
 /// Margin is calculated as `(notional_value / leverage) * margin_rate`.
 /// This is the default model, appropriate for crypto exchanges and venues
 /// where leverage directly reduces margin requirements.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -325,6 +326,7 @@ impl MarginModel for LeveragedMarginModel {
         if leverage <= Decimal::ZERO {
             anyhow::bail!("Invalid leverage {leverage} for {}", instrument.id());
         }
+
         let use_quote = use_quote_for_inverse.unwrap_or(false);
         let notional = instrument.try_calculate_notional_value(quantity, price, Some(use_quote))?;
         let margin = notional
@@ -333,8 +335,7 @@ impl MarginModel for LeveragedMarginModel {
             .checked_div(leverage)
             .and_then(|adjusted| adjusted.checked_mul(instrument.margin_init()))
             .ok_or_else(|| anyhow::anyhow!("initial margin calculation overflow"))?;
-        let currency = margin_currency(instrument, use_quote)?;
-        Money::from_decimal(margin, currency).map_err(Into::into)
+        Money::from_decimal(margin, notional.currency).map_err(Into::into)
     }
 
     fn calculate_maintenance_margin(
@@ -348,6 +349,7 @@ impl MarginModel for LeveragedMarginModel {
         if leverage <= Decimal::ZERO {
             anyhow::bail!("Invalid leverage {leverage} for {}", instrument.id());
         }
+
         let use_quote = use_quote_for_inverse.unwrap_or(false);
         let notional = instrument.try_calculate_notional_value(quantity, price, Some(use_quote))?;
         let margin = notional
@@ -356,8 +358,7 @@ impl MarginModel for LeveragedMarginModel {
             .checked_div(leverage)
             .and_then(|adjusted| adjusted.checked_mul(instrument.margin_maint()))
             .ok_or_else(|| anyhow::anyhow!("maintenance margin calculation overflow"))?;
-        let currency = margin_currency(instrument, use_quote)?;
-        Money::from_decimal(margin, currency).map_err(Into::into)
+        Money::from_decimal(margin, notional.currency).map_err(Into::into)
     }
 }
 
@@ -373,7 +374,8 @@ mod tests {
         enums::AssetClass,
         identifiers::{InstrumentId, Symbol},
         instruments::{
-            CryptoPerpetual, FuturesSpread, Instrument, stubs::crypto_perpetual_ethusdt,
+            CryptoFuture, CryptoPerpetual, FuturesSpread, Instrument,
+            stubs::{btcusd_inverse_perp, crypto_perpetual_ethusdt, ethbtc_quanto},
         },
         types::{Currency, Price, Quantity},
     };
@@ -453,7 +455,7 @@ mod tests {
     }
 
     /// A spread carrying non-zero margin rates, so the assertions below cannot pass on a
-    /// zero requirement. `FuturesSpread` is one of the three classes permitting a negative
+    /// zero requirement. `FuturesSpread` is one of the classes permitting a negative
     /// price (see `InstrumentClass::allows_negative_price`).
     fn negative_price_spread() -> FuturesSpread {
         FuturesSpread::builder()
@@ -624,10 +626,12 @@ mod tests {
     fn test_margin_model_handle_calls_custom_model() {
         let initial = Money::from("12.34 USDT");
         let maintenance = Money::from("5.67 USDT");
+
         let model: Arc<dyn MarginModel> = Arc::new(FixedMarginModel {
             initial,
             maintenance,
         });
+
         let handle = MarginModelHandle::from_arc(model);
         let cloned_handle = handle.clone();
         drop(handle);
@@ -671,5 +675,96 @@ mod tests {
 
         let expected = Decimal::from(50000) / leverage * instrument.margin_maint();
         assert_eq!(margin.as_decimal(), expected);
+    }
+
+    // Rates are 0.1 initial and 0.05 maintenance, notionals are 50000 USDT (linear),
+    // 2 BTC (inverse) and 5 USDT (quanto), halved by the leveraged model at 2x leverage.
+    #[rstest]
+    #[case::standard_linear(
+        MarginModelAny::Standard(StandardMarginModel),
+        "linear",
+        "5000 USDT",
+        "2500 USDT"
+    )]
+    #[case::standard_inverse(
+        MarginModelAny::Standard(StandardMarginModel),
+        "inverse",
+        "0.2 BTC",
+        "0.1 BTC"
+    )]
+    #[case::standard_quanto(
+        MarginModelAny::Standard(StandardMarginModel),
+        "quanto",
+        "0.5 USDT",
+        "0.25 USDT"
+    )]
+    #[case::leveraged_linear(
+        MarginModelAny::Leveraged(LeveragedMarginModel),
+        "linear",
+        "2500 USDT",
+        "1250 USDT"
+    )]
+    #[case::leveraged_inverse(
+        MarginModelAny::Leveraged(LeveragedMarginModel),
+        "inverse",
+        "0.1 BTC",
+        "0.05 BTC"
+    )]
+    #[case::leveraged_quanto(
+        MarginModelAny::Leveraged(LeveragedMarginModel),
+        "quanto",
+        "0.25 USDT",
+        "0.125 USDT"
+    )]
+    fn test_margin_amount_and_currency(
+        #[case] model: MarginModelAny,
+        #[case] contract: &str,
+        #[case] expected_initial: &str,
+        #[case] expected_maintenance: &str,
+        mut crypto_perpetual_ethusdt: CryptoPerpetual,
+        mut btcusd_inverse_perp: CryptoPerpetual,
+        mut ethbtc_quanto: CryptoFuture,
+    ) {
+        let (instrument, quantity, price) = match contract {
+            "linear" => {
+                crypto_perpetual_ethusdt.margin_init = dec!(0.1);
+                crypto_perpetual_ethusdt.margin_maint = dec!(0.05);
+                let quantity = Quantity::from("10.000");
+
+                (
+                    crypto_perpetual_ethusdt.into_any(),
+                    quantity,
+                    Price::from("5000.00"),
+                )
+            }
+            "inverse" => {
+                btcusd_inverse_perp.margin_init = dec!(0.1);
+                btcusd_inverse_perp.margin_maint = dec!(0.05);
+                let quantity = Quantity::from("100000");
+
+                (
+                    btcusd_inverse_perp.into_any(),
+                    quantity,
+                    Price::from("50000.0"),
+                )
+            }
+            "quanto" => {
+                ethbtc_quanto.margin_init = dec!(0.1);
+                ethbtc_quanto.margin_maint = dec!(0.05);
+                let quantity = Quantity::from("100.000");
+                (ethbtc_quanto.into_any(), quantity, Price::from("0.05000"))
+            }
+            _ => unreachable!(),
+        };
+
+        let initial = model
+            .calculate_initial_margin(&instrument, quantity, price, dec!(2), None)
+            .unwrap();
+        let maintenance = model
+            .calculate_maintenance_margin(&instrument, quantity, price, dec!(2), None)
+            .unwrap();
+
+        assert_eq!(initial, Money::from(expected_initial));
+        assert_eq!(maintenance, Money::from(expected_maintenance));
     }
 }

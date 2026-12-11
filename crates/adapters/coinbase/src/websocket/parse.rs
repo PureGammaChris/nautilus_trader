@@ -240,8 +240,7 @@ fn ws_book_side_to_order_side(side: WsBookSide) -> OrderSide {
 ///
 /// # Errors
 ///
-/// Returns an error when any numeric field cannot be parsed against the
-/// instrument precision.
+/// Returns an error if any numeric field cannot be parsed against the instrument precision.
 pub fn parse_ws_user_event_to_order_status_report(
     update: &WsOrderUpdate,
     instrument: &InstrumentAny,
@@ -465,7 +464,7 @@ mod tests {
                 assert_eq!(tick.instrument_id, instrument.id());
                 assert_eq!(tick.price, Price::from("68900.50"));
                 assert_eq!(tick.size, Quantity::from("0.00150000"));
-                assert_eq!(tick.aggressor_side, AggressorSide::Buy);
+                assert_eq!(tick.aggressor_side, AggressorSide::Sell);
                 assert_eq!(tick.trade_id.as_str(), "995098700");
                 assert!(tick.ts_event.as_u64() > 0);
             }
@@ -485,7 +484,7 @@ mod tests {
                 let trade_data = &events[0].trades[1];
                 let tick = parse_ws_trade(trade_data, &instrument, ts_init).unwrap();
 
-                assert_eq!(tick.aggressor_side, AggressorSide::Sell);
+                assert_eq!(tick.aggressor_side, AggressorSide::Buy);
                 assert_eq!(tick.price, Price::from("68900.00"));
                 assert_eq!(tick.size, Quantity::from("0.05000000"));
             }
@@ -732,8 +731,8 @@ mod tests {
         let msg: CoinbaseWsMessage = serde_json::from_str(&json).unwrap();
         let instrument = test_instrument();
         let account_id = AccountId::new("COINBASE-001");
-        let ts_event = UnixNanos::from(1_705_314_600_000_000_000u64);
-        let ts_init = UnixNanos::from(1_705_314_700_000_000_000u64);
+        let ts_event = UnixNanos::from(1_705_314_600_000_000_000_u64);
+        let ts_init = UnixNanos::from(1_705_314_700_000_000_000_u64);
 
         let order = match msg {
             CoinbaseWsMessage::User { events, .. } => events[0].orders[0].clone(),

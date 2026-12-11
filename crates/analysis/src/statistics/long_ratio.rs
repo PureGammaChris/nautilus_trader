@@ -25,7 +25,7 @@ use crate::{Returns, statistic::PortfolioStatistic};
 /// The result is in `[0, 1]`, rounded to `precision` decimal places, and is
 /// `None` for an empty position list.
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.analysis", from_py_object)
@@ -76,7 +76,7 @@ impl PortfolioStatistic for LongRatio {
 
         let value = long_count as f64 / positions.len() as f64;
 
-        let scale = 10f64.powi(self.precision as i32);
+        let scale = 10_f64.powi(self.precision as i32);
         Some((value * scale).round() / scale)
     }
     fn calculate_from_returns(&self, _returns: &Returns) -> Option<Self::Item> {
@@ -99,6 +99,7 @@ mod tests {
             AccountId, ClientOrderId, PositionId,
             stubs::{instrument_id_aud_usd_sim, strategy_id_ema_cross, trader_id},
         },
+        position::PositionReplayEvents,
         stubs::TestDefault,
         types::{Currency, Quantity},
     };
@@ -111,7 +112,7 @@ mod tests {
     fn create_closed_position(entry: OrderSide) -> Position {
         Position {
             events: Vec::new(),
-            replay_events: Vec::new(),
+            replay_events: PositionReplayEvents::default(),
             fill_voids: Vec::new(),
             trader_id: trader_id(),
             strategy_id: strategy_id_ema_cross(),
@@ -122,7 +123,7 @@ mod tests {
             closing_order_id: None,
             entry,
             side: PositionSide::Flat, // Closed positions are Flat
-            signed_qty: 0.0,
+            signed_qty: 0.into(),
             quantity: Quantity::default(),
             peak_qty: Quantity::default(),
             price_precision: 2,
@@ -137,17 +138,25 @@ mod tests {
             ts_last: UnixNanos::default(),
             ts_closed: Some(UnixNanos::from(1)), // Mark as closed
             duration_ns: DurationNanos::new(2),
-            avg_px_open: 0.0,
-            avg_px_close: Some(0.0),
+            avg_px_open: 0.into(),
+            avg_px_close: Some(0.into()),
             realized_return: 0.0,
             realized_pnl: None,
             trade_ids: AHashSet::new(),
             buy_qty: Quantity::default(),
             sell_qty: Quantity::default(),
             commissions: IndexMap::new(),
+            cost_open: 0.into(),
+            cost_close: 0.into(),
+            qty_closed: 0.into(),
+            realized_pnl_remainder: 0.into(),
             adjustments: Vec::new(),
             instrument_class: InstrumentClass::Spot,
             is_currency_pair: true,
+            allows_negative_price: Some(false),
+            inverse_gross_pnl_closed: 0.into(),
+            inverse_entry_notional_closed: 0.into(),
+            fee_only_fill_id: None,
         }
     }
 

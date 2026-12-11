@@ -41,7 +41,7 @@ use nautilus_databento::{
     types::{DatabentoImbalance, DatabentoStatistics},
 };
 use nautilus_model::{
-    data::{Bar, InstrumentStatus, OrderBookDelta, OrderBookDepth10, QuoteTick},
+    data::{Bar, InstrumentStatus, OrderBookDelta, OrderBookDepth, QuoteTick},
     identifiers::InstrumentId,
 };
 use time::macros::date;
@@ -104,8 +104,8 @@ fn bench_historical_loader(c: &mut Criterion) {
     group.throughput(Throughput::Elements(2));
     group.bench_function("mbp10_depth", |b| {
         b.iter(|| {
-            let items: Vec<OrderBookDepth10> = loader
-                .load_order_book_depth10(black_box(&mbp10_path), Some(instrument_id), None)
+            let items: Vec<OrderBookDepth> = loader
+                .load_order_book_depth(black_box(&mbp10_path), Some(instrument_id), None)
                 .unwrap();
             black_box(items);
         });
@@ -482,7 +482,7 @@ fn bench_stream<T>(
     filename: &str,
     records: u64,
 ) where
-    T: dbn::Record + dbn::HasRType + 'static,
+    T: dbn::v3::HasRType + 'static,
 {
     let path = common::data_path(filename);
     bench_stream_path::<T>(group, name, &path, records);
@@ -494,7 +494,7 @@ fn bench_stream_path<T>(
     path: &Path,
     records: u64,
 ) where
-    T: dbn::Record + dbn::HasRType + 'static,
+    T: dbn::v3::HasRType + 'static,
 {
     group.throughput(Throughput::Elements(records));
     group.bench_function(name, |b| {
@@ -502,7 +502,7 @@ fn bench_stream_path<T>(
             let decoder =
                 databento::dbn::decode::dbn::Decoder::from_zstd_file(black_box(&path)).unwrap();
             let mut stream = decoder.decode_stream::<T>();
-            let mut count = 0usize;
+            let mut count = 0_usize;
 
             loop {
                 stream.advance().unwrap();

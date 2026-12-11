@@ -38,9 +38,9 @@ use crate::{
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if the class name is not recognized.
-#[pyfunction]
+/// Returns an error if the class name is not recognized.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.databento")]
+#[pyfunction]
 pub fn get_databento_arrow_schema_map(
     py: Python<'_>,
     cls: &Bound<'_, PyType>,
@@ -63,7 +63,7 @@ pub fn get_databento_arrow_schema_map(
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if encoding fails.
+/// Returns an error if encoding fails.
 #[pyfunction(name = "databento_imbalance_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_databento_imbalance_to_arrow_record_batch_bytes(
@@ -80,7 +80,7 @@ pub fn py_databento_imbalance_to_arrow_record_batch_bytes(
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if decoding fails.
+/// Returns an error if decoding fails.
 #[pyfunction(name = "databento_imbalance_from_arrow_record_batch_bytes")]
 pub fn py_databento_imbalance_from_arrow_record_batch_bytes(
     _py: Python,
@@ -93,7 +93,7 @@ pub fn py_databento_imbalance_from_arrow_record_batch_bytes(
 
     for batch_result in reader {
         let batch = batch_result.map_err(to_pyruntime_err)?;
-        let metadata = batch.schema().metadata().clone();
+        let metadata = batch.schema_ref().metadata().into();
         let decoded = decode_imbalance_batch(&metadata, &batch).map_err(to_pyvalue_err)?;
         results.extend(decoded);
     }
@@ -105,7 +105,7 @@ pub fn py_databento_imbalance_from_arrow_record_batch_bytes(
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if encoding fails.
+/// Returns an error if encoding fails.
 #[pyfunction(name = "databento_statistics_to_arrow_record_batch_bytes")]
 #[expect(clippy::needless_pass_by_value)]
 pub fn py_databento_statistics_to_arrow_record_batch_bytes(
@@ -122,7 +122,7 @@ pub fn py_databento_statistics_to_arrow_record_batch_bytes(
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if decoding fails.
+/// Returns an error if decoding fails.
 #[pyfunction(name = "databento_statistics_from_arrow_record_batch_bytes")]
 pub fn py_databento_statistics_from_arrow_record_batch_bytes(
     _py: Python,
@@ -135,7 +135,7 @@ pub fn py_databento_statistics_from_arrow_record_batch_bytes(
 
     for batch_result in reader {
         let batch = batch_result.map_err(to_pyruntime_err)?;
-        let metadata = batch.schema().metadata().clone();
+        let metadata = batch.schema_ref().metadata().into();
         let decoded = decode_statistics_batch(&metadata, &batch).map_err(to_pyvalue_err)?;
         results.extend(decoded);
     }

@@ -45,7 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     nautilus_common::logging::ensure_logging_initialized();
 
     let http_client = PolymarketGammaHttpClient::new(None, 60, RetryConfig::default())?;
-    let provider = PolymarketInstrumentProvider::new(http_client.clone(), None);
+    let provider = PolymarketInstrumentProvider::new(http_client.clone(), None)?;
 
     // ---- Step 1: List available tags ----
     println!("=== Available Tags ===\n");
@@ -60,6 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tag.id,
         );
     }
+
     println!("\nTotal: {} tags\n", tags.len());
 
     // ---- Step 2: Query events with full params via raw HTTP client ----
@@ -169,7 +170,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let mut provider =
-        PolymarketInstrumentProvider::with_filter(http_client, None, Arc::new(filter));
+        PolymarketInstrumentProvider::with_filter(http_client, None, Arc::new(filter))?;
     provider.load_all(None).await?;
 
     let instruments = provider.store().list_all();
@@ -180,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (i, instrument) in instruments.into_iter().enumerate().take(30) {
         let id = Instrument::id(instrument);
+
         let expiration = Instrument::expiration_ns(instrument).map_or("N/A".to_string(), |ns| {
             ns.to_datetime_utc()
                 .strftime("%Y-%m-%d %H:%M UTC")

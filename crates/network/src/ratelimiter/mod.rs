@@ -124,7 +124,7 @@ pub trait StateStore {
     ///
     /// # Errors
     ///
-    /// Returns `Err(E)` if the closure returns an error or the request is rate-limited.
+    /// Returns an error if the closure returns an error or the request is rate-limited.
     fn measure_and_replace<T, F, E>(&self, key: &Self::Key, f: F) -> Result<T, E>
     where
         F: Fn(Option<Nanos>) -> Result<(T, Nanos), E>;
@@ -141,6 +141,7 @@ impl<K: Hash + Eq + Clone> StateStore for DashMapStateStore<K> {
             // fast path: measure existing entry
             return v.measure_and_replace_one(f);
         }
+
         // make an entry and measure that:
         let entry = self.entry(key.clone()).or_default();
         (*entry).measure_and_replace_one(f)
@@ -207,6 +208,7 @@ where
             .into_iter()
             .map(|(k, q)| (k, Gcra::new(q)))
             .collect();
+
         Self {
             default_gcra: base_quota.map(Gcra::new),
             state: DashMapStateStore::new(),
@@ -236,8 +238,11 @@ where
     C: Clock,
 {
     /// Adds or updates a quota for a specific key.
+    ///
+    /// Clears the key's prior usage, so earlier checks do not count against the new quota.
     pub fn add_quota_for_key(&self, key: K, value: Quota) {
         let _guard = self.decision_lock.lock();
+        self.state.remove(&key);
         self.gcra.insert(key, Gcra::new(value));
     }
 
@@ -245,7 +250,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns `Err(NotUntil)` if the key is rate-limited, indicating when it will be allowed.
+    /// Returns an error if the key is rate-limited, indicating when it will be allowed.
     pub fn check_key(&self, key: &K) -> Result<(), NotUntil<C::Instant>> {
         let _guard = self.decision_lock.lock();
 
@@ -312,6 +317,7 @@ where
                 .get(key)
                 .copied()
                 .or_else(|| self.state.get(key).and_then(|state| state.load()));
+
             let decision = match self.gcra.get(key) {
                 Some(quota) => Some(quota.test(self.start, tat, now)),
                 None => self
@@ -385,6 +391,7 @@ where
                         limiter.commit_keys(planned);
                     }
                 }
+
                 wait
             };
 
@@ -427,6 +434,7 @@ mod tests {
         let start = clock.now();
         let gcra = DashMap::new();
         let base_quota = Quota::per_second(NonZeroU32::new(2).unwrap()).unwrap();
+
         RateLimiter {
             default_gcra: Some(Gcra::new(base_quota)),
             state: DashMapStateStore::new(),
@@ -470,6 +478,105 @@ mod tests {
     }
 
     #[rstest]
+    #[case(1)]
+    #[case(3)]
+    #[case(8)]
+    fn test_burst_capacity_and_pacing_after_idle(#[case] burst: u32) {
+        let interval = Duration::from_nanos(100);
+        let quota = Quota::with_period(interval)
+            .unwrap()
+            .allow_burst(NonZeroU32::new(burst).unwrap());
+        let clock = FakeRelativeClock::default();
+        let limiter = RateLimiter::new_with_clock(Some(quota), vec![], clock.clone());
+        let key = "requests";
+
+        for idle in [
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ] {
+            clock.advance(idle);
+
+            for _ in 0..burst {
+                assert_eq!(limiter.check_key(&key), Ok(()));
+            }
+
+            let denied = limiter.check_key(&key).unwrap_err();
+            assert_eq!(denied.quota(), quota);
+            assert_eq!(denied.wait_time_from(clock.now()), interval);
+            clock.advance(Duration::from_nanos(99));
+            assert_eq!(
+                limiter
+                    .check_key(&key)
+                    .unwrap_err()
+                    .wait_time_from(clock.now()),
+                Duration::from_nanos(1),
+            );
+            clock.advance(Duration::from_nanos(1));
+            assert_eq!(limiter.check_key(&key), Ok(()));
+            assert_eq!(
+                limiter
+                    .check_key(&key)
+                    .unwrap_err()
+                    .wait_time_from(clock.now()),
+                interval,
+            );
+        }
+    }
+
+    #[rstest]
+    #[case(1)]
+    #[case(3)]
+    #[case(8)]
+    #[tokio::test]
+    async fn test_multi_key_admission_after_idle_preserves_capacity_and_atomicity(
+        #[case] burst: u32,
+    ) {
+        let interval = Duration::from_nanos(100);
+        let quota = Quota::with_period(interval)
+            .unwrap()
+            .allow_burst(NonZeroU32::new(burst).unwrap());
+        let clock = FakeRelativeClock::default();
+        let limiter = RateLimiter::new_with_clock(Some(quota), vec![], clock.clone());
+        let keys = ["first", "second"];
+        for _ in 0..burst {
+            limiter.await_keys_ready(Some(&keys)).await;
+        }
+
+        clock.advance(Duration::from_secs(1));
+        let now = clock.now();
+
+        for _ in 0..burst {
+            limiter.await_keys_ready(Some(&keys)).await;
+            assert_eq!(clock.now(), now);
+        }
+
+        assert_eq!(limiter.plan_keys(&["spare", "first"], now), Err(interval));
+        assert!(!limiter.state.contains_key(&"spare"));
+        limiter.await_keys_ready(Some(&["spare", "first"])).await;
+        assert_eq!(clock.now(), now + Nanos::from(interval));
+        assert_eq!(
+            limiter
+                .check_key(&"first")
+                .unwrap_err()
+                .wait_time_from(clock.now()),
+            interval
+        );
+
+        for _ in 1..burst {
+            assert_eq!(limiter.check_key(&"spare"), Ok(()));
+        }
+
+        assert_eq!(
+            limiter
+                .check_key(&"spare")
+                .unwrap_err()
+                .wait_time_from(clock.now()),
+            interval
+        );
+    }
+
+    #[rstest]
     fn test_custom_key_quota() {
         let mock_limiter = initialize_mock_rate_limiter();
 
@@ -487,6 +594,40 @@ mod tests {
         assert!(mock_limiter.check_key(&"default".to_string()).is_ok());
         assert!(mock_limiter.check_key(&"default".to_string()).is_ok());
         assert!(mock_limiter.check_key(&"default".to_string()).is_err());
+    }
+
+    #[rstest]
+    #[case::replaces_keyed_quota(true)]
+    #[case::replaces_default_quota(false)]
+    fn test_add_quota_for_key_resets_key_state(#[case] slow_is_keyed: bool) {
+        let burst = 3;
+        let interval = Duration::from_nanos(100);
+        let slow = Quota::with_period(Duration::from_secs(3600)).unwrap();
+        let fast = Quota::with_period(interval)
+            .unwrap()
+            .allow_burst(NonZeroU32::new(burst).unwrap());
+        let key = "requests";
+        let other = "other";
+        let clock = FakeRelativeClock::default();
+        let limiter = if slow_is_keyed {
+            RateLimiter::new_with_clock(None, vec![(key, slow), (other, slow)], clock.clone())
+        } else {
+            RateLimiter::new_with_clock(Some(slow), vec![], clock.clone())
+        };
+
+        assert_eq!(limiter.check_key(&key), Ok(()));
+        assert_eq!(limiter.check_key(&other), Ok(()));
+
+        limiter.add_quota_for_key(key, fast);
+
+        for _ in 0..burst {
+            assert_eq!(limiter.check_key(&key), Ok(()));
+        }
+
+        let denied = limiter.check_key(&key).unwrap_err();
+        assert_eq!(denied.quota(), fast);
+        assert_eq!(denied.wait_time_from(clock.now()), interval);
+        assert_eq!(limiter.check_key(&other).unwrap_err().quota(), slow);
     }
 
     #[rstest]
@@ -587,6 +728,7 @@ mod tests {
     async fn test_await_keys_ready_reserves_keys_together() {
         let fast = "fast".to_string();
         let slow = "slow".to_string();
+
         let limiter = Arc::new(RateLimiter::new_with_quota(
             None,
             vec![
@@ -611,13 +753,13 @@ mod tests {
                 .await_keys_ready(Some(&[waiting_fast, waiting_slow]))
                 .await;
         });
+
         test_task::yield_now().await;
 
         limiter.check_key(&fast).unwrap();
         assert!(!request.is_finished());
 
         advance_test_clock(Duration::from_millis(9_999)).await;
-        limiter.until_key_ready(&fast).await;
         limiter.until_key_ready(&fast).await;
         advance_test_clock(Duration::from_millis(1)).await;
         test_task::yield_now().await;
@@ -653,13 +795,13 @@ mod tests {
     #[rstest]
     fn test_per_minute_accepts_max_burst() {
         let quota = Quota::per_minute(NonZeroU32::new(u32::MAX).unwrap());
-        assert!(quota.replenish_interval().as_nanos() > 0);
+        assert_eq!(quota.replenish_interval(), Duration::from_nanos(13));
     }
 
     #[rstest]
     fn test_per_hour_accepts_max_burst() {
         let quota = Quota::per_hour(NonZeroU32::new(u32::MAX).unwrap());
-        assert!(quota.replenish_interval().as_nanos() > 0);
+        assert_eq!(quota.replenish_interval(), Duration::from_nanos(838));
     }
 
     mod property_tests {
@@ -746,27 +888,28 @@ mod tests {
     #[rstest]
     #[should_panic(expected = "t cannot be zero")]
     fn test_from_gcra_parameters_panics_on_zero_t() {
-        let _ = Quota::from_gcra_parameters(Nanos::from(0u64), Nanos::from(100u64));
+        let _ = Quota::from_gcra_parameters(Nanos::from(0_u64), Nanos::from(100_u64));
     }
 
     #[rstest]
     #[should_panic(expected = "tau/t results in zero burst capacity")]
     fn test_from_gcra_parameters_panics_on_zero_division() {
         // tau=1, t=2 → integer division yields 0
-        let _ = Quota::from_gcra_parameters(Nanos::from(2u64), Nanos::from(1u64));
+        let _ = Quota::from_gcra_parameters(Nanos::from(2_u64), Nanos::from(1_u64));
     }
 
     #[rstest]
     #[should_panic(expected = "tau/t exceeds u32::MAX")]
     fn test_from_gcra_parameters_panics_on_overflow() {
-        let _ = Quota::from_gcra_parameters(Nanos::from(1u64), Nanos::from(u64::MAX));
+        let _ = Quota::from_gcra_parameters(Nanos::from(1_u64), Nanos::from(u64::MAX));
     }
 
     #[rstest]
     fn test_concurrent_check_key_respects_burst() {
-        let rate = 10u32;
+        let rate = 10_u32;
         let clock = FakeRelativeClock::default();
         let start = clock.now();
+
         let limiter = RateLimiter {
             default_gcra: Some(Gcra::new(
                 Quota::per_second(NonZeroU32::new(rate).unwrap()).unwrap(),

@@ -39,6 +39,7 @@ import pytest
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.execution import ExecutionEngineConfig
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import BarType
@@ -124,6 +125,7 @@ def _engine(
         exec_engine=exec_engine,
         risk_engine=RiskEngineConfig(bypass=True) if risk_bypass else None,
     )
+
     return BacktestEngine(config)
 
 
@@ -154,6 +156,7 @@ def _canonical_summary_lines(summary: dict[str, str]) -> list[str]:
 _BACKTEST_PARITY_TS_START = 1_577_836_800_000_000_000
 _BACKTEST_PARITY_BID_PRICES = ("0.70000", "0.70000", "0.70010", "0.70020", "0.70020")
 _BACKTEST_PARITY_ETH_BID_PRICES = ("2000.00", "2000.00", "2000.50", "2001.00", "2001.00")
+
 _BACKTEST_PARITY_SUMMARY_LINES = [
     "account.SIM.balance.USD.free=1000017.20 USD",
     "account.SIM.balance.USD.locked=0.00 USD",
@@ -176,6 +179,7 @@ _BACKTEST_PARITY_SUMMARY_LINES = [
     "total_events=4",
     "venues.total=1",
 ]
+
 _BACKTEST_CASH_MARGIN_SUMMARY_LINES = [
     "account.BINANCE.balance.ETH.free=10.00000000 ETH",
     "account.BINANCE.balance.ETH.locked=0.00000000 ETH",
@@ -231,6 +235,10 @@ class TestBacktestAcceptanceTestsUSDJPY:
             starting_balances=[Money(1_000_000.0, Currency.from_str("USD"))],
             # FXRolloverInterestModule(records=[...]) supported in v2 via
             # InterestRateRecord; not exercised here for parity-validation focus.
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal("0.00002"),
+                taker_rate=Decimal("0.00002"),
+            ),
         )
         self.engine.add_instrument(self.usdjpy)
 
@@ -379,6 +387,10 @@ class TestBacktestAcceptanceTestsGBPUSDBarsInternal:
             account_type=AccountType.MARGIN,
             base_currency=Currency.from_str("GBP"),
             starting_balances=[Money(1_000_000.0, Currency.from_str("GBP"))],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal("0.00002"),
+                taker_rate=Decimal("0.00002"),
+            ),
         )
         self.engine.add_instrument(self.gbpusd)
 
@@ -552,6 +564,10 @@ class TestBacktestAcceptanceTestsGBPUSDBarsExternal:
             account_type=AccountType.MARGIN,
             base_currency=Currency.from_str("USD"),
             starting_balances=[Money(1_000_000.0, Currency.from_str("USD"))],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal("0.00002"),
+                taker_rate=Decimal("0.00002"),
+            ),
         )
         self.engine.add_instrument(self.gbpusd)
 
@@ -613,6 +629,10 @@ class TestBacktestAcceptanceTestsBTCUSDTEmaCrossTWAP:
                 Money(10.0, Currency.from_str("BTC")),
                 Money(10_000_000.0, Currency.from_str("USDT")),
             ],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal("0.001"),
+                taker_rate=Decimal("0.001"),
+            ),
         )
         self.engine.add_instrument(self.btcusdt)
 
@@ -666,6 +686,7 @@ class TestBacktestAcceptanceTestsBTCUSDTEmaCrossTWAP:
         # reduced primary submits as the final slice.
         assert len(spawned_orders) == 3 * len(primary_orders)
         assert all(o.status == OrderStatus.FILLED for o in orders)
+
         # Each sequence conserves the configured trade size across its slices
         for primary in primary_orders:
             children = [o for o in spawned_orders if o.exec_spawn_id == primary.client_order_id]
@@ -674,7 +695,7 @@ class TestBacktestAcceptanceTestsBTCUSDTEmaCrossTWAP:
             )
             assert sequence_qty == Decimal("0.010000")
 
-    def test_run_ema_cross_with_trade_ticks_from_bar_data(self) -> None:
+    def test_run_ema_cross_with_trades_from_bar_data(self) -> None:
         """
         Test run ema cross with trade ticks from bar data.
         """
@@ -732,6 +753,10 @@ class TestBacktestAcceptanceTestsAUDUSD:
             account_type=AccountType.MARGIN,
             base_currency=Currency.from_str("AUD"),
             starting_balances=[Money(1_000_000.0, Currency.from_str("AUD"))],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal("0.00002"),
+                taker_rate=Decimal("0.00002"),
+            ),
         )
         self.engine.add_instrument(self.audusd)
 
@@ -797,6 +822,10 @@ class TestBacktestAcceptanceTestsETHUSDT:
             account_type=AccountType.MARGIN,
             base_currency=None,
             starting_balances=[Money(1_000_000.0, Currency.from_str("USDT"))],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal("0.0001"),
+                taker_rate=Decimal("0.0001"),
+            ),
         )
         self.engine.add_instrument(self.ethusdt)
 
@@ -853,6 +882,10 @@ class TestBacktestAcceptanceTestsOrderBookImbalance:
             base_currency=self.gbp,
             starting_balances=[Money(100_000.0, self.gbp)],
             book_type=BookType.L2_MBP,
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal(0),
+            ),
         )
         self.engine.add_instrument(self.instrument)
         self.engine.add_data(_betfair_order_book_deltas(self.instrument))
@@ -892,6 +925,7 @@ class TestBacktestAcceptanceTestsOrderBookImbalance:
 def _betfair_betting_instrument(selection_id: int) -> BettingInstrument:
     raw_symbol = Symbol(f"1-166811431-{selection_id}-None")
     gbp = Currency.from_str("GBP")
+
     return BettingInstrument(
         instrument_id=InstrumentId(raw_symbol, Venue("BETFAIR")),
         raw_symbol=raw_symbol,
@@ -923,6 +957,7 @@ def _betfair_betting_instrument(selection_id: int) -> BettingInstrument:
 
 def _betfair_order_book_deltas(instrument: BettingInstrument) -> list[OrderBookDeltas]:
     ts = 1_600_000_000_000_000_000
+
     return [
         OrderBookDeltas(
             instrument_id=instrument.id,
@@ -989,6 +1024,10 @@ def test_correct_account_balance_from_issue_2632() -> None:
         account_type=AccountType.MARGIN,
         base_currency=Currency.from_str("USDT"),
         starting_balances=[Money(1_000_000.0, Currency.from_str("USDT"))],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.000200"),
+            taker_rate=Decimal("0.000180"),
+        ),
     )
     engine.add_instrument(instrument)
 
@@ -1108,6 +1147,10 @@ def test_backtest_result_summary_parity_smoke() -> None:
         account_type=AccountType.MARGIN,
         base_currency=usd,
         starting_balances=[Money(1_000_000.0, usd)],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.00002"),
+            taker_rate=Decimal("0.00002"),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_data(_backtest_parity_quotes(instrument))
@@ -1164,12 +1207,20 @@ def test_backtest_cash_margin_account_order_fill_position_parity_golden() -> Non
         account_type=AccountType.MARGIN,
         base_currency=usd,
         starting_balances=[Money(1_000_000.0, usd)],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.00002"),
+            taker_rate=Decimal("0.00002"),
+        ),
     )
     engine.add_venue(
         venue=binance,
         oms_type=OmsType.NETTING,
         account_type=AccountType.CASH,
         starting_balances=[Money(10.0, eth), Money(100_000.0, usdt)],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.0001"),
+            taker_rate=Decimal("0.0001"),
+        ),
     )
     engine.add_instrument(audusd)
     engine.add_instrument(ethusdt)
@@ -1250,15 +1301,15 @@ def test_backtest_cash_margin_account_order_fill_position_parity_golden() -> Non
     )
     _assert_closed_position(
         engine.cache.positions(instrument_id=audusd.id)[0],
-        0.7,
-        0.7002,
+        Decimal("0.7"),
+        Decimal("0.7002"),
         Money(17.20, usd),
         ["2.80 USD"],
     )
     _assert_closed_position(
         engine.cache.positions(instrument_id=ethusdt.id)[0],
-        2000.0,
-        2001.0,
+        Decimal("2000.0"),
+        Decimal("2001.0"),
         Money(0.29995000, usdt),
         ["0.20005000 USDT"],
     )
@@ -1334,8 +1385,8 @@ def _assert_filled_market_order(
 
 def _assert_closed_position(
     position: object,
-    avg_px_open: float,
-    avg_px_close: float,
+    avg_px_open: Decimal,
+    avg_px_close: Decimal,
     realized_pnl: Money,
     commissions: list[str],
 ) -> None:
@@ -1402,6 +1453,10 @@ class TestBacktestPnLAlignmentAcceptance:
             account_type=AccountType.MARGIN,
             base_currency=Currency.from_str("USD"),
             starting_balances=[Money(1_000_000.0, Currency.from_str("USD"))],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal("0.00002"),
+                taker_rate=Decimal("0.00002"),
+            ),
         )
         engine.add_instrument(audusd)
         return engine, audusd
@@ -1421,6 +1476,7 @@ class TestBacktestPnLAlignmentAcceptance:
             [50, "SELL", "100000"],
             [60, "BUY", "100000"],
         ]
+
         engine.add_strategy_from_config(
             ImportableStrategyConfig(
                 strategy_path=TICK_SCHEDULED_STRATEGY,
@@ -1461,6 +1517,7 @@ class TestBacktestPnLAlignmentAcceptance:
             [60, "BUY", "100000"],
             [80, "SELL", "50000"],
         ]
+
         engine.add_strategy_from_config(
             ImportableStrategyConfig(
                 strategy_path=TICK_SCHEDULED_STRATEGY,
@@ -1488,6 +1545,7 @@ class TestBacktestPnLAlignmentAcceptance:
             [20, "SELL", "100000"],
             [30, "BUY", "100000"],
         ]
+
         engine.add_strategy_from_config(
             ImportableStrategyConfig(
                 strategy_path=TICK_SCHEDULED_STRATEGY,
@@ -1523,6 +1581,10 @@ def test_backtest_postrun_realized_pnl_by_oms_type(oms_type: object) -> None:
         account_type=AccountType.MARGIN,
         base_currency=Currency.from_str("USD"),
         starting_balances=[Money.from_str("1000000.00 USD")],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.00002"),
+            taker_rate=Decimal("0.00002"),
+        ),
     )
     engine.add_instrument(audusd)
     engine.add_data(_build_pnl_quotes(audusd, periods=70, scenario="multi_cycle"))
@@ -1535,6 +1597,7 @@ def test_backtest_postrun_realized_pnl_by_oms_type(oms_type: object) -> None:
         [50, "SELL", "100000"],
         [60, "BUY", "100000"],
     ]
+
     engine.add_strategy_from_config(
         ImportableStrategyConfig(
             strategy_path=TICK_SCHEDULED_STRATEGY,
@@ -1610,6 +1673,10 @@ def _build_audusd_engine_with_quotes(
         account_type=AccountType.MARGIN,
         base_currency=Currency.from_str("USD"),
         starting_balances=[Money(1_000_000.0, Currency.from_str("USD"))],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.00002"),
+            taker_rate=Decimal("0.00002"),
+        ),
     )
     engine.add_instrument(audusd)
 
@@ -1766,6 +1833,10 @@ def usdjpy_engine_synthetic() -> object:
         account_type=AccountType.MARGIN,
         base_currency=Currency.from_str("USD"),
         starting_balances=[Money(1_000_000.0, Currency.from_str("USD"))],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.00002"),
+            taker_rate=Decimal("0.00002"),
+        ),
     )
     engine.add_instrument(usdjpy)
     engine.add_data(TestDataProvider.usdjpy_quotes())
@@ -1804,6 +1875,10 @@ def test_synthetic_run_with_synthetic_trades() -> None:
             Money(10.0, Currency.from_str("ETH")),
             Money(10_000_000.0, Currency.from_str("USDT")),
         ],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.0001"),
+            taker_rate=Decimal("0.0001"),
+        ),
     )
     engine.add_instrument(ethusdt)
 
@@ -1874,6 +1949,10 @@ def test_engine_run_empty_produces_zero_iterations() -> None:
         account_type=AccountType.MARGIN,
         starting_balances=[Money(1_000_000.0, Currency.from_str("USD"))],
         base_currency=Currency.from_str("USD"),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.run()
     assert engine.get_result().iterations == 0
@@ -1891,6 +1970,10 @@ def test_engine_reset_allows_rerun() -> None:
         account_type=AccountType.MARGIN,
         starting_balances=[Money(1_000_000.0, Currency.from_str("USD"))],
         base_currency=Currency.from_str("USD"),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.run()
     engine.reset()
@@ -1919,6 +2002,10 @@ def test_engine_cache_shares_kernel_state() -> None:
         account_type=AccountType.MARGIN,
         starting_balances=[Money(1_000_000.0, Currency.from_str("USD"))],
         base_currency=Currency.from_str("USD"),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.00002"),
+            taker_rate=Decimal("0.00002"),
+        ),
     )
     engine.add_instrument(instrument)
 
@@ -1943,6 +2030,10 @@ def test_two_venues_with_separate_instruments() -> None:
         account_type=AccountType.MARGIN,
         base_currency=Currency.from_str("USD"),
         starting_balances=[Money(1_000_000.0, Currency.from_str("USD"))],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_venue(
         venue=Venue("BINANCE"),
@@ -1952,6 +2043,10 @@ def test_two_venues_with_separate_instruments() -> None:
             Money(10.0, Currency.from_str("ETH")),
             Money(100_000.0, Currency.from_str("USDT")),
         ],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
 
     venues = engine.list_venues()

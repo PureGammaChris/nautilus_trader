@@ -58,9 +58,9 @@ use nautilus_common::{
         data::{
             DataResponse, RequestBars, RequestBookDepth, RequestBookSnapshot, RequestFundingRates,
             RequestInstrument, RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars,
-            SubscribeBookDeltas, SubscribeBookDepth10, SubscribeFundingRates, SubscribeIndexPrices,
+            SubscribeBookDeltas, SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices,
             SubscribeInstrument, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth10, UnsubscribeIndexPrices,
+            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeIndexPrices,
             UnsubscribeInstrument, UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::{SocketState, SocketStateChange},
@@ -125,15 +125,15 @@ fn client_id() -> ClientId {
     ClientId::new("LIGHTER")
 }
 
+// Queued test frames are sent one per subscribe acknowledgement in FIFO order
 #[derive(Clone, Default)]
 struct TestServerState {
     connection_count: Arc<tokio::sync::Mutex<usize>>,
     subscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    unsubscribe_received: Arc<tokio::sync::Notify>,
     subscribe_errors: Arc<tokio::sync::Mutex<Vec<u64>>>,
-    /// Frames queued by tests, drained one per `subscribe` ack in FIFO order.
     push_after_subscribe: Arc<tokio::sync::Mutex<Vec<String>>>,
-    /// When set, the server closes the socket after sending the next subscribe ack.
     drop_after_next_subscribe: Arc<AtomicBool>,
     funding_cap: Arc<AtomicBool>,
     funding_calls: Arc<AtomicUsize>,
@@ -146,6 +146,20 @@ impl TestServerState {
 
     async fn unsubscribes(&self) -> Vec<Value> {
         self.unsubscribes.lock().await.clone()
+    }
+
+    async fn assert_no_unsubscribes(&self) {
+        let received = self.unsubscribe_received.notified();
+        tokio::pin!(received);
+        received.as_mut().enable();
+        assert!(self.unsubscribes().await.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), received)
+                .await
+                .is_err(),
+            "unexpected venue unsubscribe",
+        );
+        assert!(self.unsubscribes().await.is_empty());
     }
 
     async fn enqueue_push(&self, frame: Value) {
@@ -259,11 +273,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+
                 let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
                     "subscribe" => {
                         state.subscribes.lock().await.push(value.clone());
-
                         if let Some(code) = state.pop_subscribe_error().await {
                             let error = json!({
                                 "type": "error",
@@ -278,16 +292,17 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                             {
                                 break;
                             }
+
                             continue;
                         }
 
                         let channel = value
                             .get("channel")
                             .and_then(Value::as_str)
-                            .map(|s| s.replace('/', ":"))
-                            .unwrap_or_default();
+                            .map_or_default(|s| s.replace('/', ":"));
 
                         let ack = json!({"type":"subscribed", "channel": channel});
+
                         if sink
                             .send(Message::Text(ack.to_string().into()))
                             .await
@@ -312,14 +327,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                     }
                     "unsubscribe" => {
                         state.unsubscribes.lock().await.push(value.clone());
+                        state.unsubscribe_received.notify_waiters();
 
                         let channel = value
                             .get("channel")
                             .and_then(Value::as_str)
-                            .map(|s| s.replace('/', ":"))
-                            .unwrap_or_default();
+                            .map_or_default(|s| s.replace('/', ":"));
 
                         let ack = json!({"type":"unsubscribed", "channel": channel});
+
                         if sink
                             .send(Message::Text(ack.to_string().into()))
                             .await
@@ -364,6 +380,7 @@ async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
     tokio::spawn(async move {
         axum::serve(listener, router).await.expect("serve");
     });
+
     wait_until_async(
         || async { tokio::net::TcpStream::connect(addr).await.is_ok() },
         Duration::from_secs(2),
@@ -441,6 +458,7 @@ fn drain_pending(rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> us
     while rx.try_recv().is_ok() {
         drained += 1;
     }
+
     drained
 }
 
@@ -529,11 +547,13 @@ async fn collect_managed_book_batches(
         .expect("subscribe managed book deltas");
 
     await_subscribe_count(state, 1).await;
+
     let snapshot = next_event_matching(rx, Duration::from_secs(2), |event| {
         matches!(event, DataEvent::Data(Data::BookDeltas(_)))
     })
     .await
     .expect("expected snapshot deltas");
+
     let DataEvent::Data(Data::BookDeltas(snapshot)) = snapshot else {
         unreachable!("event predicate requires deltas")
     };
@@ -552,11 +572,13 @@ async fn collect_managed_book_batches(
         .expect("trigger incremental book push");
 
     await_subscribe_count(state, 2).await;
+
     let incremental = next_event_matching(rx, Duration::from_secs(2), |event| {
         matches!(event, DataEvent::Data(Data::BookDeltas(_)))
     })
     .await
     .expect("expected incremental deltas");
+
     let DataEvent::Data(Data::BookDeltas(incremental)) = incremental else {
         unreachable!("event predicate requires deltas")
     };
@@ -580,6 +602,49 @@ async fn test_connect_disconnect_lifecycle() {
     client.disconnect().await.expect("disconnect");
     assert!(!client.is_connected());
 
+    await_connection_count(&state, 0).await;
+}
+
+#[rstest]
+#[case::private_key(12_345, 5, "not-hex")]
+#[case::api_key_index(12_345, 255, PRIVATE_KEY_HEX)]
+#[case::account_index(u64::MAX, 5, PRIVATE_KEY_HEX)]
+#[tokio::test]
+async fn test_connect_ignores_unused_invalid_credentials(
+    #[case] account_index: u64,
+    #[case] api_key_index: u8,
+    #[case] private_key: &str,
+) {
+    let (addr, state) = start_server().await;
+
+    let config = LighterDataClientConfig {
+        account_index: Some(account_index),
+        api_key_index: Some(api_key_index),
+        private_key: Some(private_key.into()),
+        ..build_config(addr)
+    };
+
+    let (mut client, mut rx) = build_client(config);
+
+    client.connect().await.expect("public data must connect");
+
+    let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, DataEvent::Data(Data::Instrument(_)))
+    })
+    .await
+    .expect("public instrument metadata must arrive");
+
+    assert!(client.is_connected());
+    assert!(client.has_credentials());
+
+    let DataEvent::Data(Data::Instrument(instrument)) = event else {
+        unreachable!("event predicate requires an instrument")
+    };
+
+    assert_eq!(instrument.id(), eth_perp_id());
+    await_connection_count(&state, 1).await;
+
+    client.disconnect().await.expect("disconnect");
     await_connection_count(&state, 0).await;
 }
 
@@ -651,14 +716,14 @@ async fn test_connect_emits_instrument_event() {
     client.connect().await.expect("connect");
 
     // The orderBookDetails fixture carries one perp (ETH); `connect()` fans it
-    // out through the data event channel as a single `DataEvent::Instrument`.
+    // out through the data event channel as a single `DataEvent::Data(Data::Instrument(...))`.
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("timeout waiting for instrument event")
         .expect("channel closed");
 
     match event {
-        DataEvent::Instrument(instrument) => {
+        DataEvent::Data(Data::Instrument(instrument)) => {
             assert_eq!(instrument.id(), eth_perp_id());
         }
         other => panic!("expected Instrument event, was {other:?}"),
@@ -689,11 +754,12 @@ async fn test_subscribe_instrument_replays_cached_instrument() {
         .expect("subscribe_instrument");
 
     let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
-        matches!(event, DataEvent::Instrument(_))
+        matches!(event, DataEvent::Data(Data::Instrument(_)))
     })
     .await
     .expect("expected cached instrument replay");
-    let DataEvent::Instrument(instrument) = event else {
+
+    let DataEvent::Data(Data::Instrument(instrument)) = event else {
         unreachable!("event predicate requires instrument")
     };
 
@@ -727,11 +793,7 @@ async fn test_unsubscribe_instrument_is_cache_replay_noop() {
         ))
         .expect("unsubscribe_instrument");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        state.unsubscribes().await.is_empty(),
-        "instrument unsubscribe is cache-local and must not hit the venue",
-    );
+    state.assert_no_unsubscribes().await;
 
     client.disconnect().await.expect("disconnect");
 }
@@ -891,7 +953,7 @@ async fn test_subscribe_book_deltas_rejects_wrong_book_type() {
 
 #[rstest]
 #[tokio::test]
-async fn test_subscribe_book_depth10_emits_depth10_only() {
+async fn test_subscribe_book_depth_emits_depth_only() {
     let (addr, state) = start_server().await;
     let (mut client, mut rx) = build_client(build_config(addr));
 
@@ -904,7 +966,7 @@ async fn test_subscribe_book_depth10_emits_depth10_only() {
 
     let instrument_id = eth_perp_id();
     client
-        .subscribe_book_depth10(SubscribeBookDepth10::new(
+        .subscribe_book_depth(SubscribeBookDepth::new(
             instrument_id,
             BookType::L2_MBP,
             Some(client_id()),
@@ -916,27 +978,30 @@ async fn test_subscribe_book_depth10_emits_depth10_only() {
             None,
             None,
         ))
-        .expect("subscribe_book_depth10");
+        .expect("subscribe_book_depth");
 
     await_subscribe_count(&state, 1).await;
     assert_eq!(state.subscribes().await[0]["channel"], "order_book/0");
 
     let event = next_event_matching(&mut rx, Duration::from_secs(2), |e| {
-        matches!(e, DataEvent::Data(Data::BookDepth10(_)))
+        matches!(e, DataEvent::Data(Data::BookDepth(_)))
     })
     .await
-    .expect("expected Depth10 event");
+    .expect("expected Depth event");
 
     match event {
-        DataEvent::Data(Data::BookDepth10(depth)) => {
+        DataEvent::Data(Data::BookDepth(depth)) => {
             assert_eq!(depth.instrument_id, instrument_id);
         }
-        other => panic!("expected Depth10 event, was {other:?}"),
+        other => panic!("expected Depth event, was {other:?}"),
     }
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
-        rx.try_recv().is_err(),
+        next_event_matching(&mut rx, Duration::from_millis(100), |event| {
+            matches!(event, DataEvent::Data(Data::BookDeltas(_)))
+        })
+        .await
+        .is_none(),
         "depth-only subscription must not emit book deltas",
     );
 
@@ -1102,7 +1167,7 @@ async fn test_subscribe_mark_index_funding_share_one_ws_subscription() {
                 saw_index = true;
                 assert_eq!(update.instrument_id, instrument_id);
             }
-            DataEvent::FundingRate(update) => {
+            DataEvent::Data(Data::FundingRate(update)) => {
                 saw_funding = true;
                 assert_eq!(update.instrument_id, instrument_id);
             }
@@ -1254,9 +1319,7 @@ async fn test_unsubscribe_market_stats_drops_last_share_triggers_unsubscribe() {
         ))
         .expect("unsubscribe_mark_prices");
 
-    // Pin no race: give the runtime a tick to confirm no unsubscribe is sent.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(state.unsubscribes().await.is_empty());
+    state.assert_no_unsubscribes().await;
 
     // Dropping the last share unsubscribes from the shared channel.
     client
@@ -1394,7 +1457,7 @@ async fn test_unsubscribe_quotes_and_trades_send_venue_frames() {
 
 #[rstest]
 #[tokio::test]
-async fn test_unsubscribe_book_depth10_without_deltas_sends_venue_unsubscribe() {
+async fn test_unsubscribe_book_depth_without_deltas_sends_venue_unsubscribe() {
     let (addr, state) = start_server().await;
     let (mut client, mut rx) = build_client(build_config(addr));
 
@@ -1403,7 +1466,7 @@ async fn test_unsubscribe_book_depth10_without_deltas_sends_venue_unsubscribe() 
 
     let instrument_id = eth_perp_id();
     client
-        .subscribe_book_depth10(SubscribeBookDepth10::new(
+        .subscribe_book_depth(SubscribeBookDepth::new(
             instrument_id,
             BookType::L2_MBP,
             Some(client_id()),
@@ -1415,12 +1478,12 @@ async fn test_unsubscribe_book_depth10_without_deltas_sends_venue_unsubscribe() 
             None,
             None,
         ))
-        .expect("subscribe_book_depth10");
+        .expect("subscribe_book_depth");
     await_subscribe_count(&state, 1).await;
     assert_eq!(state.subscribes().await[0]["channel"], "order_book/0");
 
     client
-        .unsubscribe_book_depth10(&UnsubscribeBookDepth10::new(
+        .unsubscribe_book_depth(&UnsubscribeBookDepth::new(
             instrument_id,
             Some(client_id()),
             None,
@@ -1429,7 +1492,7 @@ async fn test_unsubscribe_book_depth10_without_deltas_sends_venue_unsubscribe() 
             None,
             None,
         ))
-        .expect("unsubscribe_book_depth10");
+        .expect("unsubscribe_book_depth");
 
     await_unsubscribe_count(&state, 1).await;
     assert_eq!(state.unsubscribes().await[0]["channel"], "order_book/0");
@@ -1439,7 +1502,7 @@ async fn test_unsubscribe_book_depth10_without_deltas_sends_venue_unsubscribe() 
 
 #[rstest]
 #[tokio::test]
-async fn test_book_deltas_and_depth10_share_order_book_stream() {
+async fn test_book_deltas_and_depth_share_order_book_stream() {
     let (addr, state) = start_server().await;
     let (mut client, mut rx) = build_client(build_config(addr));
 
@@ -1481,7 +1544,7 @@ async fn test_book_deltas_and_depth10_share_order_book_stream() {
     }
 
     client
-        .subscribe_book_depth10(SubscribeBookDepth10::new(
+        .subscribe_book_depth(SubscribeBookDepth::new(
             instrument_id,
             BookType::L2_MBP,
             Some(client_id()),
@@ -1493,9 +1556,31 @@ async fn test_book_deltas_and_depth10_share_order_book_stream() {
             None,
             None,
         ))
-        .expect("subscribe_book_depth10");
+        .expect("subscribe_book_depth");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let event = next_event_matching(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, DataEvent::Data(Data::BookDepth(_)))
+    })
+    .await
+    .expect("expected cached Depth event");
+
+    match event {
+        DataEvent::Data(Data::BookDepth(depth)) => {
+            assert_eq!(depth.instrument_id, instrument_id);
+        }
+        other => panic!("expected Depth event, was {other:?}"),
+    }
+
+    let next = next_event_matching(&mut rx, Duration::from_millis(200), |event| {
+        matches!(event, DataEvent::Data(Data::BookDeltas(_)))
+    })
+    .await;
+
+    assert!(
+        next.is_none(),
+        "late depth subscriber must not re-emit deltas",
+    );
+
     let subs = state.subscribes().await;
     assert_eq!(
         subs.len(),
@@ -1504,27 +1589,8 @@ async fn test_book_deltas_and_depth10_share_order_book_stream() {
     );
     assert_eq!(subs[0]["channel"], "order_book/0");
 
-    let event = next_event_matching(&mut rx, Duration::from_secs(2), |e| {
-        matches!(e, DataEvent::Data(Data::BookDepth10(_)))
-    })
-    .await
-    .expect("expected cached Depth10 event");
-
-    match event {
-        DataEvent::Data(Data::BookDepth10(depth)) => {
-            assert_eq!(depth.instrument_id, instrument_id);
-        }
-        other => panic!("expected Depth10 event, was {other:?}"),
-    }
-
-    let next = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
-    assert!(
-        !matches!(next, Ok(Some(DataEvent::Data(Data::BookDeltas(_))))),
-        "late depth10 subscriber must not re-emit deltas",
-    );
-
     client
-        .unsubscribe_book_depth10(&UnsubscribeBookDepth10::new(
+        .unsubscribe_book_depth(&UnsubscribeBookDepth::new(
             instrument_id,
             Some(client_id()),
             None,
@@ -1533,14 +1599,9 @@ async fn test_book_deltas_and_depth10_share_order_book_stream() {
             None,
             None,
         ))
-        .expect("unsubscribe_book_depth10");
+        .expect("unsubscribe_book_depth");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        state.unsubscribes().await.is_empty(),
-        "dropping depth10 must leave the deltas stream active",
-    );
-
+    state.assert_no_unsubscribes().await;
     client
         .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
             instrument_id,
@@ -1561,7 +1622,7 @@ async fn test_book_deltas_and_depth10_share_order_book_stream() {
 
 #[rstest]
 #[tokio::test]
-async fn test_book_depth10_and_deltas_share_order_book_stream() {
+async fn test_book_depth_and_deltas_share_order_book_stream() {
     let (addr, state) = start_server().await;
     let (mut client, mut rx) = build_client(build_config(addr));
 
@@ -1574,7 +1635,7 @@ async fn test_book_depth10_and_deltas_share_order_book_stream() {
         .await;
 
     client
-        .subscribe_book_depth10(SubscribeBookDepth10::new(
+        .subscribe_book_depth(SubscribeBookDepth::new(
             instrument_id,
             BookType::L2_MBP,
             Some(client_id()),
@@ -1586,20 +1647,20 @@ async fn test_book_depth10_and_deltas_share_order_book_stream() {
             None,
             None,
         ))
-        .expect("subscribe_book_depth10");
+        .expect("subscribe_book_depth");
     await_subscribe_count(&state, 1).await;
 
     let event = next_event_matching(&mut rx, Duration::from_secs(2), |e| {
-        matches!(e, DataEvent::Data(Data::BookDepth10(_)))
+        matches!(e, DataEvent::Data(Data::BookDepth(_)))
     })
     .await
-    .expect("expected initial Depth10 event");
+    .expect("expected initial Depth event");
 
     match event {
-        DataEvent::Data(Data::BookDepth10(depth)) => {
+        DataEvent::Data(Data::BookDepth(depth)) => {
             assert_eq!(depth.instrument_id, instrument_id);
         }
-        other => panic!("expected Depth10 event, was {other:?}"),
+        other => panic!("expected Depth event, was {other:?}"),
     }
 
     client
@@ -1617,15 +1678,6 @@ async fn test_book_depth10_and_deltas_share_order_book_stream() {
         ))
         .expect("subscribe_book_deltas");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let subs = state.subscribes().await;
-    assert_eq!(
-        subs.len(),
-        1,
-        "late local subscriber must reuse the venue order_book stream"
-    );
-    assert_eq!(subs[0]["channel"], "order_book/0");
-
     let event = next_event_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, DataEvent::Data(Data::BookDeltas(_)))
     })
@@ -1639,11 +1691,23 @@ async fn test_book_depth10_and_deltas_share_order_book_stream() {
         other => panic!("expected Deltas event, was {other:?}"),
     }
 
-    let next = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+    let next = next_event_matching(&mut rx, Duration::from_millis(200), |event| {
+        matches!(event, DataEvent::Data(Data::BookDepth(_)))
+    })
+    .await;
+
     assert!(
-        !matches!(next, Ok(Some(DataEvent::Data(Data::BookDepth10(_))))),
-        "late deltas subscriber must not re-emit depth10",
+        next.is_none(),
+        "late deltas subscriber must not re-emit depth",
     );
+
+    let subs = state.subscribes().await;
+    assert_eq!(
+        subs.len(),
+        1,
+        "late local subscriber must reuse the venue order_book stream"
+    );
+    assert_eq!(subs[0]["channel"], "order_book/0");
 
     client
         .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
@@ -1657,14 +1721,9 @@ async fn test_book_depth10_and_deltas_share_order_book_stream() {
         ))
         .expect("unsubscribe_book_deltas");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        state.unsubscribes().await.is_empty(),
-        "dropping deltas must leave the depth10 stream active",
-    );
-
+    state.assert_no_unsubscribes().await;
     client
-        .unsubscribe_book_depth10(&UnsubscribeBookDepth10::new(
+        .unsubscribe_book_depth(&UnsubscribeBookDepth::new(
             instrument_id,
             Some(client_id()),
             None,
@@ -1673,7 +1732,7 @@ async fn test_book_depth10_and_deltas_share_order_book_stream() {
             None,
             None,
         ))
-        .expect("unsubscribe_book_depth10");
+        .expect("unsubscribe_book_depth");
 
     await_unsubscribe_count(&state, 1).await;
     assert_eq!(state.unsubscribes().await[0]["channel"], "order_book/0");
@@ -1717,7 +1776,7 @@ async fn test_subscribe_bars_accepts_ws_streamable_resolution() {
 
 #[rstest]
 #[tokio::test]
-async fn test_request_instruments_emits_response() {
+async fn test_request_instruments_publishes_before_response() {
     let (addr, _state) = start_server().await;
     let (mut client, mut rx) = build_client(build_config(addr));
 
@@ -1736,23 +1795,40 @@ async fn test_request_instruments_emits_response() {
         ))
         .expect("request_instruments");
 
-    let event = next_event_matching(&mut rx, Duration::from_secs(2), |e| {
-        matches!(e, DataEvent::Response(DataResponse::Instruments(_)))
-    })
-    .await
-    .expect("expected Instruments response");
+    let Some(DataEvent::Data(Data::Instrument(published))) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected instrument update before the response");
+    };
 
-    if let DataEvent::Response(DataResponse::Instruments(response)) = event {
-        assert_eq!(response.data.len(), 1);
-        assert_eq!(response.data[0].id(), eth_perp_id());
-    }
+    let Some(DataEvent::Response(DataResponse::Instruments(response))) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected the Instruments response");
+    };
+
+    let [instrument] = response.data.as_slice() else {
+        panic!("expected one instrument, was {:?}", response.data);
+    };
+
+    assert_eq!(instrument.id(), eth_perp_id());
+    assert_eq!(published.id(), eth_perp_id());
+    assert_eq!(published.ts_init(), instrument.ts_init());
+    assert_eq!(published.price_increment(), instrument.price_increment());
+    assert_eq!(published.size_increment(), instrument.size_increment());
 
     client.disconnect().await.expect("disconnect");
 }
 
 #[rstest]
+#[case::live(false)]
+#[case::pre_epoch_bound(true)]
 #[tokio::test]
-async fn test_request_instrument_emits_response() {
+async fn test_request_instrument_publishes_only_for_live_requests(#[case] bounded: bool) {
     let (addr, _state) = start_server().await;
     let (mut client, mut rx) = build_client(build_config(addr));
 
@@ -1762,7 +1838,7 @@ async fn test_request_instrument_emits_response() {
     client
         .request_instrument(RequestInstrument::new(
             eth_perp_id(),
-            None,
+            bounded.then(|| "1969-12-31T23:59:59Z".parse().unwrap()),
             None,
             Some(client_id()),
             UUID4::new(),
@@ -1771,14 +1847,37 @@ async fn test_request_instrument_emits_response() {
         ))
         .expect("request_instrument");
 
-    let event = next_event_matching(&mut rx, Duration::from_secs(2), |e| {
-        matches!(e, DataEvent::Response(DataResponse::Instrument(_)))
-    })
-    .await
-    .expect("expected Instrument response");
+    let published = if bounded {
+        None
+    } else {
+        let Some(DataEvent::Data(Data::Instrument(published))) =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected instrument update before the response");
+        };
 
-    if let DataEvent::Response(DataResponse::Instrument(response)) = event {
-        assert_eq!(response.instrument_id, eth_perp_id());
+        Some(published)
+    };
+
+    let Some(DataEvent::Response(DataResponse::Instrument(response))) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected the Instrument response");
+    };
+
+    assert_eq!(response.instrument_id, eth_perp_id());
+    let instrument = &response.data;
+    assert_eq!(instrument.id(), eth_perp_id());
+
+    if let Some(published) = published {
+        assert_eq!(published.id(), eth_perp_id());
+        assert_eq!(published.ts_init(), instrument.ts_init());
+        assert_eq!(published.price_increment(), instrument.price_increment());
+        assert_eq!(published.size_increment(), instrument.size_increment());
     }
 
     client.disconnect().await.expect("disconnect");
@@ -1834,6 +1933,7 @@ async fn test_request_bars_emits_response() {
         BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
         AggregationSource::External,
     );
+
     let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
     let end = Timestamp::from_millisecond(1_700_000_120_000).unwrap();
 
@@ -1942,6 +2042,7 @@ async fn test_request_funding_rates_does_not_emit_partial_response_at_page_cap()
         Duration::from_secs(2),
     )
     .await;
+
     let response = next_event_matching(&mut rx, Duration::from_millis(100), |e| {
         matches!(e, DataEvent::Response(DataResponse::FundingRates(_)))
     })
@@ -1985,7 +2086,7 @@ async fn test_request_trades_emits_response() {
     .expect("expected Trades response");
 
     if let DataEvent::Response(DataResponse::Trades(response)) = event {
-        assert_eq!(response.instrument_id, eth_perp_id());
+        assert_eq!(response.instrument_ids, vec![eth_perp_id()]);
         assert_eq!(response.data.len(), 1);
     }
 

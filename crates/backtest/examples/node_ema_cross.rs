@@ -28,18 +28,22 @@
 mod allocator;
 
 use nautilus_backtest::{
-    config::{BacktestDataConfig, BacktestRunConfig, BacktestVenueConfig, NautilusDataType},
+    config::{BacktestDataConfig, BacktestRunConfig, BacktestVenueConfig},
     node::BacktestNode,
 };
+use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
-    data::QuoteTick,
+    data::{NautilusDataType, QuoteTick},
     enums::{AccountType, BookType, OmsType},
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
     types::{Price, Quantity},
 };
-use nautilus_persistence::backend::catalog::ParquetDataCatalog;
+use nautilus_persistence::{
+    backend::parquet::catalog::ParquetDataCatalog, config::DataCatalogConfig,
+};
 use nautilus_trading::examples::strategies::EmaCross;
+use rust_decimal_macros::dec;
 use tempfile::TempDir;
 use ustr::Ustr;
 
@@ -110,7 +114,7 @@ fn main() -> anyhow::Result<()> {
 
     let temp_dir = TempDir::new()?;
     let catalog_path = temp_dir.path().to_str().unwrap().to_string();
-    let catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder().uri(temp_dir.path()).build()?;
     catalog.write_instruments(vec![instrument])?;
     catalog.write_to_parquet(&quotes, None, None, None)?;
 
@@ -123,11 +127,15 @@ fn main() -> anyhow::Result<()> {
         .account_type(AccountType::Margin)
         .book_type(BookType::L1_MBP)
         .starting_balances(vec![STARTING_BALANCE.to_string()])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::new(
+            dec!(0.00002),
+            dec!(0.00002),
+        )))
         .build()?;
 
     let data_config = BacktestDataConfig::builder()
         .data_type(NautilusDataType::QuoteTick)
-        .catalog_path(catalog_path)
+        .catalog(DataCatalogConfig::new(catalog_path, None, None))
         .instrument_id(instrument_id)
         .build()?;
 

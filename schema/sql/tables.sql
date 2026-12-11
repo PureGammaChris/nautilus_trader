@@ -32,6 +32,16 @@ CREATE TABLE IF NOT EXISTS "currency" (
     currency_type CURRENCY_TYPE
 );
 
+CREATE TABLE IF NOT EXISTS "defi_currency" (
+    currency_id TEXT PRIMARY KEY REFERENCES currency(id),
+    chain_id BIGINT NOT NULL CHECK (chain_id BETWEEN 0 AND 4294967295),
+    address TEXT NOT NULL CHECK (address ~ '^0x[0-9a-f]{40}$'),
+    symbol TEXT NOT NULL CHECK (btrim(symbol) <> '' AND symbol !~ '[[:space:]:@]'),
+    chain_name TEXT NOT NULL,
+    UNIQUE (chain_id, address),
+    CHECK (currency_id = symbol || '@' || upper(chain_name))
+);
+
 CREATE TABLE IF NOT EXISTS "instrument" (
     id TEXT PRIMARY KEY NOT NULL,
     kind TEXT,
@@ -39,6 +49,7 @@ CREATE TABLE IF NOT EXISTS "instrument" (
     asset_class ASSET_CLASS,
     underlying TEXT,
     base_currency TEXT REFERENCES currency(id),
+    strike_currency TEXT REFERENCES currency(id),
     quote_currency TEXT REFERENCES currency(id),
     settlement_currency TEXT REFERENCES currency(id),
     isin TEXT,
@@ -63,8 +74,6 @@ CREATE TABLE IF NOT EXISTS "instrument" (
     min_price TEXT,
     margin_init TEXT NOT NULL,
     margin_maint TEXT NOT NULL,
-    maker_fee TEXT NULL,
-    taker_fee TEXT NULL,
     info JSON,
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
@@ -73,6 +82,62 @@ CREATE TABLE IF NOT EXISTS "instrument" (
 );
 
 ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS info JSON;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS strike_currency TEXT REFERENCES currency(id);
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_constraint WHERE conrelid = 'instrument'::regclass
+        AND conname = 'instrument_option_currencies_check'
+    ) THEN
+        ALTER TABLE "instrument" ADD CONSTRAINT instrument_option_currencies_check
+            CHECK (kind NOT IN ('OPTION_CONTRACT', 'CRYPTO_OPTION') OR
+                (strike_currency IS NOT NULL AND quote_currency IS NOT NULL AND settlement_currency IS NOT NULL))
+            NOT VALID;
+    END IF;
+END $$;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS tick_scheme TEXT;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS underlying_instrument_id TEXT;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS premium_style TEXT;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS exercise_style TEXT;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS settlement_type TEXT;
+ALTER TABLE "instrument" ADD COLUMN IF NOT EXISTS defi_currency_codes TEXT[];
+-- Maker/taker fee rates are account-owned; drop the retired instrument columns from
+-- databases created before that change. Dropping is metadata-only and idempotent.
+ALTER TABLE "instrument" DROP COLUMN IF EXISTS maker_fee;
+ALTER TABLE "instrument" DROP COLUMN IF EXISTS taker_fee;
+
+CREATE TABLE IF NOT EXISTS "betting_instrument" (
+    instrument_id TEXT PRIMARY KEY REFERENCES instrument(id) ON DELETE CASCADE,
+    event_type_id TEXT NOT NULL,
+    event_type_name TEXT NOT NULL,
+    competition_id TEXT NOT NULL,
+    competition_name TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    event_name TEXT NOT NULL,
+    event_country_code TEXT NOT NULL,
+    event_open_date TEXT NOT NULL,
+    betting_type TEXT NOT NULL,
+    market_id TEXT NOT NULL,
+    market_name TEXT NOT NULL,
+    market_type TEXT NOT NULL,
+    market_start_time TEXT NOT NULL,
+    selection_id TEXT NOT NULL,
+    selection_name TEXT NOT NULL,
+    selection_handicap DOUBLE PRECISION NOT NULL
+);
+
+-- An upsert can wait for a concurrent insert after taking its statement snapshot
+CREATE OR REPLACE FUNCTION instrument_delete_betting_metadata()
+RETURNS TRIGGER AS $$
+BEGIN
+    DELETE FROM betting_instrument WHERE instrument_id = OLD.id;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE OR REPLACE TRIGGER instrument_delete_betting_metadata
+    AFTER UPDATE OF kind ON "instrument"
+    FOR EACH ROW WHEN (OLD.kind = 'BETTING' AND NEW.kind IS DISTINCT FROM OLD.kind)
+    EXECUTE FUNCTION instrument_delete_betting_metadata();
 
 -- Instrument closes are stored independently of instrument metadata.
 CREATE TABLE IF NOT EXISTS "instrument_close" (
@@ -85,8 +150,8 @@ CREATE TABLE IF NOT EXISTS "instrument_close" (
 );
 
 CREATE TABLE IF NOT EXISTS "order" (
-    id TEXT PRIMARY KEY NOT NULL,
-    trader_id TEXT REFERENCES trader(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
     strategy_id TEXT NOT NULL,
     instrument_id TEXT REFERENCES instrument(id) ON DELETE CASCADE,
     client_order_id TEXT NOT NULL,
@@ -130,7 +195,8 @@ CREATE TABLE IF NOT EXISTS "order" (
     ts_init TEXT NOT NULL,
     ts_last TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id)
 );
 -- Bring databases created before trailing-stop activation-price persistence forward
 ALTER TABLE "order" ADD COLUMN IF NOT EXISTS activation_price TEXT;
@@ -232,11 +298,16 @@ ALTER TABLE "order_event" ADD COLUMN IF NOT EXISTS info JSONB;
 ALTER TABLE "order_event" ADD COLUMN IF NOT EXISTS causation_id TEXT;
 
 CREATE TABLE IF NOT EXISTS "order_position_index" (
-    client_order_id TEXT PRIMARY KEY NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    client_order_id TEXT NOT NULL,
     position_id TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, client_order_id)
 );
+-- Bring databases created before trader-qualified index keys forward; the keys themselves are
+-- migrated with the snapshot tables below.
+ALTER TABLE "order_position_index" ADD COLUMN IF NOT EXISTS trader_id TEXT REFERENCES trader(id) ON DELETE CASCADE;
 
 CREATE TABLE IF NOT EXISTS "position_event" (
     event_sequence BIGSERIAL PRIMARY KEY NOT NULL,
@@ -276,8 +347,8 @@ CREATE INDEX IF NOT EXISTS idx_position_event_position_id
     ON position_event(position_id, event_sequence);
 
 CREATE TABLE IF NOT EXISTS "position"(
-    id TEXT PRIMARY KEY NOT NULL,
-    trader_id TEXT REFERENCES trader(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
     strategy_id TEXT NOT NULL,
     instrument_id TEXT REFERENCES instrument(id) ON DELETE CASCADE,
     account_id TEXT NOT NULL,
@@ -285,14 +356,14 @@ CREATE TABLE IF NOT EXISTS "position"(
     closing_order_id TEXT,  -- REFERENCES TBD
     entry TEXT NOT NULL,
     side TEXT NOT NULL,
-    signed_qty DOUBLE PRECISION NOT NULL,
+    signed_qty NUMERIC NOT NULL,
     quantity TEXT NOT NULL,
     peak_qty TEXT NOT NULL,
     quote_currency TEXT NOT NULL,
     base_currency TEXT,
     settlement_currency TEXT NOT NULL,
-    avg_px_open DOUBLE PRECISION NOT NULL,
-    avg_px_close DOUBLE PRECISION,
+    avg_px_open NUMERIC NOT NULL,
+    avg_px_close NUMERIC,
     realized_return DOUBLE PRECISION,
     realized_pnl TEXT,
     unrealized_pnl TEXT,
@@ -304,7 +375,8 @@ CREATE TABLE IF NOT EXISTS "position"(
     ts_last TEXT NOT NULL,
     replay_state JSONB,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id)
 );
 ALTER TABLE "position" ADD COLUMN IF NOT EXISTS replay_state JSONB;
 
@@ -312,15 +384,112 @@ CREATE TABLE IF NOT EXISTS "account_event"(
     id TEXT PRIMARY KEY NOT NULL,
     kind TEXT NOT NULL,
     account_id TEXT REFERENCES account(id) ON DELETE CASCADE,
+    trader_id TEXT REFERENCES trader(id) ON DELETE CASCADE,
     base_currency TEXT REFERENCES currency(id),
     balances JSONB,
     margins JSONB,
+    info JSON,
     is_reported BOOLEAN DEFAULT FALSE,
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
+-- Bring databases created before trader-scoped account loads forward. `AccountState` carries no
+-- trader, so the cache stamps the writing node's trader on each event. Earlier events stay without
+-- a trader until assigned with `nautilus database assign-account`.
+ALTER TABLE "account_event" ADD COLUMN IF NOT EXISTS trader_id TEXT REFERENCES trader(id) ON DELETE CASCADE;
+-- Preserve venue-specific account metadata alongside the typed balances and margins.
+ALTER TABLE "account_event" ADD COLUMN IF NOT EXISTS info JSON;
+
+-- Qualify the order and position snapshot keys and the order position index key with the trader.
+-- Client order and position IDs are only unique per trader: NETTING position IDs are
+-- `{instrument_id}-{strategy_id}`, and generated IDs embed only the trader tag.
+--
+-- Guarded so it runs once, and fails with the offending rows rather than guessing an owner.
+-- Index rows are attributed from the fill that linked the order to the position, then from the
+-- order's own events; any row neither resolves must be assigned or deleted by hand.
+DO $$
+DECLARE
+    unresolved TEXT;
+    key_table TEXT;
+    key_columns TEXT;
+    key_name TEXT;
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.table_constraints AS constraints
+        WHERE constraints.table_schema = current_schema()
+          AND constraints.constraint_type = 'PRIMARY KEY'
+          AND constraints.table_name IN ('order', 'position', 'order_position_index')
+          AND NOT EXISTS (
+            SELECT 1 FROM information_schema.key_column_usage AS keys
+            WHERE keys.constraint_schema = constraints.constraint_schema
+              AND keys.constraint_name = constraints.constraint_name
+              AND keys.column_name = 'trader_id'
+          )
+    ) THEN
+        SELECT string_agg(DISTINCT id, ', ') INTO unresolved
+        FROM (
+            SELECT id FROM "order" WHERE trader_id IS NULL
+            UNION ALL
+            SELECT id FROM "position" WHERE trader_id IS NULL
+        ) AS snapshot;
+
+        IF unresolved IS NOT NULL THEN
+            RAISE EXCEPTION 'Order or position snapshots have no trader, assign or delete them before migrating: %', unresolved;
+        END IF;
+
+        UPDATE "order_position_index" AS entry
+        SET trader_id = owner.trader_id
+        FROM (
+            SELECT client_order_id, position_id, MIN(trader_id) AS trader_id
+            FROM "position_event"
+            WHERE trader_id IS NOT NULL
+            GROUP BY client_order_id, position_id
+            HAVING COUNT(DISTINCT trader_id) = 1
+        ) AS owner
+        WHERE entry.trader_id IS NULL
+          AND entry.client_order_id = owner.client_order_id
+          AND entry.position_id = owner.position_id;
+
+        UPDATE "order_position_index" AS entry
+        SET trader_id = owner.trader_id
+        FROM (
+            SELECT client_order_id, MIN(trader_id) AS trader_id
+            FROM "order_event"
+            WHERE trader_id IS NOT NULL
+            GROUP BY client_order_id
+            HAVING COUNT(DISTINCT trader_id) = 1
+        ) AS owner
+        WHERE entry.trader_id IS NULL
+          AND entry.client_order_id = owner.client_order_id;
+
+        SELECT string_agg(client_order_id, ', ' ORDER BY client_order_id) INTO unresolved
+        FROM "order_position_index"
+        WHERE trader_id IS NULL;
+
+        IF unresolved IS NOT NULL THEN
+            RAISE EXCEPTION 'Order position index entries have no resolvable trader, assign or delete them before migrating: %', unresolved;
+        END IF;
+
+        FOR key_table, key_columns IN
+            VALUES ('order', 'trader_id, id'),
+                   ('position', 'trader_id, id'),
+                   ('order_position_index', 'trader_id, client_order_id')
+        LOOP
+            SELECT conname INTO key_name
+            FROM pg_constraint
+            WHERE conrelid = format('%I', key_table)::regclass AND contype = 'p';
+
+            IF key_name IS NOT NULL THEN
+                EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', key_table, key_name);
+            END IF;
+
+            EXECUTE format('ALTER TABLE %I ALTER COLUMN trader_id SET NOT NULL', key_table);
+            EXECUTE format('ALTER TABLE %I ADD PRIMARY KEY (%s)', key_table, key_columns);
+        END LOOP;
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS "trade" (
     id BIGSERIAL PRIMARY KEY NOT NULL,
@@ -364,6 +533,16 @@ CREATE TABLE IF NOT EXISTS "bar" (
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS "greeks" (
+    instrument_id TEXT PRIMARY KEY NOT NULL,
+    value JSONB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "yield_curve" (
+    curve_name TEXT PRIMARY KEY NOT NULL,
+    value JSONB NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS "signal" (

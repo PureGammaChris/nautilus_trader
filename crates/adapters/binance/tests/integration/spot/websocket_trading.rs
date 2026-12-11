@@ -44,6 +44,13 @@ use nautilus_binance::{
             models::BinanceCancelOpenOrdersResponse,
             query::{CancelOrderParams, CancelReplaceOrderParams, NewOrderParams},
         },
+        sbe::{
+            MessageHeaderDecoder, ReadBuf, SBE_SCHEMA_ID, SBE_SCHEMA_VERSION,
+            generated::{
+                expiry_reason::ExpiryReason, new_order_full_response_codec,
+                web_socket_response_codec::WebSocketResponseDecoder,
+            },
+        },
         websocket::trading::{
             client::BinanceSpotWsTradingClient,
             handler::BinanceSpotWsTradingHandler,
@@ -57,8 +64,6 @@ use rstest::rstest;
 use serde_json::json;
 
 // SBE schema constants
-const SBE_SCHEMA_ID: u16 = 3;
-const SBE_SCHEMA_VERSION: u16 = 2;
 const WEBSOCKET_RESPONSE_TEMPLATE_ID: u16 = 50;
 const WEBSOCKET_RESPONSE_BLOCK_LENGTH: u16 = 3;
 const CANCEL_OPEN_ORDERS_TEMPLATE_ID: u16 = 306;
@@ -86,7 +91,7 @@ impl Default for TestServerState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum WsCommandKind {
     Place,
     Cancel,
@@ -100,7 +105,7 @@ impl TestServerState {
 }
 
 fn create_sbe_header(block_length: u16, template_id: u16) -> [u8; 8] {
-    let mut header = [0u8; 8];
+    let mut header = [0_u8; 8];
     header[0..2].copy_from_slice(&block_length.to_le_bytes());
     header[2..4].copy_from_slice(&template_id.to_le_bytes());
     header[4..6].copy_from_slice(&SBE_SCHEMA_ID.to_le_bytes());
@@ -118,7 +123,7 @@ fn write_var_data(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(data);
 }
 
-/// Build a WebSocketResponse envelope with the given status, request ID, and result payload.
+/// Build a `WebSocketResponse` envelope with the given status, request ID, and result payload.
 fn build_ws_response_envelope(status: u16, request_id: &str, result: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256);
 
@@ -147,33 +152,33 @@ fn build_ws_response_envelope(status: u16, request_id: &str, result: &[u8]) -> V
     buf
 }
 
-/// Build a mock NewOrderFull SBE response.
+/// Build a mock `NewOrderFull` SBE response.
 fn build_new_order_full_response(order_id: u64, client_order_id: &str, symbol: &str) -> Vec<u8> {
     // Simplified mock - just enough to be parsed
     let mut buf = Vec::new();
 
     // Message header (8 bytes)
-    let block_length: u16 = 153;
-    let template_id: u16 = 302; // NEW_ORDER_FULL
+    let block_length = new_order_full_response_codec::SBE_BLOCK_LENGTH;
+    let template_id = new_order_full_response_codec::SBE_TEMPLATE_ID;
     buf.extend_from_slice(&block_length.to_le_bytes());
     buf.extend_from_slice(&template_id.to_le_bytes());
     buf.extend_from_slice(&SBE_SCHEMA_ID.to_le_bytes());
     buf.extend_from_slice(&SBE_SCHEMA_VERSION.to_le_bytes());
 
-    // Fixed fields block (153 bytes) - fill with zeros and set key fields
-    let mut block = vec![0u8; 153];
+    // Fixed fields block - fill with zeros and set key fields
+    let mut block = vec![0_u8; usize::from(block_length)];
 
     // priceExponent at offset 0 (i8)
-    block[0] = 0xFE; // -2
+    block[0] = 0xfe; // -2
 
     // qtyExponent at offset 1 (i8)
-    block[1] = 0xFD; // -3
+    block[1] = 0xfd; // -3
 
     // orderId at offset 2 (u64)
     block[2..10].copy_from_slice(&order_id.to_le_bytes());
 
     // orderListId at offset 10 (i64) - set to -1 for no list
-    block[10..18].copy_from_slice(&(-1i64).to_le_bytes());
+    block[10..18].copy_from_slice(&(-1_i64).to_le_bytes());
 
     // transactTime at offset 18 (i64)
     let now_us = std::time::SystemTime::now()
@@ -183,16 +188,16 @@ fn build_new_order_full_response(order_id: u64, client_order_id: &str, symbol: &
     block[18..26].copy_from_slice(&now_us.to_le_bytes());
 
     // price mantissa at offset 26 (i64)
-    block[26..34].copy_from_slice(&50000i64.to_le_bytes());
+    block[26..34].copy_from_slice(&50000_i64.to_le_bytes());
 
     // origQty mantissa at offset 34 (u64)
-    block[34..42].copy_from_slice(&1000u64.to_le_bytes());
+    block[34..42].copy_from_slice(&1000_u64.to_le_bytes());
 
     // executedQty mantissa at offset 42 (u64)
-    block[42..50].copy_from_slice(&0u64.to_le_bytes());
+    block[42..50].copy_from_slice(&0_u64.to_le_bytes());
 
     // cummulativeQuoteQty mantissa at offset 50 (u64)
-    block[50..58].copy_from_slice(&0u64.to_le_bytes());
+    block[50..58].copy_from_slice(&0_u64.to_le_bytes());
 
     // status at offset 58 (u8)
     block[58] = 0; // NEW
@@ -221,7 +226,8 @@ fn build_new_order_full_response(order_id: u64, client_order_id: &str, symbol: &
     // workingTime at offset 130 (i64)
     // quoteQty mantissa at offset 138 (u64)
     // effectiveTime at offset 146 (i64)
-    // unused at offset 154 (u8 - padding)
+    // expiryReason at offset 153 (u8)
+    block[153] = ExpiryReason::NullVal as u8;
 
     buf.extend_from_slice(&block);
 
@@ -244,8 +250,8 @@ fn build_cancel_open_orders_response() -> Vec<u8> {
     let order_list = build_cancel_order_list_response();
     let mut buf = Vec::new();
     buf.extend_from_slice(&create_sbe_header(0, CANCEL_OPEN_ORDERS_TEMPLATE_ID));
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    buf.extend_from_slice(&1_u32.to_le_bytes());
     buf.extend_from_slice(&(order_list.len() as u16).to_le_bytes());
     buf.extend_from_slice(&order_list);
     buf
@@ -253,18 +259,18 @@ fn build_cancel_open_orders_response() -> Vec<u8> {
 
 fn build_cancel_order_list_response() -> Vec<u8> {
     const REPORT_BLOCK_LENGTH: usize = 135;
-    let orders = [(12345i64, "order-list-1"), (12346i64, "order-list-2")];
+    let orders = [(12345_i64, "order-list-1"), (12346_i64, "order-list-2")];
     let mut buf = Vec::new();
     buf.extend_from_slice(&create_sbe_header(21, CANCEL_ORDER_LIST_TEMPLATE_ID));
-    buf.extend_from_slice(&44i64.to_le_bytes());
+    buf.extend_from_slice(&44_i64.to_le_bytes());
     buf.push(1); // contingency_type (OCO)
     buf.push(2); // list_status_type (ALL_DONE)
     buf.push(2); // list_order_status (ALL_DONE)
-    buf.extend_from_slice(&1_734_300_000_000_000i64.to_le_bytes());
-    buf.push((-8i8) as u8);
-    buf.push((-8i8) as u8);
+    buf.extend_from_slice(&1_734_300_000_000_000_i64.to_le_bytes());
+    buf.push((-8_i8) as u8);
+    buf.push((-8_i8) as u8);
 
-    buf.extend_from_slice(&8u16.to_le_bytes());
+    buf.extend_from_slice(&8_u16.to_le_bytes());
     buf.extend_from_slice(&(orders.len() as u16).to_le_bytes());
     for (order_id, client_order_id) in orders {
         buf.extend_from_slice(&order_id.to_le_bytes());
@@ -277,12 +283,12 @@ fn build_cancel_order_list_response() -> Vec<u8> {
     for (order_id, orig_client_order_id) in orders {
         let report_start = buf.len();
         buf.extend_from_slice(&order_id.to_le_bytes());
-        buf.extend_from_slice(&44i64.to_le_bytes());
-        buf.extend_from_slice(&1_734_300_000_000_000i64.to_le_bytes());
-        buf.extend_from_slice(&100_000_000_000i64.to_le_bytes());
-        buf.extend_from_slice(&10_000_000i64.to_le_bytes());
-        buf.extend_from_slice(&0i64.to_le_bytes());
-        buf.extend_from_slice(&0i64.to_le_bytes());
+        buf.extend_from_slice(&44_i64.to_le_bytes());
+        buf.extend_from_slice(&1_734_300_000_000_000_i64.to_le_bytes());
+        buf.extend_from_slice(&100_000_000_000_i64.to_le_bytes());
+        buf.extend_from_slice(&10_000_000_i64.to_le_bytes());
+        buf.extend_from_slice(&0_i64.to_le_bytes());
+        buf.extend_from_slice(&0_i64.to_le_bytes());
         buf.push(3); // status (CANCELED)
         buf.push(0); // time_in_force (GTC)
         buf.push(1); // order_type (LIMIT)
@@ -470,6 +476,42 @@ fn create_test_client(addr: &SocketAddr) -> BinanceSpotWsTradingClient {
         None,
         TransportBackend::default(),
     )
+}
+
+#[rstest]
+fn test_response_headers_use_current_sbe_schema() {
+    let result = build_new_order_full_response(12345, "test-order-1", "BTCUSDT");
+    let response = build_ws_response_envelope(200, "request-1", &result);
+    let header = MessageHeaderDecoder::default().wrap(ReadBuf::new(&response), 0);
+    let result_header = MessageHeaderDecoder::default().wrap(ReadBuf::new(&result), 0);
+
+    assert_eq!(header.schema_id(), SBE_SCHEMA_ID);
+    assert_eq!(header.version(), SBE_SCHEMA_VERSION);
+    assert_eq!(header.template_id(), WEBSOCKET_RESPONSE_TEMPLATE_ID);
+    assert_eq!(header.block_length(), WEBSOCKET_RESPONSE_BLOCK_LENGTH);
+    assert_eq!(result_header.schema_id(), SBE_SCHEMA_ID);
+    assert_eq!(result_header.version(), SBE_SCHEMA_VERSION);
+    assert_eq!(
+        result_header.template_id(),
+        new_order_full_response_codec::SBE_TEMPLATE_ID
+    );
+    assert_eq!(
+        result_header.block_length(),
+        new_order_full_response_codec::SBE_BLOCK_LENGTH
+    );
+
+    let decoder = WebSocketResponseDecoder::default().header(header, 0);
+    assert_eq!(decoder.status(), 200);
+
+    let mut rate_limits = decoder.rate_limits_decoder();
+    assert_eq!(rate_limits.count(), 0);
+
+    let mut decoder = rate_limits.parent().unwrap();
+    let id_coords = decoder.id_decoder();
+    let result_coords = decoder.result_decoder();
+
+    assert_eq!(decoder.id_slice(id_coords), b"request-1");
+    assert_eq!(decoder.result_slice(result_coords), result.as_slice());
 }
 
 #[rstest]

@@ -38,6 +38,9 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
+#[cfg(feature = "python")]
+use crate::python::fill::PythonFillModel;
+
 // Sentinel size used as "unlimited" liquidity in the synthetic fill book.
 const UNLIMITED_LIQUIDITY_UNITS: u64 = 10_000_000_000;
 
@@ -46,6 +49,17 @@ fn unlimited_liquidity(precision: u8) -> Quantity {
 }
 
 pub trait FillModel {
+    /// Restarts explicitly seeded simulation state.
+    ///
+    /// Custom models retain their state unless they implement this method.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model cannot be reset.
+    fn reset(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Returns `true` if a limit order should be filled based on the model.
     ///
     /// # Errors
@@ -80,6 +94,8 @@ pub trait FillModel {
     /// uses this to determine fills.
     ///
     /// Returns `None` to use the matching engine's standard fill logic.
+    /// A returned book supplies the available liquidity, including when it yields no fills.
+    /// Missing historical bid or ask prices are passed as `None`.
     ///
     /// # Errors
     ///
@@ -88,8 +104,8 @@ pub trait FillModel {
         &mut self,
         instrument: &InstrumentAny,
         order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>>;
 }
 
@@ -123,6 +139,13 @@ impl Debug for FillModelHandle {
 }
 
 impl FillModel for FillModelHandle {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.0
+            .try_borrow_mut()
+            .map_err(|e| anyhow::anyhow!("Cannot reset fill model: {e}"))?
+            .reset()
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         self.0.borrow_mut().is_limit_filled()
     }
@@ -139,8 +162,8 @@ impl FillModel for FillModelHandle {
         &mut self,
         instrument: &InstrumentAny,
         order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
         self.0
             .borrow_mut()
@@ -193,6 +216,12 @@ impl ProbabilisticFillState {
         })
     }
 
+    fn reset(&mut self) {
+        if let Some(seed) = self.random_seed {
+            self.rng = StdRng::seed_from_u64(seed);
+        }
+    }
+
     pub fn is_limit_filled(&mut self) -> bool {
         self.event_success(self.prob_fill_on_limit)
     }
@@ -205,11 +234,14 @@ impl ProbabilisticFillState {
         self.event_success(probability)
     }
 
+    // Range validation tolerates float error just outside [0, 1], which `random_bool` rejects
     fn event_success(&mut self, probability: f64) -> bool {
-        match probability {
-            0.0 => false,
-            1.0 => true,
-            _ => self.rng.random_bool(probability),
+        if probability <= 0.0 {
+            false
+        } else if probability >= 1.0 {
+            true
+        } else {
+            self.rng.random_bool(probability)
         }
     }
 }
@@ -233,7 +265,7 @@ fn default_std_rng() -> StdRng {
         // host RNG. Production paths under simulation always run inside a
         // runtime, so they continue to consume seeded bytes.
         if madsim::runtime::Handle::try_current().is_ok() {
-            let mut seed = [0u8; 32];
+            let mut seed = [0_u8; 32];
             madsim::rand::thread_rng().fill_bytes(&mut seed);
             return StdRng::from_seed(seed);
         }
@@ -246,12 +278,31 @@ fn build_l2_book(instrument_id: InstrumentId) -> OrderBook {
     OrderBook::new(instrument_id, BookType::L2_MBP)
 }
 
-fn add_order(book: &mut OrderBook, side: OrderSide, price: Price, size: Quantity, order_id: u64) {
+// Skips a level the instrument cannot trade at, such as a tick-worse level below `min_price`
+fn add_order(
+    book: &mut OrderBook,
+    instrument: &InstrumentAny,
+    side: OrderSide,
+    price: Price,
+    size: Quantity,
+    order_id: u64,
+) {
+    if !is_price_tradable(instrument, price) {
+        return;
+    }
+
     let order = BookOrder::new(side, price, size, order_id);
     book.add(order, 0, 0, UnixNanos::default());
 }
 
-#[derive(Debug)]
+pub(crate) fn is_price_tradable(instrument: &InstrumentAny, price: Price) -> bool {
+    (instrument.allows_negative_price() || price.is_positive())
+        && instrument.min_price().is_none_or(|min| price >= min)
+        && instrument.max_price().is_none_or(|max| price <= max)
+}
+
+/// Fill model that uses fill and slippage probabilities with standard matching-engine liquidity.
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -281,14 +332,6 @@ impl DefaultFillModel {
     }
 }
 
-impl Clone for DefaultFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-        }
-    }
-}
-
 impl Default for DefaultFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None).unwrap()
@@ -306,6 +349,11 @@ impl Display for DefaultFillModel {
 }
 
 impl FillModel for DefaultFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -318,15 +366,15 @@ impl FillModel for DefaultFillModel {
         &mut self,
         _instrument: &InstrumentAny,
         _order: &OrderAny,
-        _best_bid: Price,
-        _best_ask: Price,
+        _best_bid: Option<Price>,
+        _best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
         Ok(None)
     }
 }
 
 /// Fill model that executes all orders at the best available price with unlimited liquidity.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -356,14 +404,6 @@ impl BestPriceFillModel {
     }
 }
 
-impl Clone for BestPriceFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-        }
-    }
-}
-
 impl Default for BestPriceFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None).unwrap()
@@ -371,6 +411,11 @@ impl Default for BestPriceFillModel {
 }
 
 impl FillModel for BestPriceFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -386,14 +431,41 @@ impl FillModel for BestPriceFillModel {
     fn get_orderbook_for_fill_simulation(
         &mut self,
         instrument: &InstrumentAny,
-        _order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        order: &OrderAny,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(mut best_bid), Some(mut best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+
+        // A limit at or inside the spread fills at its own price; a passive limit uses the
+        // standard fill logic.
+        if let Some(price) = order.price() {
+            match order.order_side() {
+                OrderSide::Buy if price < best_ask => {
+                    if price < best_bid {
+                        return Ok(None);
+                    }
+
+                    best_ask = price;
+                }
+                OrderSide::Sell if price > best_bid => {
+                    if price > best_ask {
+                        return Ok(None);
+                    }
+
+                    best_bid = price;
+                }
+                _ => {}
+            }
+        }
+
         let mut book = build_l2_book(instrument.id());
         let size_prec = instrument.size_precision();
         add_order(
             &mut book,
+            instrument,
             OrderSide::Buy,
             best_bid,
             unlimited_liquidity(size_prec),
@@ -401,6 +473,7 @@ impl FillModel for BestPriceFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Sell,
             best_ask,
             unlimited_liquidity(size_prec),
@@ -411,7 +484,7 @@ impl FillModel for BestPriceFillModel {
 }
 
 /// Fill model that forces exactly one tick of slippage for all orders.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -441,14 +514,6 @@ impl OneTickSlippageFillModel {
     }
 }
 
-impl Clone for OneTickSlippageFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-        }
-    }
-}
-
 impl Default for OneTickSlippageFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None).unwrap()
@@ -456,6 +521,11 @@ impl Default for OneTickSlippageFillModel {
 }
 
 impl FillModel for OneTickSlippageFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -468,15 +538,20 @@ impl FillModel for OneTickSlippageFillModel {
         &mut self,
         instrument: &InstrumentAny,
         _order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(best_bid), Some(best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+
         let tick = instrument.price_increment();
         let size_prec = instrument.size_precision();
         let mut book = build_l2_book(instrument.id());
 
         add_order(
             &mut book,
+            instrument,
             OrderSide::Buy,
             best_bid - tick,
             unlimited_liquidity(size_prec),
@@ -484,6 +559,7 @@ impl FillModel for OneTickSlippageFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Sell,
             best_ask + tick,
             unlimited_liquidity(size_prec),
@@ -494,7 +570,7 @@ impl FillModel for OneTickSlippageFillModel {
 }
 
 /// Fill model with 50/50 chance of best price fill or one tick slippage.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -524,14 +600,6 @@ impl ProbabilisticFillModel {
     }
 }
 
-impl Clone for ProbabilisticFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-        }
-    }
-}
-
 impl Default for ProbabilisticFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None).unwrap()
@@ -539,6 +607,11 @@ impl Default for ProbabilisticFillModel {
 }
 
 impl FillModel for ProbabilisticFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -551,50 +624,45 @@ impl FillModel for ProbabilisticFillModel {
         &mut self,
         instrument: &InstrumentAny,
         _order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(best_bid), Some(best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+
         let tick = instrument.price_increment();
         let size_prec = instrument.size_precision();
         let mut book = build_l2_book(instrument.id());
 
-        if self.state.random_bool(0.5) {
-            add_order(
-                &mut book,
-                OrderSide::Buy,
-                best_bid,
-                unlimited_liquidity(size_prec),
-                1,
-            );
-            add_order(
-                &mut book,
-                OrderSide::Sell,
-                best_ask,
-                unlimited_liquidity(size_prec),
-                2,
-            );
+        let (best_bid, best_ask) = if self.state.random_bool(0.5) {
+            (best_bid, best_ask)
         } else {
-            add_order(
-                &mut book,
-                OrderSide::Buy,
-                best_bid - tick,
-                unlimited_liquidity(size_prec),
-                1,
-            );
-            add_order(
-                &mut book,
-                OrderSide::Sell,
-                best_ask + tick,
-                unlimited_liquidity(size_prec),
-                2,
-            );
-        }
+            (best_bid - tick, best_ask + tick)
+        };
+
+        add_order(
+            &mut book,
+            instrument,
+            OrderSide::Buy,
+            best_bid,
+            unlimited_liquidity(size_prec),
+            1,
+        );
+        add_order(
+            &mut book,
+            instrument,
+            OrderSide::Sell,
+            best_ask,
+            unlimited_liquidity(size_prec),
+            2,
+        );
         Ok(Some(book))
     }
 }
 
 /// Fill model with two tiers: first 10 contracts at best price, remainder one tick worse.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -624,14 +692,6 @@ impl TwoTierFillModel {
     }
 }
 
-impl Clone for TwoTierFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-        }
-    }
-}
-
 impl Default for TwoTierFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None).unwrap()
@@ -639,6 +699,11 @@ impl Default for TwoTierFillModel {
 }
 
 impl FillModel for TwoTierFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -651,15 +716,20 @@ impl FillModel for TwoTierFillModel {
         &mut self,
         instrument: &InstrumentAny,
         _order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(best_bid), Some(best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+
         let tick = instrument.price_increment();
         let size_prec = instrument.size_precision();
         let mut book = build_l2_book(instrument.id());
 
         add_order(
             &mut book,
+            instrument,
             OrderSide::Buy,
             best_bid,
             Quantity::new(10.0, size_prec),
@@ -667,6 +737,7 @@ impl FillModel for TwoTierFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Sell,
             best_ask,
             Quantity::new(10.0, size_prec),
@@ -674,6 +745,7 @@ impl FillModel for TwoTierFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Buy,
             best_bid - tick,
             unlimited_liquidity(size_prec),
@@ -681,6 +753,7 @@ impl FillModel for TwoTierFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Sell,
             best_ask + tick,
             unlimited_liquidity(size_prec),
@@ -691,7 +764,7 @@ impl FillModel for TwoTierFillModel {
 }
 
 /// Fill model with three tiers: 50 at best, 30 at +1 tick, 20 at +2 ticks.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -721,14 +794,6 @@ impl ThreeTierFillModel {
     }
 }
 
-impl Clone for ThreeTierFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-        }
-    }
-}
-
 impl Default for ThreeTierFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None).unwrap()
@@ -736,6 +801,11 @@ impl Default for ThreeTierFillModel {
 }
 
 impl FillModel for ThreeTierFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -748,9 +818,13 @@ impl FillModel for ThreeTierFillModel {
         &mut self,
         instrument: &InstrumentAny,
         _order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(best_bid), Some(best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+
         let tick = instrument.price_increment();
         let two_ticks = tick + tick;
         let size_prec = instrument.size_precision();
@@ -758,6 +832,7 @@ impl FillModel for ThreeTierFillModel {
 
         add_order(
             &mut book,
+            instrument,
             OrderSide::Buy,
             best_bid,
             Quantity::new(50.0, size_prec),
@@ -765,6 +840,7 @@ impl FillModel for ThreeTierFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Sell,
             best_ask,
             Quantity::new(50.0, size_prec),
@@ -772,6 +848,7 @@ impl FillModel for ThreeTierFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Buy,
             best_bid - tick,
             Quantity::new(30.0, size_prec),
@@ -779,6 +856,7 @@ impl FillModel for ThreeTierFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Sell,
             best_ask + tick,
             Quantity::new(30.0, size_prec),
@@ -786,6 +864,7 @@ impl FillModel for ThreeTierFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Buy,
             best_bid - two_ticks,
             Quantity::new(20.0, size_prec),
@@ -793,6 +872,7 @@ impl FillModel for ThreeTierFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Sell,
             best_ask + two_ticks,
             Quantity::new(20.0, size_prec),
@@ -803,7 +883,7 @@ impl FillModel for ThreeTierFillModel {
 }
 
 /// Fill model that simulates partial fills: max 5 contracts at best, unlimited one tick worse.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -833,14 +913,6 @@ impl LimitOrderPartialFillModel {
     }
 }
 
-impl Clone for LimitOrderPartialFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-        }
-    }
-}
-
 impl Default for LimitOrderPartialFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None).unwrap()
@@ -848,6 +920,11 @@ impl Default for LimitOrderPartialFillModel {
 }
 
 impl FillModel for LimitOrderPartialFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -860,15 +937,20 @@ impl FillModel for LimitOrderPartialFillModel {
         &mut self,
         instrument: &InstrumentAny,
         _order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(best_bid), Some(best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+
         let tick = instrument.price_increment();
         let size_prec = instrument.size_precision();
         let mut book = build_l2_book(instrument.id());
 
         add_order(
             &mut book,
+            instrument,
             OrderSide::Buy,
             best_bid,
             Quantity::new(5.0, size_prec),
@@ -876,6 +958,7 @@ impl FillModel for LimitOrderPartialFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Sell,
             best_ask,
             Quantity::new(5.0, size_prec),
@@ -883,6 +966,7 @@ impl FillModel for LimitOrderPartialFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Buy,
             best_bid - tick,
             unlimited_liquidity(size_prec),
@@ -890,6 +974,7 @@ impl FillModel for LimitOrderPartialFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Sell,
             best_ask + tick,
             unlimited_liquidity(size_prec),
@@ -901,7 +986,7 @@ impl FillModel for LimitOrderPartialFillModel {
 
 /// Fill model that applies different execution based on order size.
 /// Small orders (<=10) get 50 contracts at best. Large orders get 10 at best, remainder at +1 tick.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -931,14 +1016,6 @@ impl SizeAwareFillModel {
     }
 }
 
-impl Clone for SizeAwareFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-        }
-    }
-}
-
 impl Default for SizeAwareFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None).unwrap()
@@ -946,6 +1023,11 @@ impl Default for SizeAwareFillModel {
 }
 
 impl FillModel for SizeAwareFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -958,9 +1040,13 @@ impl FillModel for SizeAwareFillModel {
         &mut self,
         instrument: &InstrumentAny,
         order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(best_bid), Some(best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+
         let tick = instrument.price_increment();
         let size_prec = instrument.size_precision();
         let mut book = build_l2_book(instrument.id());
@@ -970,6 +1056,7 @@ impl FillModel for SizeAwareFillModel {
             // Small orders: good liquidity at best
             add_order(
                 &mut book,
+                instrument,
                 OrderSide::Buy,
                 best_bid,
                 Quantity::new(50.0, size_prec),
@@ -977,6 +1064,7 @@ impl FillModel for SizeAwareFillModel {
             );
             add_order(
                 &mut book,
+                instrument,
                 OrderSide::Sell,
                 best_ask,
                 Quantity::new(50.0, size_prec),
@@ -985,17 +1073,45 @@ impl FillModel for SizeAwareFillModel {
         } else {
             // Large orders: price impact
             let remaining = order.quantity() - threshold;
-            add_order(&mut book, OrderSide::Buy, best_bid, threshold, 1);
-            add_order(&mut book, OrderSide::Sell, best_ask, threshold, 2);
-            add_order(&mut book, OrderSide::Buy, best_bid - tick, remaining, 3);
-            add_order(&mut book, OrderSide::Sell, best_ask + tick, remaining, 4);
+            add_order(
+                &mut book,
+                instrument,
+                OrderSide::Buy,
+                best_bid,
+                threshold,
+                1,
+            );
+            add_order(
+                &mut book,
+                instrument,
+                OrderSide::Sell,
+                best_ask,
+                threshold,
+                2,
+            );
+            add_order(
+                &mut book,
+                instrument,
+                OrderSide::Buy,
+                best_bid - tick,
+                remaining,
+                3,
+            );
+            add_order(
+                &mut book,
+                instrument,
+                OrderSide::Sell,
+                best_ask + tick,
+                remaining,
+                4,
+            );
         }
         Ok(Some(book))
     }
 }
 
 /// Fill model that reduces available liquidity by a factor to simulate market competition.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -1032,15 +1148,6 @@ impl CompetitionAwareFillModel {
     }
 }
 
-impl Clone for CompetitionAwareFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            liquidity_factor: self.liquidity_factor,
-        }
-    }
-}
-
 impl Default for CompetitionAwareFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None, 0.3).unwrap()
@@ -1048,6 +1155,11 @@ impl Default for CompetitionAwareFillModel {
 }
 
 impl FillModel for CompetitionAwareFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -1060,9 +1172,13 @@ impl FillModel for CompetitionAwareFillModel {
         &mut self,
         instrument: &InstrumentAny,
         _order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(best_bid), Some(best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+
         let size_prec = instrument.size_precision();
         let mut book = build_l2_book(instrument.id());
 
@@ -1072,15 +1188,29 @@ impl FillModel for CompetitionAwareFillModel {
             size_prec,
         )?;
 
-        add_order(&mut book, OrderSide::Buy, best_bid, available, 1);
-        add_order(&mut book, OrderSide::Sell, best_ask, available, 2);
+        add_order(
+            &mut book,
+            instrument,
+            OrderSide::Buy,
+            best_bid,
+            available,
+            1,
+        );
+        add_order(
+            &mut book,
+            instrument,
+            OrderSide::Sell,
+            best_ask,
+            available,
+            2,
+        );
         Ok(Some(book))
     }
 }
 
 /// Fill model that adjusts liquidity based on recent trading volume.
 /// Uses 25% of recent volume at best price, unlimited one tick worse.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -1116,15 +1246,6 @@ impl VolumeSensitiveFillModel {
     }
 }
 
-impl Clone for VolumeSensitiveFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            recent_volume: self.recent_volume,
-        }
-    }
-}
-
 impl Default for VolumeSensitiveFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None).unwrap()
@@ -1132,6 +1253,11 @@ impl Default for VolumeSensitiveFillModel {
 }
 
 impl FillModel for VolumeSensitiveFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -1144,9 +1270,13 @@ impl FillModel for VolumeSensitiveFillModel {
         &mut self,
         instrument: &InstrumentAny,
         _order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(best_bid), Some(best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+
         let tick = instrument.price_increment();
         let size_prec = instrument.size_precision();
         let mut book = build_l2_book(instrument.id());
@@ -1158,10 +1288,25 @@ impl FillModel for VolumeSensitiveFillModel {
         let available =
             Quantity::from_decimal_dp((recent_volume * dec!(0.25)).max(Decimal::ONE), size_prec)?;
 
-        add_order(&mut book, OrderSide::Buy, best_bid, available, 1);
-        add_order(&mut book, OrderSide::Sell, best_ask, available, 2);
         add_order(
             &mut book,
+            instrument,
+            OrderSide::Buy,
+            best_bid,
+            available,
+            1,
+        );
+        add_order(
+            &mut book,
+            instrument,
+            OrderSide::Sell,
+            best_ask,
+            available,
+            2,
+        );
+        add_order(
+            &mut book,
+            instrument,
             OrderSide::Buy,
             best_bid - tick,
             unlimited_liquidity(size_prec),
@@ -1169,6 +1314,7 @@ impl FillModel for VolumeSensitiveFillModel {
         );
         add_order(
             &mut book,
+            instrument,
             OrderSide::Sell,
             best_ask + tick,
             unlimited_liquidity(size_prec),
@@ -1180,7 +1326,7 @@ impl FillModel for VolumeSensitiveFillModel {
 
 /// Fill model that simulates varying conditions based on market hours.
 /// During low liquidity: wider spreads (one tick worse). Normal hours: standard liquidity.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.execution", unsendable, from_py_object)
@@ -1220,15 +1366,6 @@ impl MarketHoursFillModel {
     }
 }
 
-impl Clone for MarketHoursFillModel {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            is_low_liquidity: self.is_low_liquidity,
-        }
-    }
-}
-
 impl Default for MarketHoursFillModel {
     fn default() -> Self {
         Self::new(1.0, 0.0, None).unwrap()
@@ -1236,6 +1373,11 @@ impl Default for MarketHoursFillModel {
 }
 
 impl FillModel for MarketHoursFillModel {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         Ok(self.state.is_limit_filled())
     }
@@ -1248,45 +1390,40 @@ impl FillModel for MarketHoursFillModel {
         &mut self,
         instrument: &InstrumentAny,
         _order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(best_bid), Some(best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+
         let tick = instrument.price_increment();
         let size_prec = instrument.size_precision();
         let mut book = build_l2_book(instrument.id());
         let normal_volume = 500.0;
 
-        if self.is_low_liquidity {
-            add_order(
-                &mut book,
-                OrderSide::Buy,
-                best_bid - tick,
-                Quantity::new(normal_volume, size_prec),
-                1,
-            );
-            add_order(
-                &mut book,
-                OrderSide::Sell,
-                best_ask + tick,
-                Quantity::new(normal_volume, size_prec),
-                2,
-            );
+        let (best_bid, best_ask) = if self.is_low_liquidity {
+            (best_bid - tick, best_ask + tick)
         } else {
-            add_order(
-                &mut book,
-                OrderSide::Buy,
-                best_bid,
-                Quantity::new(normal_volume, size_prec),
-                1,
-            );
-            add_order(
-                &mut book,
-                OrderSide::Sell,
-                best_ask,
-                Quantity::new(normal_volume, size_prec),
-                2,
-            );
-        }
+            (best_bid, best_ask)
+        };
+
+        add_order(
+            &mut book,
+            instrument,
+            OrderSide::Buy,
+            best_bid,
+            Quantity::new(normal_volume, size_prec),
+            1,
+        );
+        add_order(
+            &mut book,
+            instrument,
+            OrderSide::Sell,
+            best_ask,
+            Quantity::new(normal_volume, size_prec),
+            2,
+        );
         Ok(Some(book))
     }
 }
@@ -1304,9 +1441,29 @@ pub enum FillModelAny {
     CompetitionAware(CompetitionAwareFillModel),
     VolumeSensitive(VolumeSensitiveFillModel),
     MarketHours(MarketHoursFillModel),
+    #[cfg(feature = "python")]
+    Python(PythonFillModel),
 }
 
 impl FillModel for FillModelAny {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Default(m) => m.reset(),
+            Self::BestPrice(m) => m.reset(),
+            Self::OneTickSlippage(m) => m.reset(),
+            Self::Probabilistic(m) => m.reset(),
+            Self::TwoTier(m) => m.reset(),
+            Self::ThreeTier(m) => m.reset(),
+            Self::LimitOrderPartialFill(m) => m.reset(),
+            Self::SizeAware(m) => m.reset(),
+            Self::CompetitionAware(m) => m.reset(),
+            Self::VolumeSensitive(m) => m.reset(),
+            Self::MarketHours(m) => m.reset(),
+            #[cfg(feature = "python")]
+            Self::Python(m) => m.reset(),
+        }
+    }
+
     fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
         match self {
             Self::Default(m) => m.is_limit_filled(),
@@ -1320,6 +1477,8 @@ impl FillModel for FillModelAny {
             Self::CompetitionAware(m) => m.is_limit_filled(),
             Self::VolumeSensitive(m) => m.is_limit_filled(),
             Self::MarketHours(m) => m.is_limit_filled(),
+            #[cfg(feature = "python")]
+            Self::Python(m) => m.is_limit_filled(),
         }
     }
 
@@ -1336,6 +1495,8 @@ impl FillModel for FillModelAny {
             Self::CompetitionAware(m) => m.fill_limit_inside_spread(),
             Self::VolumeSensitive(m) => m.fill_limit_inside_spread(),
             Self::MarketHours(m) => m.fill_limit_inside_spread(),
+            #[cfg(feature = "python")]
+            Self::Python(m) => m.fill_limit_inside_spread(),
         }
     }
 
@@ -1352,6 +1513,8 @@ impl FillModel for FillModelAny {
             Self::CompetitionAware(m) => m.is_slipped(),
             Self::VolumeSensitive(m) => m.is_slipped(),
             Self::MarketHours(m) => m.is_slipped(),
+            #[cfg(feature = "python")]
+            Self::Python(m) => m.is_slipped(),
         }
     }
 
@@ -1360,8 +1523,8 @@ impl FillModel for FillModelAny {
         &mut self,
         instrument: &InstrumentAny,
         order: &OrderAny,
-        best_bid: Price,
-        best_ask: Price,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
     ) -> anyhow::Result<Option<OrderBook>> {
         match self {
             Self::Default(m) => m.get_orderbook_for_fill_simulation(instrument, order, best_bid, best_ask),
@@ -1375,6 +1538,8 @@ impl FillModel for FillModelAny {
             Self::CompetitionAware(m) => m.get_orderbook_for_fill_simulation(instrument, order, best_bid, best_ask),
             Self::VolumeSensitive(m) => m.get_orderbook_for_fill_simulation(instrument, order, best_bid, best_ask),
             Self::MarketHours(m) => m.get_orderbook_for_fill_simulation(instrument, order, best_bid, best_ask),
+            #[cfg(feature = "python")]
+            Self::Python(m) => m.get_orderbook_for_fill_simulation(instrument, order, best_bid, best_ask),
         }
     }
 }
@@ -1399,6 +1564,8 @@ impl Display for FillModelAny {
             Self::CompetitionAware(_) => write!(f, "CompetitionAwareFillModel"),
             Self::VolumeSensitive(_) => write!(f, "VolumeSensitiveFillModel"),
             Self::MarketHours(_) => write!(f, "MarketHoursFillModel"),
+            #[cfg(feature = "python")]
+            Self::Python(_) => write!(f, "PythonFillModel"),
         }
     }
 }
@@ -1408,7 +1575,10 @@ mod tests {
     use nautilus_core::correctness::CorrectnessError;
     use nautilus_model::{
         enums::OrderType,
-        instruments::stubs::{audusd_sim, crypto_perpetual_ethusdt},
+        instruments::stubs::{
+            audusd_sim, binary_option, crypto_perpetual_ethusdt, futures_contract_es,
+            futures_spread_es,
+        },
         orders::builder::OrderTestBuilder,
     };
     use rstest::{fixture, rstest};
@@ -1531,8 +1701,8 @@ mod tests {
             .get_orderbook_for_fill_simulation(
                 &instrument,
                 &order,
-                Price::from("0.80000"),
-                Price::from("0.80010"),
+                Some(Price::from("0.80000")),
+                Some(Price::from("0.80010")),
             )
             .unwrap_err();
 
@@ -1561,8 +1731,8 @@ mod tests {
             .get_orderbook_for_fill_simulation(
                 &instrument,
                 &order,
-                Price::from("0.80000"),
-                Price::from("0.80010"),
+                Some(Price::from("0.80000")),
+                Some(Price::from("0.80010")),
             )
             .unwrap_err();
 
@@ -1591,8 +1761,8 @@ mod tests {
             .get_orderbook_for_fill_simulation(
                 &instrument,
                 &order,
-                Price::from("0.80000"),
-                Price::from("0.80010"),
+                Some(Price::from("0.80000")),
+                Some(Price::from("0.80010")),
             )
             .unwrap_err();
 
@@ -1622,7 +1792,7 @@ mod tests {
         let mut model = CompetitionAwareFillModel::new(1.0, 0.0, None, liquidity_factor).unwrap();
 
         let book = model
-            .get_orderbook_for_fill_simulation(&instrument, &order, best_bid, best_ask)
+            .get_orderbook_for_fill_simulation(&instrument, &order, Some(best_bid), Some(best_ask))
             .unwrap()
             .unwrap();
 
@@ -1645,7 +1815,7 @@ mod tests {
         let mut model = CompetitionAwareFillModel::new(1.0, 0.0, None, 0.001234).unwrap();
 
         let book = model
-            .get_orderbook_for_fill_simulation(&instrument, &order, best_bid, best_ask)
+            .get_orderbook_for_fill_simulation(&instrument, &order, Some(best_bid), Some(best_ask))
             .unwrap()
             .unwrap();
 
@@ -1669,7 +1839,7 @@ mod tests {
         model.set_recent_volume(5.678);
 
         let book = model
-            .get_orderbook_for_fill_simulation(&instrument, &order, best_bid, best_ask)
+            .get_orderbook_for_fill_simulation(&instrument, &order, Some(best_bid), Some(best_ask))
             .unwrap()
             .unwrap();
 
@@ -1707,8 +1877,8 @@ mod tests {
             .get_orderbook_for_fill_simulation(
                 &instrument,
                 &order,
-                Price::from("0.80000"),
-                Price::from("0.80010"),
+                Some(Price::from("0.80000")),
+                Some(Price::from("0.80010")),
             )
             .unwrap();
         assert!(result.is_none());
@@ -1728,14 +1898,124 @@ mod tests {
             .get_orderbook_for_fill_simulation(
                 &instrument,
                 &order,
-                Price::from("0.80000"),
-                Price::from("0.80010"),
+                Some(Price::from("0.80000")),
+                Some(Price::from("0.80010")),
             )
             .unwrap();
         assert!(result.is_some());
         let book = result.unwrap();
         assert_eq!(book.best_bid_price().unwrap(), Price::from("0.80000"));
         assert_eq!(book.best_ask_price().unwrap(), Price::from("0.80010"));
+    }
+
+    #[rstest]
+    #[case::buy_inside_spread(OrderSide::Buy, "0.80005", Some(("0.80000", "0.80005")))]
+    #[case::buy_at_bid(OrderSide::Buy, "0.80000", Some(("0.80000", "0.80000")))]
+    #[case::buy_crossing(OrderSide::Buy, "0.80020", Some(("0.80000", "0.80010")))]
+    #[case::buy_passive(OrderSide::Buy, "0.79990", None)]
+    #[case::sell_inside_spread(OrderSide::Sell, "0.80005", Some(("0.80005", "0.80010")))]
+    #[case::sell_at_ask(OrderSide::Sell, "0.80010", Some(("0.80010", "0.80010")))]
+    #[case::sell_crossing(OrderSide::Sell, "0.79990", Some(("0.80000", "0.80010")))]
+    #[case::sell_passive(OrderSide::Sell, "0.80020", None)]
+    fn test_best_price_fill_model_limit_book(
+        #[case] side: OrderSide,
+        #[case] limit_price: &str,
+        #[case] expected_touch: Option<(&str, &str)>,
+    ) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(side)
+            .price(Price::from(limit_price))
+            .quantity(Quantity::from(100_000))
+            .build();
+
+        let mut model = BestPriceFillModel::default();
+        let book = model
+            .get_orderbook_for_fill_simulation(
+                &instrument,
+                &order,
+                Some(Price::from("0.80000")),
+                Some(Price::from("0.80010")),
+            )
+            .unwrap();
+
+        let touch = book.map(|book| {
+            (
+                book.best_bid_price().unwrap(),
+                book.best_ask_price().unwrap(),
+            )
+        });
+
+        let expected_touch = expected_touch.map(|(bid, ask)| (Price::from(bid), Price::from(ask)));
+        assert_eq!(touch, expected_touch);
+    }
+
+    #[rstest]
+    #[case::at_min("0.001", true)]
+    #[case::at_max("0.999", true)]
+    #[case::below_min("0.000", false)]
+    #[case::above_max("1.000", false)]
+    fn test_is_price_tradable_respects_price_limits(#[case] price: &str, #[case] expected: bool) {
+        let mut option = binary_option();
+        option.min_price = Some(Price::from("0.001"));
+        option.max_price = Some(Price::from("0.999"));
+        let instrument = InstrumentAny::BinaryOption(option);
+
+        assert_eq!(is_price_tradable(&instrument, Price::from(price)), expected);
+    }
+
+    #[rstest]
+    #[case::zero_disallowed(InstrumentAny::BinaryOption(binary_option()), "0.000", false)]
+    #[case::negative_disallowed(InstrumentAny::BinaryOption(binary_option()), "-0.001", false)]
+    #[case::negative_allowed(InstrumentAny::FuturesSpread(futures_spread_es()), "-1.00", true)]
+    #[case::negative_allowed_futures(
+        InstrumentAny::FuturesContract(futures_contract_es(None, None)),
+        "-1.00",
+        true
+    )]
+    fn test_is_price_tradable_respects_price_sign(
+        #[case] instrument: InstrumentAny,
+        #[case] price: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_price_tradable(&instrument, Price::from(price)), expected);
+    }
+
+    #[rstest]
+    fn test_one_tick_slippage_fill_model_skips_levels_outside_price_limits() {
+        let mut option = binary_option();
+        option.min_price = Some(Price::from("0.001"));
+        option.max_price = Some(Price::from("0.999"));
+        let instrument = InstrumentAny::BinaryOption(option);
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("10.00"))
+            .build();
+
+        let mut model = OneTickSlippageFillModel::default();
+        let book = model
+            .get_orderbook_for_fill_simulation(
+                &instrument,
+                &order,
+                Some(Price::from("0.001")),
+                Some(Price::from("0.999")),
+            )
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(book.best_bid_price(), None);
+        assert_eq!(book.best_ask_price(), None);
+    }
+
+    #[rstest]
+    fn test_fill_model_tolerates_probabilities_within_validation_epsilon() {
+        let mut model =
+            DefaultFillModel::new(1.0 + f64::EPSILON, 0.3 - 0.1 - 0.2, Some(1)).unwrap();
+
+        assert!(model.is_limit_filled().unwrap());
+        assert!(!model.is_slipped().unwrap());
     }
 
     #[rstest]
@@ -1753,7 +2033,7 @@ mod tests {
 
         let mut model = OneTickSlippageFillModel::default();
         let result = model
-            .get_orderbook_for_fill_simulation(&instrument, &order, best_bid, best_ask)
+            .get_orderbook_for_fill_simulation(&instrument, &order, Some(best_bid), Some(best_ask))
             .unwrap();
         assert!(result.is_some());
         let book = result.unwrap();
@@ -1763,9 +2043,121 @@ mod tests {
     }
 
     #[rstest]
+    fn test_probabilistic_fill_model_seeded_books() {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(17))
+            .build();
+        let mut model = ProbabilisticFillModel::new(0.5, 0.1, Some(42)).unwrap();
+        for (bid, ask) in [
+            (dec!(0.79999), dec!(0.80011)),
+            (dec!(0.79999), dec!(0.80011)),
+            (dec!(0.79999), dec!(0.80011)),
+            (dec!(0.80000), dec!(0.80010)),
+            (dec!(0.80000), dec!(0.80010)),
+            (dec!(0.80000), dec!(0.80010)),
+            (dec!(0.79999), dec!(0.80011)),
+            (dec!(0.79999), dec!(0.80011)),
+        ] {
+            let book = model
+                .get_orderbook_for_fill_simulation(
+                    &instrument,
+                    &order,
+                    Some(Price::from("0.80000")),
+                    Some(Price::from("0.80010")),
+                )
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(
+                book.bids_as_map(None).into_iter().collect::<Vec<_>>(),
+                vec![(bid, dec!(10_000_000_000))]
+            );
+            assert_eq!(
+                book.asks_as_map(None).into_iter().collect::<Vec<_>>(),
+                vec![(ask, dec!(10_000_000_000))]
+            );
+        }
+    }
+
+    #[rstest]
     fn test_fill_model_any_dispatch() {
         let model = FillModelAny::default();
         assert!(matches!(model, FillModelAny::Default(_)));
+    }
+
+    #[rstest]
+    #[case::two_tier(
+        FillModelAny::TwoTier(TwoTierFillModel::default()),
+        Quantity::from(10),
+        vec![(dec!(0.80000), dec!(10)), (dec!(0.79999), dec!(10_000_000_000))],
+        vec![(dec!(0.80010), dec!(10)), (dec!(0.80011), dec!(10_000_000_000))]
+    )]
+    #[case::three_tier(
+        FillModelAny::ThreeTier(ThreeTierFillModel::default()),
+        Quantity::from(10),
+        vec![
+            (dec!(0.80000), dec!(50)),
+            (dec!(0.79999), dec!(30)),
+            (dec!(0.79998), dec!(20)),
+        ],
+        vec![
+            (dec!(0.80010), dec!(50)),
+            (dec!(0.80011), dec!(30)),
+            (dec!(0.80012), dec!(20)),
+        ]
+    )]
+    #[case::limit_order_partial_fill(
+        FillModelAny::LimitOrderPartialFill(LimitOrderPartialFillModel::default()),
+        Quantity::from(10),
+        vec![(dec!(0.80000), dec!(5)), (dec!(0.79999), dec!(10_000_000_000))],
+        vec![(dec!(0.80010), dec!(5)), (dec!(0.80011), dec!(10_000_000_000))]
+    )]
+    #[case::size_aware_at_threshold(
+        FillModelAny::SizeAware(SizeAwareFillModel::default()),
+        Quantity::from(10),
+        vec![(dec!(0.80000), dec!(50))],
+        vec![(dec!(0.80010), dec!(50))]
+    )]
+    #[case::size_aware_above_threshold(
+        FillModelAny::SizeAware(SizeAwareFillModel::default()),
+        Quantity::from(11),
+        vec![(dec!(0.80000), dec!(10)), (dec!(0.79999), dec!(1))],
+        vec![(dec!(0.80010), dec!(10)), (dec!(0.80011), dec!(1))]
+    )]
+    fn test_fill_model_any_builds_expected_books(
+        #[case] mut model: FillModelAny,
+        #[case] order_qty: Quantity,
+        #[case] expected_bids: Vec<(Decimal, Decimal)>,
+        #[case] expected_asks: Vec<(Decimal, Decimal)>,
+    ) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(order_qty)
+            .build();
+
+        let book = model
+            .get_orderbook_for_fill_simulation(
+                &instrument,
+                &order,
+                Some(Price::from("0.80000")),
+                Some(Price::from("0.80010")),
+            )
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            book.bids_as_map(None).into_iter().collect::<Vec<_>>(),
+            expected_bids
+        );
+        assert_eq!(
+            book.asks_as_map(None).into_iter().collect::<Vec<_>>(),
+            expected_asks
+        );
     }
 
     #[rstest]
@@ -1795,9 +2187,75 @@ mod tests {
     }
 
     #[rstest]
+    #[expect(clippy::redundant_clone, reason = "Clone is the behavior under test")]
+    fn test_fill_model_clone_restarts_seeded_sequence() {
+        let mut model = DefaultFillModel::new(0.5, 0.25, Some(42)).unwrap();
+
+        let expected: Vec<_> = (0..16)
+            .map(|_| {
+                (
+                    model.is_limit_filled().unwrap(),
+                    model.is_slipped().unwrap(),
+                )
+            })
+            .collect();
+
+        let mut cloned = model.clone();
+
+        let actual: Vec<_> = (0..16)
+            .map(|_| {
+                (
+                    cloned.is_limit_filled().unwrap(),
+                    cloned.is_slipped().unwrap(),
+                )
+            })
+            .collect();
+
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
     fn test_default_fill_model_fill_limit_inside_spread_is_false() {
         let model = DefaultFillModel::default();
         assert!(!model.fill_limit_inside_spread().unwrap());
+    }
+
+    #[rstest]
+    #[case(None, None)]
+    #[case(None, Some(Price::from("0.80010")))]
+    #[case(Some(Price::from("0.80000")), None)]
+    fn test_builtin_fill_models_delegate_when_quotes_are_missing(
+        #[case] best_bid: Option<Price>,
+        #[case] best_ask: Option<Price>,
+    ) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(10))
+            .build();
+        let models: Vec<FillModelAny> = vec![
+            FillModelAny::Default(DefaultFillModel::default()),
+            FillModelAny::BestPrice(BestPriceFillModel::default()),
+            FillModelAny::OneTickSlippage(OneTickSlippageFillModel::default()),
+            FillModelAny::Probabilistic(ProbabilisticFillModel::default()),
+            FillModelAny::TwoTier(TwoTierFillModel::default()),
+            FillModelAny::ThreeTier(ThreeTierFillModel::default()),
+            FillModelAny::LimitOrderPartialFill(LimitOrderPartialFillModel::default()),
+            FillModelAny::SizeAware(SizeAwareFillModel::default()),
+            FillModelAny::CompetitionAware(CompetitionAwareFillModel::default()),
+            FillModelAny::VolumeSensitive(VolumeSensitiveFillModel::default()),
+            FillModelAny::MarketHours(MarketHoursFillModel::default()),
+        ];
+
+        for mut model in models {
+            assert!(
+                model
+                    .get_orderbook_for_fill_simulation(&instrument, &order, best_bid, best_ask)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[rstest]
@@ -1814,14 +2272,27 @@ mod tests {
 
     #[rstest]
     fn test_fill_model_any_fill_limit_inside_spread_dispatch() {
-        let default = FillModelAny::Default(DefaultFillModel::default());
-        assert!(!default.fill_limit_inside_spread().unwrap());
+        let models: Vec<FillModelAny> = vec![
+            FillModelAny::Default(DefaultFillModel::default()),
+            FillModelAny::BestPrice(BestPriceFillModel::default()),
+            FillModelAny::OneTickSlippage(OneTickSlippageFillModel::default()),
+            FillModelAny::Probabilistic(ProbabilisticFillModel::default()),
+            FillModelAny::TwoTier(TwoTierFillModel::default()),
+            FillModelAny::ThreeTier(ThreeTierFillModel::default()),
+            FillModelAny::LimitOrderPartialFill(LimitOrderPartialFillModel::default()),
+            FillModelAny::SizeAware(SizeAwareFillModel::default()),
+            FillModelAny::CompetitionAware(CompetitionAwareFillModel::default()),
+            FillModelAny::VolumeSensitive(VolumeSensitiveFillModel::default()),
+            FillModelAny::MarketHours(MarketHoursFillModel::default()),
+        ];
 
-        let best_price = FillModelAny::BestPrice(BestPriceFillModel::default());
-        assert!(best_price.fill_limit_inside_spread().unwrap());
+        let expected_policies = [
+            false, true, false, false, false, false, false, false, false, false, false,
+        ];
 
-        let one_tick = FillModelAny::OneTickSlippage(OneTickSlippageFillModel::default());
-        assert!(!one_tick.fill_limit_inside_spread().unwrap());
+        for (model, expected) in models.into_iter().zip(expected_policies) {
+            assert_eq!(model.fill_limit_inside_spread().unwrap(), expected);
+        }
     }
 
     #[rstest]
@@ -1845,8 +2316,8 @@ mod tests {
                 .get_orderbook_for_fill_simulation(
                     &instrument,
                     &order,
-                    Price::from("0.80000"),
-                    Price::from("0.80010"),
+                    Some(Price::from("0.80000")),
+                    Some(Price::from("0.80010")),
                 )
                 .unwrap()
                 .unwrap();

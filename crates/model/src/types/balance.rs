@@ -18,7 +18,7 @@
 use std::fmt::{Debug, Display};
 
 use nautilus_core::correctness::{
-    CorrectnessError, CorrectnessResult, CorrectnessResultExt, FAILED, check_predicate_true,
+    CorrectnessError, CorrectnessResult, CorrectnessResultExt, FAILED,
 };
 use rust_decimal::Decimal;
 use serde::{
@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// Represents an account balance denominated in a particular currency.
-#[derive(Copy, Clone, Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", frozen, eq, from_py_object)
@@ -65,24 +65,31 @@ impl AccountBalance {
     ///
     /// PyO3 requires a `Result` type that stacktrace can be printed for errors.
     pub fn new_checked(total: Money, locked: Money, free: Money) -> CorrectnessResult<Self> {
-        check_predicate_true(
-            total.currency == locked.currency,
-            &format!(
-                "`total` currency ({}) != `locked` currency ({})",
-                total.currency, locked.currency
-            ),
-        )?;
-        check_predicate_true(
-            total.currency == free.currency,
-            &format!(
-                "`total` currency ({}) != `free` currency ({})",
-                total.currency, free.currency
-            ),
-        )?;
-        check_predicate_true(
-            locked.checked_add(free) == Some(total),
-            &format!("`total` ({total}) - `locked` ({locked}) != `free` ({free})"),
-        )?;
+        // Inline checks keep message formatting off this per-update hot path
+        if total.currency != locked.currency {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!(
+                    "`total` currency ({}) != `locked` currency ({})",
+                    total.currency, locked.currency
+                ),
+            });
+        }
+
+        if total.currency != free.currency {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!(
+                    "`total` currency ({}) != `free` currency ({})",
+                    total.currency, free.currency
+                ),
+            });
+        }
+
+        if locked.checked_add(free) != Some(total) {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!("`total` ({total}) - `locked` ({locked}) != `free` ({free})"),
+            });
+        }
+
         Ok(Self {
             currency: total.currency,
             total,
@@ -123,21 +130,7 @@ impl AccountBalance {
         let total = Money::from_decimal(total, currency)?;
         let locked = Money::from_decimal(locked, currency)?;
 
-        let clamped_locked = if total.is_negative() {
-            locked
-        } else {
-            locked.clamp(Money::zero(currency), total)
-        };
-
-        let free = total.checked_sub(clamped_locked).ok_or_else(|| {
-            CorrectnessError::PredicateViolation {
-                message: format!(
-                    "Derived `free` exceeds Money bounds for `total` {total} and `locked` {clamped_locked}"
-                ),
-            }
-        })?;
-
-        Ok(Self::new(total, clamped_locked, free))
+        Self::from_money_total_and_locked(total, locked)
     }
 
     /// Creates a new [`AccountBalance`] from `total` and `free` decimal amounts,
@@ -160,7 +153,6 @@ impl AccountBalance {
     ) -> CorrectnessResult<Self> {
         let total = Money::from_decimal(total, currency)?;
         let free = Money::from_decimal(free, currency)?;
-
         let clamped_free = if total.is_negative() {
             free
         } else {
@@ -176,6 +168,41 @@ impl AccountBalance {
         })?;
 
         Ok(Self::new(total, locked, clamped_free))
+    }
+
+    /// Creates a balance from native money amounts and derives `free` without rounding.
+    ///
+    /// Applies the same clamping rules as [`Self::from_total_and_locked`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if currencies differ or the derived `free` balance exceeds money bounds.
+    pub fn from_money_total_and_locked(total: Money, locked: Money) -> CorrectnessResult<Self> {
+        if total.currency != locked.currency {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!(
+                    "`total` currency ({}) != `locked` currency ({})",
+                    total.currency, locked.currency
+                ),
+            });
+        }
+
+        let currency = total.currency;
+        let clamped_locked = if total.is_negative() {
+            locked
+        } else {
+            locked.clamp(Money::zero(currency), total)
+        };
+
+        let free = total.checked_sub(clamped_locked).ok_or_else(|| {
+            CorrectnessError::PredicateViolation {
+                message: format!(
+                    "Derived `free` exceeds Money bounds for `total` {total} and `locked` {clamped_locked}"
+                ),
+            }
+        })?;
+
+        Self::new_checked(total, clamped_locked, free)
     }
 }
 
@@ -198,6 +225,7 @@ impl Serialize for WalletAccountBalances<'_> {
         for balance in self.balances {
             sequence.serialize_element(&WalletAccountBalance(balance))?;
         }
+
         sequence.end()
     }
 }
@@ -319,6 +347,20 @@ impl<'de> Deserialize<'de> for AccountBalance {
         } else {
             let balance =
                 AccountBalanceLegacy::deserialize(value).map_err(serde::de::Error::custom)?;
+
+            for (field, money) in [
+                ("total", balance.total),
+                ("locked", balance.locked),
+                ("free", balance.free),
+            ] {
+                if balance.currency != money.currency {
+                    return Err(serde::de::Error::custom(format!(
+                        "`currency` ({}) != `{field}` currency ({})",
+                        balance.currency, money.currency
+                    )));
+                }
+            }
+
             Ok(Self {
                 currency: balance.currency,
                 total: balance.total,
@@ -351,6 +393,7 @@ fn minor_units(money: Money) -> Result<String, String> {
             money.currency.precision
         ));
     }
+
     Ok((raw / scale).to_string())
 }
 
@@ -363,18 +406,21 @@ fn money_from_minor_units(value: &str, currency: Currency) -> Result<Money, Stri
         .parse::<i128>()
         .map_err(|e| format!("Invalid wallet money minor units '{value}': {e}"))?;
     let scale = raw_per_minor(currency.precision);
+
     let raw = minor.checked_mul(scale).ok_or_else(|| {
         format!(
             "Wallet money minor units {minor} overflow at currency precision {}",
             currency.precision
         )
     })?;
+
     let raw = MoneyRaw::try_from(raw).map_err(|e| {
         format!(
             "Wallet money minor units {minor} exceed the raw range at currency precision {}: {e}",
             currency.precision
         )
     })?;
+
     Money::from_raw_checked(raw, currency).map_err(|e| e.to_string())
 }
 
@@ -407,7 +453,7 @@ impl Display for AccountBalance {
     }
 }
 
-#[derive(Copy, Clone, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", frozen, eq, from_py_object)
@@ -448,13 +494,15 @@ impl MarginBalance {
         maintenance: Money,
         instrument_id: Option<InstrumentId>,
     ) -> CorrectnessResult<Self> {
-        check_predicate_true(
-            initial.currency == maintenance.currency,
-            &format!(
-                "`initial` currency ({}) != `maintenance` currency ({})",
-                initial.currency, maintenance.currency
-            ),
-        )?;
+        if initial.currency != maintenance.currency {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!(
+                    "`initial` currency ({}) != `maintenance` currency ({})",
+                    initial.currency, maintenance.currency
+                ),
+            });
+        }
+
         Ok(Self {
             initial,
             maintenance,
@@ -518,14 +566,119 @@ mod tests {
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
 
-    use super::money_from_minor_units;
+    use super::{has_same_currency_identity, money_from_minor_units};
     use crate::{
+        enums::CurrencyType,
         identifiers::InstrumentId,
         types::{
             AccountBalance, Currency, MarginBalance, Money,
             stubs::{stub_account_balance, stub_margin_balance},
         },
     };
+
+    #[rstest]
+    fn test_has_same_currency_identity_requires_every_field() {
+        let usd = Currency::USD();
+
+        assert!(has_same_currency_identity(
+            usd,
+            Currency::new("USD", 2, 840, "United States dollar", CurrencyType::Fiat)
+        ));
+        assert!(!has_same_currency_identity(
+            usd,
+            Currency::new("XXX", 2, 840, "United States dollar", CurrencyType::Fiat)
+        ));
+        assert!(!has_same_currency_identity(
+            usd,
+            Currency::new("USD", 8, 840, "United States dollar", CurrencyType::Fiat)
+        ));
+        assert!(!has_same_currency_identity(
+            usd,
+            Currency::new("USD", 2, 0, "United States dollar", CurrencyType::Fiat)
+        ));
+        assert!(!has_same_currency_identity(
+            usd,
+            Currency::new("USD", 2, 840, "US dollar", CurrencyType::Fiat)
+        ));
+        assert!(!has_same_currency_identity(
+            usd,
+            Currency::new("USD", 2, 840, "United States dollar", CurrencyType::Crypto)
+        ));
+    }
+
+    #[rstest]
+    fn test_margin_balance_equality_compares_every_field() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+
+        let balance = MarginBalance::new(
+            Money::from("100 USD"),
+            Money::from("50 USD"),
+            Some(instrument_id),
+        );
+
+        assert_eq!(
+            balance,
+            MarginBalance::new(
+                Money::from("100 USD"),
+                Money::from("50 USD"),
+                Some(instrument_id),
+            )
+        );
+        assert_ne!(
+            balance,
+            MarginBalance::new(
+                Money::from("100 USD"),
+                Money::from("60 USD"),
+                Some(instrument_id),
+            )
+        );
+        assert_ne!(
+            balance,
+            MarginBalance::new(
+                Money::from("200 USD"),
+                Money::from("50 USD"),
+                Some(instrument_id),
+            )
+        );
+        assert_ne!(
+            balance,
+            MarginBalance::new(Money::from("100 USD"), Money::from("50 USD"), None)
+        );
+    }
+
+    #[rstest]
+    fn test_account_balance_equality_compares_every_amount() {
+        let balance = AccountBalance::new(
+            Money::from("100 USD"),
+            Money::from("25 USD"),
+            Money::from("75 USD"),
+        );
+
+        assert_eq!(
+            balance,
+            AccountBalance::new(
+                Money::from("100 USD"),
+                Money::from("25 USD"),
+                Money::from("75 USD"),
+            )
+        );
+        assert_ne!(
+            balance,
+            AccountBalance::new(
+                Money::from("100 USD"),
+                Money::from("50 USD"),
+                Money::from("50 USD"),
+            )
+        );
+        assert_ne!(
+            balance,
+            AccountBalance::new(
+                Money::from("200 USD"),
+                Money::from("125 USD"),
+                Money::from("75 USD"),
+            )
+        );
+    }
 
     #[rstest]
     fn test_account_balance_equality() {
@@ -587,11 +740,55 @@ mod tests {
     fn test_account_balance_new_with_currency_mismatch_panics() {
         let usd = Currency::USD();
         let eur = Currency::EUR();
+
         let _ = AccountBalance::new(
             Money::new(1000.0, usd),
             Money::new(250.0, eur),
             Money::new(750.0, usd),
         );
+    }
+
+    #[rstest]
+    #[case::total("100 EUR", "25 USD", "75 USD", "total")]
+    #[case::locked("100 USD", "25 EUR", "75 USD", "locked")]
+    #[case::free("100 USD", "25 USD", "75 EUR", "free")]
+    #[case::all("100 EUR", "25 EUR", "75 EUR", "total")]
+    fn test_legacy_account_balance_rejects_currency_mismatch(
+        #[case] total: &str,
+        #[case] locked: &str,
+        #[case] free: &str,
+        #[case] field: &str,
+    ) {
+        let value = serde_json::json!({
+            "currency": "USD",
+            "total": total,
+            "locked": locked,
+            "free": free,
+        });
+
+        let error = serde_json::from_value::<AccountBalance>(value).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("`currency` (USD) != `{field}` currency (EUR)")
+        );
+    }
+
+    #[rstest]
+    fn test_legacy_account_balance_preserves_amounts() {
+        let value = serde_json::json!({
+            "currency": "USD",
+            "total": "100 USD",
+            "locked": "25 USD",
+            "free": "80 USD",
+        });
+
+        let balance: AccountBalance = serde_json::from_value(value).unwrap();
+
+        assert_eq!(balance.currency, Currency::USD());
+        assert_eq!(balance.total, Money::from("100 USD"));
+        assert_eq!(balance.locked, Money::from("25 USD"));
+        assert_eq!(balance.free, Money::from("80 USD"));
     }
 
     #[rstest]
@@ -656,6 +853,7 @@ mod tests {
                 "invariant violated for total={total}, locked={locked}, currency={}",
                 currency.code,
             );
+
             // When total is non-negative, locked must also be non-negative; when total is
             // negative the constructor passes venue values through so locked may be negative too.
             if !balance.total.is_negative() {
@@ -665,6 +863,7 @@ mod tests {
                     balance.locked.raw(),
                 );
             }
+
             assert_eq!(balance.total.currency, currency);
             assert_eq!(balance.locked.currency, currency);
             assert_eq!(balance.free.currency, currency);
@@ -707,6 +906,7 @@ mod tests {
                     balance.free.raw(),
                 );
             }
+
             assert_eq!(balance.total.currency, currency);
             assert_eq!(balance.locked.currency, currency);
             assert_eq!(balance.free.currency, currency);
@@ -980,6 +1180,7 @@ mod tests {
         let usd = Currency::USD();
         let eur = Currency::EUR();
         let instrument_id = InstrumentId::from("BTCUSDT.COINBASE");
+
         let _ = MarginBalance::new(
             Money::new(5000.0, usd),
             Money::new(20000.0, eur),

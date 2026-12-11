@@ -21,17 +21,17 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    str::FromStr,
     sync::Arc,
 };
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use nautilus_core::UnixNanos;
 use nautilus_model::defi::{
     Block, DexType, Pool, PoolIdentifier, PoolLiquidityUpdate, PoolSwap, SharedChain, SharedDex,
     SharedPool, Token,
     data::{PoolFeeCollect, PoolFeeProtocolCollect, PoolFeeProtocolUpdate, PoolFlash},
-    pool_analysis::{position::PoolPosition, snapshot::PoolSnapshot},
-    tick_map::tick::PoolTick,
+    pool_analysis::snapshot::PoolSnapshot,
 };
 use sqlx::postgres::PgConnectOptions;
 
@@ -50,7 +50,7 @@ pub mod database;
 pub mod rows;
 pub mod types;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PoolEventSyncState {
     pub version: u32,
     pub last_full_sync_block: Option<u64>,
@@ -65,7 +65,7 @@ pub struct BlockchainCache {
     /// Map of block numbers to their corresponding timestamp
     block_timestamps: BTreeMap<u64, UnixNanos>,
     /// Map of block numbers to the hashes observed with those timestamps.
-    block_hashes: BTreeMap<u64, String>,
+    block_hashes: BTreeMap<u64, B256>,
     /// Map of DEX identifiers to their corresponding DEX objects.
     dexes: HashMap<DexType, SharedDex>,
     /// Map of token addresses to their corresponding `Token` objects.
@@ -123,8 +123,12 @@ impl BlockchainCache {
 
     /// Returns the observed hash for the specified block number, if cached.
     #[must_use]
-    pub fn get_block_hash(&self, block_number: u64) -> Option<&str> {
-        self.block_hashes.get(&block_number).map(String::as_str)
+    pub fn get_block_hash(&self, block_number: u64) -> Option<B256> {
+        self.block_hashes.get(&block_number).copied()
+    }
+
+    fn parse_block_hash(hash: &str) -> anyhow::Result<B256> {
+        B256::from_str(hash).map_err(|e| anyhow::anyhow!("Invalid block hash {hash}: {e}"))
     }
 
     /// Records a block timestamp in the in-memory cache without persisting it.
@@ -136,9 +140,15 @@ impl BlockchainCache {
     }
 
     /// Records the hash and timestamp observed for one block without persisting it.
-    pub fn cache_block_metadata(&mut self, block: &Block) {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the block hash is not valid 32-byte hex.
+    pub fn cache_block_metadata(&mut self, block: &Block) -> anyhow::Result<()> {
+        let hash = Self::parse_block_hash(&block.hash)?;
         self.block_timestamps.insert(block.number, block.timestamp);
-        self.block_hashes.insert(block.number, block.hash.clone());
+        self.block_hashes.insert(block.number, hash);
+        Ok(())
     }
 
     /// Initializes the database connection for persistent storage.
@@ -248,20 +258,6 @@ impl BlockchainCache {
             .await
     }
 
-    /// Toggles performance optimization settings in the database.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database is not initialized or the operation fails.
-    pub async fn toggle_performance_settings(&self, enable: bool) -> anyhow::Result<()> {
-        if let Some(database) = &self.database {
-            database.toggle_perf_sync_settings(enable).await
-        } else {
-            log::warn!("Database not initialized, skipping performance settings toggle");
-            Ok(())
-        }
-    }
-
     /// Initializes the chain by seeding it in the database and creating necessary partitions.
     ///
     /// This method sets up the blockchain chain in the database, creates block and token
@@ -328,7 +324,7 @@ impl BlockchainCache {
     async fn load_tokens(&mut self) -> anyhow::Result<()> {
         if let Some(database) = &self.database {
             let (tokens, invalid_tokens) = tokio::try_join!(
-                database.load_tokens(self.chain.clone()),
+                database.load_tokens(Arc::clone(&self.chain)),
                 database.load_invalid_token_addresses(self.chain.chain_id)
             )?;
 
@@ -360,7 +356,7 @@ impl BlockchainCache {
                 .get_dex(dex_id)
                 .ok_or_else(|| anyhow::anyhow!("DEX {dex_id:?} has not been registered"))?;
             let pool_rows = database
-                .load_pools(self.chain.clone(), &dex_id.to_string())
+                .load_pools(Arc::clone(&self.chain), &dex_id.to_string())
                 .await?;
             log::debug!(
                 "Loading {} pools for DEX {} from cache database",
@@ -401,7 +397,11 @@ impl BlockchainCache {
                 return Ok(None);
             };
             database
-                .load_pool(self.chain.clone(), &dex_id.to_string(), pool_identifier)
+                .load_pool(
+                    Arc::clone(&self.chain),
+                    &dex_id.to_string(),
+                    pool_identifier,
+                )
                 .await?
         };
 
@@ -455,8 +455,8 @@ impl BlockchainCache {
         let ts_init = pool_row.creation_block_timestamp.unwrap_or_default();
 
         let mut pool = Pool::new(
-            self.chain.clone(),
-            dex.clone(),
+            Arc::clone(&self.chain),
+            Arc::clone(dex),
             pool_row.address,
             pool_identifier,
             pool_row.creation_block,
@@ -489,7 +489,7 @@ impl BlockchainCache {
     async fn load_blocks(&mut self, from_block: u64) -> anyhow::Result<()> {
         if let Some(database) = &self.database {
             let block_timestamps = database
-                .load_block_timestamps(self.chain.clone(), from_block)
+                .load_block_timestamps(Arc::clone(&self.chain), from_block)
                 .await?;
 
             // Verify block number sequence consistency
@@ -527,10 +527,11 @@ impl BlockchainCache {
     ///
     /// # Errors
     ///
-    /// Returns an error if adding the block to the database fails.
+    /// Returns an error if adding the block to the database fails, or if the
+    /// block hash is not valid 32-byte hex.
     pub async fn add_block(&mut self, block: Block) -> anyhow::Result<()> {
         // Populate in-memory first so the timestamp resolves even if persistence fails
-        self.cache_block_metadata(&block);
+        self.cache_block_metadata(&block)?;
         if let Some(database) = &self.database {
             database.add_block(self.chain.chain_id, &block).await?;
         }
@@ -541,7 +542,8 @@ impl BlockchainCache {
     ///
     /// # Errors
     ///
-    /// Returns an error if adding the blocks to the database fails.
+    /// Returns an error if adding the blocks to the database fails, or if a
+    /// block hash is not valid 32-byte hex.
     pub async fn add_blocks_batch(
         &mut self,
         blocks: Vec<Block>,
@@ -550,6 +552,12 @@ impl BlockchainCache {
         if blocks.is_empty() {
             return Ok(());
         }
+
+        // Validate every hash before persisting so a bad hash leaves no partial state.
+        let hashes = blocks
+            .iter()
+            .map(|block| Self::parse_block_hash(&block.hash))
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         if let Some(database) = &self.database {
             if use_copy_command {
@@ -564,9 +572,9 @@ impl BlockchainCache {
         }
 
         // Update in-memory cache
-        for block in blocks {
+        for (block, hash) in blocks.into_iter().zip(hashes) {
             self.block_timestamps.insert(block.number, block.timestamp);
-            self.block_hashes.insert(block.number, block.hash);
+            self.block_hashes.insert(block.number, hash);
         }
 
         Ok(())
@@ -576,11 +584,18 @@ impl BlockchainCache {
     ///
     /// # Errors
     ///
-    /// Returns an error if adding the block timestamps to the database fails.
+    /// Returns an error if adding the block timestamps to the database fails,
+    /// or if a block hash is not valid 32-byte hex.
     pub async fn add_pool_event_blocks_batch(&mut self, blocks: Vec<Block>) -> anyhow::Result<()> {
         if blocks.is_empty() {
             return Ok(());
         }
+
+        // Validate every hash before persisting so a bad hash leaves no partial state.
+        let hashes = blocks
+            .iter()
+            .map(|block| Self::parse_block_hash(&block.hash))
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         if let Some(database) = &self.database {
             database
@@ -588,9 +603,9 @@ impl BlockchainCache {
                 .await?;
         }
 
-        for block in blocks {
+        for (block, hash) in blocks.into_iter().zip(hashes) {
             self.block_timestamps.insert(block.number, block.timestamp);
-            self.block_hashes.insert(block.number, block.hash);
+            self.block_hashes.insert(block.number, hash);
         }
 
         Ok(())
@@ -605,7 +620,7 @@ impl BlockchainCache {
         log::debug!("Adding dex {} to the cache", dex.name);
 
         if let Some(database) = &self.database {
-            database.add_dex(dex.clone()).await?;
+            database.add_dex(Arc::clone(&dex)).await?;
         }
 
         self.dexes.insert(dex.name, dex);
@@ -872,9 +887,9 @@ impl BlockchainCache {
     /// Adds a pool snapshot to the cache database.
     ///
     /// This method saves the complete snapshot including:
-    /// - Pool state and analytics (pool_snapshot table)
-    /// - All positions at this snapshot (pool_position table)
-    /// - All ticks at this snapshot (pool_tick table)
+    /// - Pool state and analytics (`pool_snapshot` table)
+    /// - All positions at this snapshot (`pool_position` table)
+    /// - All ticks at this snapshot (`pool_tick` table)
     ///
     /// # Errors
     ///
@@ -904,46 +919,9 @@ impl BlockchainCache {
         }
 
         if let Some(database) = &self.database {
-            // Save snapshot first (required for foreign key constraints)
             database
-                .add_pool_snapshot(self.chain.chain_id, dex, pool_identifier, snapshot)
+                .add_pool_snapshot_atomic(self.chain.chain_id, dex, pool_identifier, snapshot)
                 .await?;
-
-            let positions: Vec<(PoolIdentifier, PoolPosition)> = snapshot
-                .positions
-                .iter()
-                .map(|pos| (*pool_identifier, pos.clone()))
-                .collect();
-
-            if !positions.is_empty() {
-                database
-                    .add_pool_positions_batch(
-                        self.chain.chain_id,
-                        snapshot.block_position.number,
-                        snapshot.block_position.transaction_index,
-                        snapshot.block_position.log_index,
-                        &positions,
-                    )
-                    .await?;
-            }
-
-            let ticks: Vec<(PoolIdentifier, &PoolTick)> = snapshot
-                .ticks
-                .iter()
-                .map(|tick| (*pool_identifier, tick))
-                .collect();
-
-            if !ticks.is_empty() {
-                database
-                    .add_pool_ticks_batch(
-                        self.chain.chain_id,
-                        snapshot.block_position.number,
-                        snapshot.block_position.transaction_index,
-                        snapshot.block_position.log_index,
-                        &ticks,
-                    )
-                    .await?;
-            }
         }
 
         Ok(())
@@ -1175,20 +1153,26 @@ impl BlockchainCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
+        str::FromStr,
         sync::Arc,
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use alloy::primitives::{I256, U160, U256, address};
+    use alloy::primitives::{B256, I256, U160, U256, address};
+    use anyhow::Context;
     use futures_util::TryStreamExt;
     use nautilus_core::UnixNanos;
     use nautilus_infrastructure::sql::pg::{PostgresConnectOptions, get_postgres_connect_options};
     use nautilus_model::defi::{
         AmmType, Block, Blockchain, Chain, Dex, PoolProfiler, SharedChain, SharedDex, Token,
         data::{DexPoolData, block::BlockPosition},
-        pool_analysis::snapshot::{PoolAnalytics, PoolSnapshot, PoolState},
+        pool_analysis::{
+            position::PoolPosition,
+            snapshot::{PoolAnalytics, PoolSnapshot, PoolState},
+        },
+        tick_map::tick::PoolTick,
     };
     use rstest::rstest;
     use sqlx::{
@@ -1200,6 +1184,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        cache::database::tests::{connect_test_database_with_pool_options, test_pool_options},
         config::BlockchainDataClientConfig,
         data::core::{BlockchainDataClientCore, SnapshotValidation},
     };
@@ -1225,7 +1210,7 @@ mod tests {
     async fn add_block_populates_metadata_without_database() {
         let mut cache = test_cache();
         let block = Block::new(
-            "0x1".to_string(),
+            "0x1111111111111111111111111111111111111111111111111111111111111111".to_string(),
             "0x0".to_string(),
             42,
             Ustr::from("miner"),
@@ -1241,7 +1226,46 @@ mod tests {
             cache.get_block_timestamp(42),
             Some(&UnixNanos::from(1_700_000_000_000_000_000))
         );
-        assert_eq!(cache.get_block_hash(42), Some("0x1"));
+        let expected =
+            B256::from_str("0x1111111111111111111111111111111111111111111111111111111111111111")
+                .unwrap();
+        assert_eq!(cache.get_block_hash(42), Some(expected));
+    }
+
+    #[tokio::test]
+    async fn add_blocks_batch_rejects_invalid_hash_without_partial_cache() {
+        let mut cache = test_cache();
+        let ts = UnixNanos::from(1_700_000_000_000_000_000);
+        let mut bad = test_block(13, ts);
+        bad.hash = "0xnotahash".to_string();
+
+        let result = cache
+            .add_blocks_batch(vec![test_block(12, ts), bad, test_block(14, ts)], false)
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(cache.get_block_timestamp(12), None);
+        assert_eq!(cache.get_block_timestamp(13), None);
+        assert_eq!(cache.get_block_timestamp(14), None);
+        assert_eq!(cache.get_block_hash(12), None);
+    }
+
+    #[tokio::test]
+    async fn add_pool_event_blocks_batch_rejects_invalid_hash_without_partial_cache() {
+        let mut cache = test_cache();
+        let ts = UnixNanos::from(1_700_000_000_000_000_000);
+        let mut bad = test_block(13, ts);
+        bad.hash = "0xnotahash".to_string();
+
+        let result = cache
+            .add_pool_event_blocks_batch(vec![test_block(12, ts), bad, test_block(14, ts)])
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(cache.get_block_timestamp(12), None);
+        assert_eq!(cache.get_block_timestamp(13), None);
+        assert_eq!(cache.get_block_timestamp(14), None);
+        assert_eq!(cache.get_block_hash(12), None);
     }
 
     #[tokio::test]
@@ -1357,8 +1381,8 @@ mod tests {
         .await?;
         // Asymmetric values (4, 6) catch a token0/token1 column swap.
         let update = PoolFeeProtocolUpdate::new(
-            chain.clone(),
-            dex.clone(),
+            Arc::clone(&chain),
+            Arc::clone(&dex),
             instrument_id,
             pool_identifier,
             13,
@@ -1421,8 +1445,8 @@ mod tests {
             .add_pool_event_blocks_batch(chain.chain_id, &[test_block(13, ts)])
             .await?;
         let update = PoolFeeProtocolUpdate::new(
-            chain.clone(),
-            dex.clone(),
+            Arc::clone(&chain),
+            Arc::clone(&dex),
             instrument_id,
             pool_identifier,
             13,
@@ -1486,8 +1510,8 @@ mod tests {
         .await?;
         // Asymmetric amounts (111, 222) catch a token0/token1 column swap.
         let collect = PoolFeeProtocolCollect::new(
-            chain.clone(),
-            dex.clone(),
+            Arc::clone(&chain),
+            Arc::clone(&dex),
             instrument_id,
             pool_identifier,
             13,
@@ -1828,8 +1852,8 @@ mod tests {
         let creation_ts = UnixNanos::from(1_700_000_003_000_000_000);
 
         let pool = Pool::new(
-            chain.clone(),
-            dex.clone(),
+            Arc::clone(&chain),
+            Arc::clone(&dex),
             pool_address,
             pool_identifier,
             creation_block,
@@ -1840,7 +1864,7 @@ mod tests {
             UnixNanos::default(),
         );
 
-        let mut cache = BlockchainCache::new(chain.clone());
+        let mut cache = BlockchainCache::new(Arc::clone(&chain));
         cache.database = Some(database);
 
         cache.add_dex(dex).await?;
@@ -1873,6 +1897,317 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case("pool_position")]
+    #[case("pool_tick")]
+    #[tokio::test]
+    async fn add_pool_snapshot_is_atomic_when_child_insert_fails(
+        #[case] failing_table: &str,
+    ) -> anyhow::Result<()> {
+        let Some(fixture) = pool_event_sync_fixture().await? else {
+            return Ok(());
+        };
+
+        let PoolEventSyncFixture {
+            mut cache,
+            schema,
+            chain,
+            pool,
+            ..
+        } = fixture;
+        let database = cache
+            .database
+            .as_ref()
+            .expect("cache database must be set")
+            .clone();
+        let ts = UnixNanos::from(1_700_000_000_123_456_789);
+        database
+            .add_pool_event_blocks_batch(chain.chain_id, &[test_block(100, ts)])
+            .await?;
+        execute_schema_statement(
+            &schema.admin_pool,
+            format!(
+                "ALTER TABLE {}.{failing_table} ADD CONSTRAINT reject_pool_snapshot_child CHECK (FALSE) NOT VALID",
+                schema.name
+            ),
+        )
+        .await?;
+        let snapshot = snapshot_with_complete_topology(&pool, 100, ts);
+
+        let failed_write = cache
+            .add_pool_snapshot(&DexType::UniswapV3, &pool.pool_identifier, &snapshot)
+            .await;
+        let failed_counts = snapshot_row_counts(&schema).await;
+        let failed_load = database
+            .load_latest_pool_snapshot(chain.chain_id, &pool.pool_identifier, None, true)
+            .await;
+
+        execute_schema_statement(
+            &schema.admin_pool,
+            format!(
+                "ALTER TABLE {}.{failing_table} DROP CONSTRAINT reject_pool_snapshot_child",
+                schema.name
+            ),
+        )
+        .await?;
+        let successful_write = cache
+            .add_pool_snapshot(&DexType::UniswapV3, &pool.pool_identifier, &snapshot)
+            .await;
+        let successful_load = database
+            .load_latest_pool_snapshot(chain.chain_id, &pool.pool_identifier, None, true)
+            .await;
+        let validation = database
+            .get_pool_snapshot_validation_state(chain.chain_id, &pool.pool_identifier, 100, 7, 9)
+            .await;
+
+        cache.database = None;
+        schema.cleanup().await?;
+
+        let error = failed_write.expect_err("child insertion should fail");
+        anyhow::ensure!(
+            format!("{error:#}").contains("reject_pool_snapshot_child"),
+            "unexpected child insertion failure: {error:#}"
+        );
+        assert_eq!(failed_counts?, (0, 0, 0));
+        assert!(failed_load?.is_none());
+        successful_write?;
+        let mut loaded = successful_load?.expect("successful snapshot should load");
+        let mut expected = snapshot.clone();
+        expected.block_position = expected
+            .block_position
+            .with_block_hash(Some(format!("0x{:064x}", 100)));
+        sort_snapshot_topology(&mut loaded);
+        sort_snapshot_topology(&mut expected);
+        assert_eq!(loaded, expected);
+        assert_eq!(validation?.as_deref(), Some("replay"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn add_pool_snapshot_failed_upsert_preserves_committed_snapshot() -> anyhow::Result<()> {
+        let Some(fixture) = pool_event_sync_fixture().await? else {
+            return Ok(());
+        };
+
+        let PoolEventSyncFixture {
+            mut cache,
+            schema,
+            chain,
+            pool,
+            ..
+        } = fixture;
+        let database = cache
+            .database
+            .as_ref()
+            .expect("cache database must be set")
+            .clone();
+        let ts = UnixNanos::from(1_700_000_000_123_456_789);
+        database
+            .add_pool_event_blocks_batch(chain.chain_id, &[test_block(100, ts)])
+            .await?;
+        let snapshot = snapshot_with_complete_topology(&pool, 100, ts);
+        cache
+            .add_pool_snapshot(&DexType::UniswapV3, &pool.pool_identifier, &snapshot)
+            .await?;
+        database
+            .set_pool_snapshot_validation_state(
+                chain.chain_id,
+                &pool.pool_identifier,
+                100,
+                7,
+                9,
+                "on_chain",
+            )
+            .await?;
+        let before = database
+            .load_latest_pool_snapshot(chain.chain_id, &pool.pool_identifier, None, true)
+            .await;
+
+        let mut changed = snapshot.clone();
+        changed.state.current_tick = 84;
+        changed.state.liquidity = 654_321;
+        changed.state.set_uniswap_v3_fee_protocol(0x53);
+        changed.analytics.total_swaps = 19;
+        changed.positions[0].liquidity = 5_000;
+        changed.positions[0].tokens_owed_0 = 1_103;
+        changed.ticks[0].liquidity_gross = 6_100;
+        changed.ticks[0].fee_growth_outside_0 = U256::from(6_301_u64);
+        execute_schema_statement(
+            &schema.admin_pool,
+            format!(
+                "ALTER TABLE {}.pool_tick ADD CONSTRAINT reject_pool_snapshot_child CHECK (FALSE) NOT VALID",
+                schema.name
+            ),
+        )
+        .await?;
+        let failed_write = cache
+            .add_pool_snapshot(&DexType::UniswapV3, &pool.pool_identifier, &changed)
+            .await;
+        let after = database
+            .load_latest_pool_snapshot(chain.chain_id, &pool.pool_identifier, None, true)
+            .await;
+        let validation = database
+            .get_pool_snapshot_validation_state(chain.chain_id, &pool.pool_identifier, 100, 7, 9)
+            .await;
+
+        cache.database = None;
+        schema.cleanup().await?;
+
+        let error = failed_write.expect_err("tick insertion should fail");
+        anyhow::ensure!(
+            format!("{error:#}").contains("reject_pool_snapshot_child"),
+            "unexpected tick insertion failure: {error:#}"
+        );
+        let mut before = before?.expect("initial snapshot should load");
+        let mut after = after?.expect("committed snapshot should remain loadable");
+        anyhow::ensure!(
+            before.state != changed.state
+                && before.positions != changed.positions
+                && before.ticks != changed.ticks,
+            "failed attempt must contain changed parent, position, and tick values"
+        );
+        sort_snapshot_topology(&mut before);
+        sort_snapshot_topology(&mut after);
+        anyhow::ensure!(
+            after == before,
+            "Committed snapshot changed after failed upsert: after={after:?}, before={before:?}"
+        );
+        let validation = validation?;
+        anyhow::ensure!(
+            validation.as_deref() == Some("on_chain"),
+            "Unexpected validation state after failed upsert: {validation:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_pool_snapshot_methods_preserve_standalone_contracts() -> anyhow::Result<()> {
+        let Some(fixture) = pool_event_sync_fixture().await? else {
+            return Ok(());
+        };
+
+        let PoolEventSyncFixture {
+            cache,
+            schema,
+            chain,
+            pool,
+            ..
+        } = fixture;
+        let database = cache
+            .database
+            .as_ref()
+            .expect("cache database must be set")
+            .clone();
+        let ts = UnixNanos::from(1_700_000_000_123_456_789);
+        database
+            .add_pool_event_blocks_batch(chain.chain_id, &[test_block(100, ts)])
+            .await?;
+        let snapshot = snapshot_with_complete_topology(&pool, 100, ts);
+
+        let parent_write = database
+            .add_pool_snapshot(
+                chain.chain_id,
+                &DexType::UniswapV3,
+                &pool.pool_identifier,
+                &snapshot,
+            )
+            .await;
+        let parent_counts = snapshot_row_counts(&schema).await;
+        let positions: Vec<(PoolIdentifier, PoolPosition)> = snapshot
+            .positions
+            .iter()
+            .map(|position| (pool.pool_identifier, position.clone()))
+            .collect();
+        let positions_write = database
+            .add_pool_positions_batch(chain.chain_id, 100, 7, 9, &positions)
+            .await;
+        let ticks: Vec<(PoolIdentifier, &PoolTick)> = snapshot
+            .ticks
+            .iter()
+            .map(|tick| (pool.pool_identifier, tick))
+            .collect();
+        let ticks_write = database
+            .add_pool_ticks_batch(chain.chain_id, 100, 7, 9, &ticks)
+            .await;
+        let loaded = database
+            .load_latest_pool_snapshot(chain.chain_id, &pool.pool_identifier, None, true)
+            .await;
+
+        drop(cache);
+        schema.cleanup().await?;
+
+        parent_write?;
+        let parent_counts = parent_counts?;
+        anyhow::ensure!(
+            parent_counts == (1, 0, 0),
+            "Unexpected row counts after parent-only write: {parent_counts:?}"
+        );
+        positions_write?;
+        ticks_write?;
+        let mut loaded = loaded?.expect("standalone writes should load");
+        let mut expected = snapshot.clone();
+        expected.block_position = expected
+            .block_position
+            .with_block_hash(Some(format!("0x{:064x}", 100)));
+        sort_snapshot_topology(&mut loaded);
+        sort_snapshot_topology(&mut expected);
+        anyhow::ensure!(
+            loaded == expected,
+            "Unexpected standalone snapshot: loaded={loaded:?}, expected={expected:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn add_pool_snapshot_rejects_empty_creation_block_stub() -> anyhow::Result<()> {
+        let Some(fixture) = pool_event_sync_fixture().await? else {
+            return Ok(());
+        };
+
+        let PoolEventSyncFixture {
+            mut cache,
+            schema,
+            chain,
+            pool,
+            ..
+        } = fixture;
+        let database = cache
+            .database
+            .as_ref()
+            .expect("cache database must be set")
+            .clone();
+        let ts = UnixNanos::from(1_700_000_000_123_456_789);
+        database
+            .add_pool_event_blocks_batch(chain.chain_id, &[test_block(pool.creation_block, ts)])
+            .await?;
+        let mut snapshot = snapshot_with_complete_topology(&pool, pool.creation_block, ts);
+        snapshot.positions.clear();
+        snapshot.ticks.clear();
+
+        let write = cache
+            .add_pool_snapshot(&DexType::UniswapV3, &pool.pool_identifier, &snapshot)
+            .await;
+        let counts = snapshot_row_counts(&schema).await;
+        let loaded = database
+            .load_latest_pool_snapshot(chain.chain_id, &pool.pool_identifier, None, true)
+            .await;
+
+        cache.database = None;
+        schema.cleanup().await?;
+
+        write?;
+        let counts = counts?;
+        anyhow::ensure!(
+            counts == (0, 0, 0),
+            "Unexpected row counts after creation-block stub rejection: {counts:?}"
+        );
+        anyhow::ensure!(
+            loaded?.is_none(),
+            "Creation-block stub snapshot was loadable"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn load_latest_pool_snapshot_filters_by_validation_state() -> anyhow::Result<()> {
         let Some((database, schema)) = connect_cache_test_database().await? else {
@@ -1886,8 +2221,8 @@ mod tests {
         let pool_identifier = PoolIdentifier::from_address(pool_address);
 
         let pool = Pool::new(
-            chain.clone(),
-            dex.clone(),
+            Arc::clone(&chain),
+            Arc::clone(&dex),
             pool_address,
             pool_identifier,
             10, // creation block, distinct from the snapshot blocks below
@@ -1898,7 +2233,7 @@ mod tests {
             UnixNanos::default(),
         );
         let instrument_id = pool.instrument_id;
-        let mut cache = BlockchainCache::new(chain.clone());
+        let mut cache = BlockchainCache::new(Arc::clone(&chain));
         cache.database = Some(database);
         cache.add_dex(dex).await?;
         cache.add_token(token0).await?;
@@ -1920,9 +2255,9 @@ mod tests {
 
         // replay@100, on_chain@150, invalid@200: one snapshot per block with a distinct verdict.
         for (block, state) in [
-            (100u64, "replay"),
-            (150u64, "on_chain"),
-            (200u64, "invalid"),
+            (100_u64, "replay"),
+            (150_u64, "on_chain"),
+            (200_u64, "invalid"),
         ] {
             let snapshot = PoolSnapshot::new(
                 instrument_id,
@@ -2007,8 +2342,8 @@ mod tests {
         let pool_identifier = PoolIdentifier::from_address(pool_address);
 
         let pool = Pool::new(
-            chain.clone(),
-            dex.clone(),
+            Arc::clone(&chain),
+            Arc::clone(&dex),
             pool_address,
             pool_identifier,
             10,
@@ -2019,7 +2354,7 @@ mod tests {
             UnixNanos::default(),
         );
         let instrument_id = pool.instrument_id;
-        let mut cache = BlockchainCache::new(chain.clone());
+        let mut cache = BlockchainCache::new(Arc::clone(&chain));
         cache.database = Some(database);
         cache.add_dex(dex).await?;
         cache.add_token(token0).await?;
@@ -2129,8 +2464,8 @@ mod tests {
             PoolIdentifier::from_address(address!("0x1111111111111111111111111111111111111111"));
 
         let pool = Pool::new(
-            chain.clone(),
-            dex.clone(),
+            Arc::clone(&chain),
+            Arc::clone(&dex),
             pool_address,
             pool_identifier,
             30,
@@ -2140,7 +2475,7 @@ mod tests {
             Some(10),
             UnixNanos::default(),
         );
-        let mut cache = BlockchainCache::new(chain.clone());
+        let mut cache = BlockchainCache::new(Arc::clone(&chain));
         cache.database = Some(database);
         cache.add_dex(dex).await?;
         cache.add_token(token0).await?;
@@ -2193,8 +2528,8 @@ mod tests {
         let pool_address = address!("0xd13040d4fe917EE704158CfCB3338dCd2838B245");
         let pool_identifier = PoolIdentifier::from_address(pool_address);
         let pool = Pool::new(
-            chain.clone(),
-            dex.clone(),
+            Arc::clone(&chain),
+            Arc::clone(&dex),
             pool_address,
             pool_identifier,
             10,
@@ -2209,12 +2544,13 @@ mod tests {
         // Unreachable RPC so the on-chain compare cannot fetch the block and must fall back to the
         // stored verdict.
         let config = BlockchainDataClientConfig::builder()
-            .chain(chain.clone())
+            .chain(Arc::clone(&chain))
             .dex_ids(vec![DexType::UniswapV3])
             .http_rpc_url("http://127.0.0.1:9".into())
             .use_hypersync_for_live_data(true)
             .build();
-        let mut core = BlockchainDataClientCore::new(config, None, None, CancellationToken::new());
+        let mut core =
+            BlockchainDataClientCore::new(config, None, None, CancellationToken::new()).unwrap();
         core.cache.database = Some(database);
         core.cache.add_dex(dex).await?;
         core.cache.add_token(token0).await?;
@@ -2306,8 +2642,8 @@ mod tests {
         async fn events(&self, to_block: u64) -> anyhow::Result<Vec<DexPoolData>> {
             self.database()
                 .stream_pool_events(
-                    self.chain.clone(),
-                    self.dex.clone(),
+                    Arc::clone(&self.chain),
+                    Arc::clone(&self.dex),
                     self.pool.instrument_id,
                     self.pool.pool_identifier,
                     None,
@@ -2328,8 +2664,8 @@ mod tests {
         let token1 = usdc(&chain);
         let pool_address = address!("0xd13040d4fe917EE704158CfCB3338dCd2838B245");
         let pool = Pool::new(
-            chain.clone(),
-            dex.clone(),
+            Arc::clone(&chain),
+            Arc::clone(&dex),
             pool_address,
             PoolIdentifier::from_address(pool_address),
             10,
@@ -2339,9 +2675,9 @@ mod tests {
             Some(10),
             UnixNanos::default(),
         );
-        let mut cache = BlockchainCache::new(chain.clone());
+        let mut cache = BlockchainCache::new(Arc::clone(&chain));
         cache.database = Some(database);
-        cache.add_dex(dex.clone()).await?;
+        cache.add_dex(Arc::clone(&dex)).await?;
         cache.add_token(token0).await?;
         cache.add_token(token1).await?;
         cache.add_pool(pool.clone()).await?;
@@ -2355,12 +2691,141 @@ mod tests {
         }))
     }
 
+    fn snapshot_with_complete_topology(
+        pool: &Pool,
+        block: u64,
+        timestamp: UnixNanos,
+    ) -> PoolSnapshot {
+        let state = PoolState {
+            current_tick: 42,
+            price_sqrt_ratio_x96: U160::from(9_876_543_u64),
+            liquidity: 123_456,
+            protocol_fees_token0: U256::from(11_u64),
+            protocol_fees_token1: U256::from(22_u64),
+            fee_protocol: 0,
+            fee_protocol0_basis_points: Some(3_200),
+            fee_protocol1_basis_points: Some(4_100),
+            fee_growth_global_0: U256::from(33_u64),
+            fee_growth_global_1: U256::from(44_u64),
+        };
+
+        let analytics = PoolAnalytics {
+            total_amount0_deposited: U256::from(55_u64),
+            total_amount1_deposited: U256::from(66_u64),
+            total_amount0_collected: U256::from(77_u64),
+            total_amount1_collected: U256::from(88_u64),
+            total_swaps: 9,
+            total_mints: 8,
+            total_burns: 7,
+            total_fee_collects: 6,
+            total_flashes: 5,
+            liquidity_utilization_rate: 0.625,
+        };
+
+        let positions = vec![
+            PoolPosition {
+                owner: address!("0000000000000000000000000000000000000001"),
+                tick_lower: -120,
+                tick_upper: 60,
+                liquidity: 1_000,
+                fee_growth_inside_0_last: U256::from(101_u64),
+                fee_growth_inside_1_last: U256::from(102_u64),
+                tokens_owed_0: 103,
+                tokens_owed_1: 104,
+                total_amount0_deposited: U256::from(105_u64),
+                total_amount1_deposited: U256::from(106_u64),
+                total_amount0_collected: 107,
+                total_amount1_collected: 108,
+            },
+            PoolPosition {
+                owner: address!("0000000000000000000000000000000000000002"),
+                tick_lower: -120,
+                tick_upper: 60,
+                liquidity: 2_000,
+                fee_growth_inside_0_last: U256::from(201_u64),
+                fee_growth_inside_1_last: U256::from(202_u64),
+                tokens_owed_0: 203,
+                tokens_owed_1: 204,
+                total_amount0_deposited: U256::from(205_u64),
+                total_amount1_deposited: U256::from(206_u64),
+                total_amount0_collected: 207,
+                total_amount1_collected: 208,
+            },
+        ];
+        let ticks = vec![
+            PoolTick::new(
+                -120,
+                1_100,
+                1_000,
+                U256::from(301_u64),
+                U256::from(302_u64),
+                true,
+                90,
+            ),
+            PoolTick::new(
+                60,
+                3_100,
+                -1_000,
+                U256::from(401_u64),
+                U256::from(402_u64),
+                true,
+                91,
+            ),
+            PoolTick::new(
+                120,
+                2_100,
+                -2_000,
+                U256::from(501_u64),
+                U256::from(502_u64),
+                true,
+                92,
+            ),
+        ];
+        let block_position = BlockPosition::new(block, format!("0x{block:064x}"), 7, 9);
+
+        PoolSnapshot::new(
+            pool.instrument_id,
+            state,
+            positions,
+            ticks,
+            analytics,
+            block_position,
+            timestamp,
+            timestamp,
+        )
+    }
+
+    fn sort_snapshot_topology(snapshot: &mut PoolSnapshot) {
+        snapshot.positions.sort_by_key(|position| {
+            (
+                position.owner.to_string(),
+                position.tick_lower,
+                position.tick_upper,
+            )
+        });
+
+        snapshot.ticks.sort_by_key(|tick| tick.value);
+    }
+
+    async fn snapshot_row_counts(schema: &TestSchema) -> anyhow::Result<(i64, i64, i64)> {
+        let counts = sqlx::query_as::<_, (i64, i64, i64)>(AssertSqlSafe(format!(
+            "SELECT \
+                 (SELECT COUNT(*) FROM {0}.pool_snapshot), \
+                 (SELECT COUNT(*) FROM {0}.pool_position), \
+                 (SELECT COUNT(*) FROM {0}.pool_tick)",
+            schema.name
+        )))
+        .fetch_one(&schema.admin_pool)
+        .await?;
+        Ok(counts)
+    }
+
     fn protocol_fee_events(
         fixture: &PoolEventSyncFixture,
     ) -> (PoolFeeProtocolUpdate, PoolFeeProtocolCollect) {
         let update = PoolFeeProtocolUpdate::new(
-            fixture.chain.clone(),
-            fixture.dex.clone(),
+            Arc::clone(&fixture.chain),
+            Arc::clone(&fixture.dex),
             fixture.pool.instrument_id,
             fixture.pool.pool_identifier,
             12,
@@ -2373,8 +2838,8 @@ mod tests {
             UnixNanos::from(1_700_000_012_000_000_000),
         );
         let collect = PoolFeeProtocolCollect::new(
-            fixture.chain.clone(),
-            fixture.dex.clone(),
+            Arc::clone(&fixture.chain),
+            Arc::clone(&fixture.dex),
             fixture.pool.instrument_id,
             fixture.pool.pool_identifier,
             13,
@@ -2393,8 +2858,8 @@ mod tests {
 
     fn expected_swap(fixture: &PoolEventSyncFixture) -> PoolSwap {
         PoolSwap::new(
-            fixture.chain.clone(),
-            fixture.dex.clone(),
+            Arc::clone(&fixture.chain),
+            Arc::clone(&fixture.dex),
             fixture.pool.instrument_id,
             fixture.pool.pool_identifier,
             11,
@@ -2415,6 +2880,13 @@ mod tests {
 
     async fn connect_cache_test_database()
     -> anyhow::Result<Option<(BlockchainCacheDatabase, TestSchema)>> {
+        connect_cache_test_database_with_options(&[], test_pool_options()).await
+    }
+
+    pub(crate) async fn connect_cache_test_database_with_options(
+        options: &[(&str, &str)],
+        pool_options: PgPoolOptions,
+    ) -> anyhow::Result<Option<(BlockchainCacheDatabase, TestSchema)>> {
         let config = get_postgres_connect_options(None, None, None, None, None);
         let mut connect_options: PgConnectOptions = config.clone().into();
         let Some(mut admin_pool) =
@@ -2435,17 +2907,23 @@ mod tests {
             );
             admin_pool.close().await;
             connect_options = postgres_test_connect_options(&config);
-            let Some(postgres_pool) =
-                connect_cache_test_pool(connect_options.clone(), "postgres").await
-            else {
-                return Err(e);
-            };
-            admin_pool = postgres_pool;
+            admin_pool = test_pool_options()
+                .max_connections(1)
+                .min_connections(0)
+                .connect_with(connect_options.clone())
+                .await
+                .with_context(|| {
+                    format!("failed to connect as postgres after cache test schema creation failed: {e:#}")
+                })?;
+
             create_cache_test_schema(&admin_pool, &schema_name).await?;
         }
 
-        let database = crate::cache::database::tests::connect_test_database(
-            connect_options.options([("search_path", format!("{schema_name},public"))]),
+        let database = connect_test_database_with_pool_options(
+            connect_options
+                .options([("search_path", format!("{schema_name},public"))])
+                .options(options.iter().copied()),
+            pool_options,
         )
         .await?;
 
@@ -2502,13 +2980,13 @@ mod tests {
         }
     }
 
-    struct TestSchema {
+    pub(crate) struct TestSchema {
         admin_pool: PgPool,
         name: String,
     }
 
     impl TestSchema {
-        async fn cleanup(self) -> anyhow::Result<()> {
+        pub(crate) async fn cleanup(self) -> anyhow::Result<()> {
             drop_cache_test_schema(&self.admin_pool, &self.name).await?;
             self.admin_pool.close().await;
             Ok(())
@@ -2526,6 +3004,7 @@ mod tests {
             format!("CREATE DOMAIN {schema}.U256 AS NUMERIC(78, 0)"),
             format!("CREATE DOMAIN {schema}.U160 AS NUMERIC(49, 0)"),
             format!("CREATE DOMAIN {schema}.U128 AS NUMERIC(39, 0)"),
+            format!("CREATE DOMAIN {schema}.I128 AS NUMERIC(39, 0)"),
             format!(
                 r#"
                 CREATE TABLE {schema}."chain" (
@@ -2803,7 +3282,9 @@ mod tests {
                     total_amount1_deposited NUMERIC,
                     total_amount0_collected NUMERIC,
                     total_amount1_collected NUMERIC,
-                    PRIMARY KEY (chain_id, pool_identifier, snapshot_block, snapshot_transaction_index, snapshot_log_index, owner, tick_lower, tick_upper)
+                    PRIMARY KEY (chain_id, pool_identifier, snapshot_block, snapshot_transaction_index, snapshot_log_index, owner, tick_lower, tick_upper),
+                    FOREIGN KEY (chain_id, pool_identifier, snapshot_block, snapshot_transaction_index, snapshot_log_index)
+                        REFERENCES {schema}.pool_snapshot(chain_id, pool_identifier, block, transaction_index, log_index) ON DELETE CASCADE
                 )
                 "#
             ),
@@ -2822,7 +3303,9 @@ mod tests {
                     fee_growth_outside_1 NUMERIC NOT NULL,
                     initialized BOOLEAN NOT NULL,
                     last_updated_block BIGINT NOT NULL,
-                    PRIMARY KEY (chain_id, pool_identifier, snapshot_block, snapshot_transaction_index, snapshot_log_index, tick_value)
+                    PRIMARY KEY (chain_id, pool_identifier, snapshot_block, snapshot_transaction_index, snapshot_log_index, tick_value),
+                    FOREIGN KEY (chain_id, pool_identifier, snapshot_block, snapshot_transaction_index, snapshot_log_index)
+                        REFERENCES {schema}.pool_snapshot(chain_id, pool_identifier, block, transaction_index, log_index) ON DELETE CASCADE
                 )
                 "#
             ),
@@ -2954,7 +3437,7 @@ mod tests {
 
     fn weth(chain: &SharedChain) -> Token {
         Token::new(
-            chain.clone(),
+            Arc::clone(chain),
             address!("0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
             "Wrapped Ether".to_string(),
             "WETH".to_string(),
@@ -2964,7 +3447,7 @@ mod tests {
 
     fn usdc(chain: &SharedChain) -> Token {
         Token::new(
-            chain.clone(),
+            Arc::clone(chain),
             address!("0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8"),
             "USD Coin".to_string(),
             "USDC".to_string(),

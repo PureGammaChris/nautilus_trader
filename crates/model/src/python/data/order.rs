@@ -34,12 +34,12 @@ use pyo3::{IntoPyObjectExt, prelude::*, pyclass::CompareOp, types::PyDict};
 use crate::{
     data::order::{BookOrder, OrderId},
     enums::OrderSide,
-    python::common::PY_MODULE_MODEL,
+    python::{common::PY_MODULE_MODEL, types::fixed::FloatArithmetic},
     types::{Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BookOrder {
     /// Represents an order in a book.
     #[new]
@@ -101,21 +101,24 @@ impl BookOrder {
 
     /// Returns the order exposure as an `f64`.
     #[pyo3(name = "exposure")]
-    fn py_exposure(&self) -> f64 {
-        self.exposure()
+    fn py_exposure(&self) -> PyResult<f64> {
+        self.price.check_float_precision()?;
+        self.size.check_float_precision()?;
+        Ok(self.exposure())
     }
 
     /// Returns the signed order size as `f64`, positive for buys, negative for sells.
     #[pyo3(name = "signed_size")]
-    fn py_signed_size(&self) -> f64 {
-        self.signed_size()
+    fn py_signed_size(&self) -> PyResult<f64> {
+        self.size.check_float_precision()?;
+        Ok(self.signed_size())
     }
 
     /// Constructs a `BookOrder` from its dictionary representation.
     ///
     /// # Errors
     ///
-    /// Returns a `PyErr` if deserialization from the Python dict fails.
+    /// Returns an error if deserialization from the Python dict fails.
     #[staticmethod]
     #[pyo3(name = "from_dict")]
     pub fn py_from_dict(py: Python<'_>, values: Py<PyDict>) -> PyResult<Self> {
@@ -126,7 +129,7 @@ impl BookOrder {
     ///
     /// # Errors
     ///
-    /// Returns a `PyErr` if serialization into a Python dict fails.
+    /// Returns an error if serialization into a Python dict fails.
     #[pyo3(name = "to_dict")]
     pub fn py_to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         to_dict_pyo3(py, self)
@@ -155,17 +158,20 @@ impl BookOrder {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl BookOrder {
     #[staticmethod]
     #[pyo3(name = "from_json")]
-    fn py_from_json(data: &[u8]) -> PyResult<Self> {
+    fn py_from_json(#[gen_stub(override_type(type_repr = "bytes"))] data: &[u8]) -> PyResult<Self> {
         Self::from_json_bytes(data).map_err(to_pyvalue_err)
     }
 
     #[staticmethod]
     #[pyo3(name = "from_msgpack")]
-    fn py_from_msgpack(data: &[u8]) -> PyResult<Self> {
+    fn py_from_msgpack(
+        #[gen_stub(override_type(type_repr = "bytes"))] data: &[u8],
+    ) -> PyResult<Self> {
         Self::from_msgpack_bytes(data).map_err(to_pyvalue_err)
     }
 }

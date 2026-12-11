@@ -25,7 +25,7 @@ use nautilus_model::{
     orders::{Order, OrderAny},
     types::{Money, Price, Quantity},
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::http::models::FeeSchedule;
 
@@ -34,7 +34,7 @@ use crate::http::models::FeeSchedule;
 /// Taker fills pay the market's fee-equivalent amount. Maker fills receive a
 /// per-fill approximation of the daily maker rebate by applying the market's
 /// configured rebate rate to that fee-equivalent amount.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")
@@ -44,7 +44,6 @@ use crate::http::models::FeeSchedule;
     pyo3::pyclass(
         module = "nautilus_trader.adapters.polymarket",
         extends = PyFeeModel,
-        skip_from_py_object
     )
 )]
 pub struct PolymarketFeeModel;
@@ -93,12 +92,15 @@ impl FeeModel for PolymarketFeeModel {
             .and_then(|value| value.checked_mul(fill_price))
             .and_then(|value| value.checked_mul(Decimal::ONE - fill_price))
             .context("commission calculation overflow")?;
+
         let commission = match liquidity_side {
             LiquiditySide::Maker => -fee_equivalent
                 .checked_mul(schedule.rebate_rate)
                 .context("commission calculation overflow")?
                 .round_dp(5),
-            LiquiditySide::Taker => fee_equivalent.round_dp(5),
+            LiquiditySide::Taker => {
+                fee_equivalent.round_dp_with_strategy(5, RoundingStrategy::ToZero)
+            }
             LiquiditySide::NoLiquiditySide => unreachable!(),
         };
 
@@ -125,6 +127,7 @@ fn validate_schedule(schedule: &FeeSchedule) -> anyhow::Result<()> {
     if !schedule.taker_only {
         anyhow::bail!("PolymarketFeeModel requires a taker-only fee schedule");
     }
+
     Ok(())
 }
 
@@ -165,9 +168,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(commission.as_decimal(), dec!(925925917592.59259));
+
         let InstrumentAny::BinaryOption(binary) = &instrument else {
             unreachable!()
         };
+
         let restored: FeeSchedule = serde_json::from_value(
             binary
                 .info
@@ -230,8 +235,11 @@ mod tests {
 
     #[rstest]
     #[case("0.01", dec!(0.00000))]
-    #[case("0.02", dec!(0.00001))]
-    fn test_taker_fee_rounds_to_five_decimal_places(
+    #[case("0.02", dec!(0.00000))]
+    #[case("0.03", dec!(0.00001))]
+    #[case("0.04", dec!(0.00001))]
+    #[case("2.00", dec!(0.00099))]
+    fn test_taker_fee_floors_to_five_decimal_places(
         #[case] fill_quantity: &str,
         #[case] expected: Decimal,
     ) {
@@ -248,6 +256,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(commission.as_decimal(), expected);
+        assert_eq!(commission.currency, instrument.quote_currency());
     }
 
     #[rstest]
@@ -396,6 +405,7 @@ mod tests {
             taker_only,
             rebate_rate,
         };
+
         let instrument = instrument_with_schedule(Some(schedule));
         let order = fill_order(&instrument, LiquiditySide::Taker);
 

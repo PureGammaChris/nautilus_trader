@@ -32,8 +32,8 @@
 //! `UnixNanos` can be created from and serialized to various formats:
 //!
 //! - Integer values are interpreted as nanoseconds since the UNIX epoch.
-//! - Floating-point values are interpreted as seconds since the UNIX epoch (converted to nanoseconds
-//!   using truncation, not rounding, for consistency with [`secs_to_nanos`](crate::datetime::secs_to_nanos)).
+//! - Floating-point values are interpreted as seconds since the UNIX epoch (rounded to the nearest
+//!   nanosecond, for consistency with [`secs_to_nanos`](crate::datetime::secs_to_nanos)).
 //! - String values may be:
 //!   - A numeric string (interpreted as nanoseconds).
 //!   - A floating-point string (interpreted as seconds, converted to nanoseconds).
@@ -70,13 +70,13 @@ use crate::datetime::{
 /// Represents an unsigned duration in nanoseconds.
 #[repr(transparent)]
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[serde(transparent)]
 pub struct DurationNanos(u64);
 
 /// Error returned when a duration cannot be represented as nanoseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[error("duration {value} {unit} exceeds the nanosecond range")]
 pub struct DurationNanosOutOfRangeError {
     value: u64,
@@ -524,7 +524,6 @@ impl UnixNanos {
     pub fn to_rfc3339(&self) -> String {
         let datetime = self.to_datetime_utc();
         let display = datetime.display_with_offset(Offset::UTC);
-
         match datetime.subsec_nanosecond() {
             0 => format!("{display:.0}"),
             nanos if nanos % 1_000_000 == 0 => format!("{display:.3}"),
@@ -567,6 +566,12 @@ impl UnixNanos {
 
     fn parse_string(s: &str) -> Result<Self, String> {
         // Try parsing as an integer (nanoseconds)
+        if (16..=19).contains(&s.len())
+            && let Some(value) = parse_ascii_digits(s.as_bytes())
+        {
+            return Ok(Self(value));
+        }
+
         if let Ok(int_value) = s.parse::<u64>() {
             return Ok(Self(int_value));
         }
@@ -642,8 +647,8 @@ impl UnixNanos {
     }
 }
 
-// Converts non-negative float seconds to nanoseconds, truncating (not rounding)
-// sub-nanosecond precision for consistency with `datetime::secs_to_nanos`.
+// Converts non-negative float seconds to nanoseconds, rounding to the nearest
+// nanosecond for consistency with `datetime::secs_to_nanos`.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -660,14 +665,13 @@ fn f64_seconds_to_nanos(value: f64) -> Result<u64, String> {
 
     // Convert seconds to nanoseconds while checking for overflow.
     // We perform the multiplication in `f64`, then validate the
-    // result fits inside `u64` *before* truncating / casting.
+    // result fits inside `u64` *before* rounding / casting.
     let nanos_f64 = value * 1_000_000_000.0;
-
     if nanos_f64 >= U64_UPPER_BOUND_F64 {
         return Err(format!("Unix timestamp {value} seconds is out of range"));
     }
 
-    Ok(nanos_f64.trunc() as u64)
+    Ok(nanos_f64.round() as u64)
 }
 
 impl From<DurationNanos> for Duration {
@@ -875,9 +879,9 @@ impl From<UnixNanos> for u64 {
 ///
 /// # Panics
 ///
-/// This implementation will panic if the string cannot be parsed into a valid [`UnixNanos`].
-/// This is intentional fail-fast behavior where invalid timestamps indicate a critical
-/// logic error that should halt execution rather than silently propagate incorrect data.
+/// Panics if the string cannot be parsed into a valid [`UnixNanos`]. This is intentional fail-fast
+/// behavior where invalid timestamps indicate a critical logic error that should halt execution
+/// rather than silently propagate incorrect data.
 ///
 /// For error handling without panicking, use [`str::parse::<UnixNanos>()`] which returns
 /// a [`Result`].
@@ -893,9 +897,9 @@ impl From<&str> for UnixNanos {
 ///
 /// # Panics
 ///
-/// This implementation will panic if the string cannot be parsed into a valid [`UnixNanos`].
-/// This is intentional fail-fast behavior where invalid timestamps indicate a critical
-/// logic error that should halt execution rather than silently propagate incorrect data.
+/// Panics if the string cannot be parsed into a valid [`UnixNanos`]. This is intentional fail-fast
+/// behavior where invalid timestamps indicate a critical logic error that should halt execution
+/// rather than silently propagate incorrect data.
 ///
 /// For error handling without panicking, use [`str::parse::<UnixNanos>()`] which returns
 /// a [`Result`].
@@ -957,8 +961,8 @@ impl Sub for UnixNanos {
 ///
 /// # Panics
 ///
-/// Panics on overflow. Use [`UnixNanos::checked_add`] or [`UnixNanos::saturating_add`] for
-/// explicit overflow handling.
+/// Panics if the operation overflows. Use [`UnixNanos::checked_add`] or
+/// [`UnixNanos::saturating_add`] for explicit overflow handling.
 impl Add<DurationNanos> for UnixNanos {
     type Output = Self;
 
@@ -972,8 +976,8 @@ impl Add<DurationNanos> for UnixNanos {
 ///
 /// # Panics
 ///
-/// Panics on underflow. Use [`UnixNanos::checked_sub`] or [`UnixNanos::saturating_sub`] for
-/// explicit underflow handling.
+/// Panics if the operation underflows. Use [`UnixNanos::checked_sub`] or
+/// [`UnixNanos::saturating_sub`] for explicit underflow handling.
 impl Sub<DurationNanos> for UnixNanos {
     type Output = Self;
 
@@ -987,7 +991,8 @@ impl Sub<DurationNanos> for UnixNanos {
 ///
 /// # Panics
 ///
-/// Panics on overflow. This is intentional fail-fast behavior for timestamp arithmetic.
+/// Panics if the operation overflows. This is intentional fail-fast behavior for timestamp
+/// arithmetic.
 impl AddAssign<DurationNanos> for UnixNanos {
     fn add_assign(&mut self, rhs: DurationNanos) {
         *self = *self + rhs;
@@ -998,7 +1003,8 @@ impl AddAssign<DurationNanos> for UnixNanos {
 ///
 /// # Panics
 ///
-/// Panics on underflow. This is intentional fail-fast behavior for timestamp arithmetic.
+/// Panics if the operation underflows. This is intentional fail-fast behavior for timestamp
+/// arithmetic.
 impl SubAssign<DurationNanos> for UnixNanos {
     fn sub_assign(&mut self, rhs: DurationNanos) {
         *self = *self - rhs;
@@ -1024,7 +1030,7 @@ impl<'de> Deserialize<'de> for UnixNanos {
     {
         struct UnixNanosVisitor;
 
-        impl Visitor<'_> for UnixNanosVisitor {
+        impl<'de> Visitor<'de> for UnixNanosVisitor {
             type Value = UnixNanos;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -1056,6 +1062,22 @@ impl<'de> Deserialize<'de> for UnixNanos {
                     .map_err(E::custom)
             }
 
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let number =
+                    serde_json::Number::deserialize(de::value::MapAccessDeserializer::new(map))?;
+
+                if let Some(value) = number.as_u64() {
+                    self.visit_u64(value)
+                } else if let Some(value) = number.as_i64() {
+                    self.visit_i64(value)
+                } else {
+                    let value = number
+                        .as_f64()
+                        .ok_or_else(|| de::Error::custom("Unix timestamp is outside f64 bounds"))?;
+                    self.visit_f64(value)
+                }
+            }
+
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
             where
                 E: de::Error,
@@ -1068,9 +1090,50 @@ impl<'de> Deserialize<'de> for UnixNanos {
     }
 }
 
+// Callers bound the length to at most 19 bytes; ASCII digit validation bounds the value to 10^19 - 1.
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u64> {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const DIGIT_MASK: u64 = 0x00ff_00ff_00ff_00ff;
+    const PAIR_MASK: u64 = 0x0000_ffff_0000_ffff;
+    debug_assert!(
+        bytes.len() <= 19,
+        "Invariant: digit inputs have at most 19 bytes"
+    );
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let mut value = 0;
+
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let ascii = word & !HIGH_BITS;
+        // Each subtraction stays within its byte lane, so bit 7 selects exactly '0'..='9'.
+        let lower = (ascii | HIGH_BITS) - 0x3030_3030_3030_3030;
+        let upper = 0xb9b9_b9b9_b9b9_b9b9 - ascii;
+        if word & HIGH_BITS != 0 || lower & upper & HIGH_BITS != HIGH_BITS {
+            return None;
+        }
+
+        let digits = word ^ 0x3030_3030_3030_3030;
+        let pairs = (digits & DIGIT_MASK) * 10 + ((digits >> 8) & DIGIT_MASK);
+        let quads = (pairs & PAIR_MASK) * 100 + ((pairs >> 16) & PAIR_MASK);
+        let eight = (quads & 0xffff_ffff) * 10_000 + (quads >> 32);
+        value = value * 100_000_000 + eight;
+    }
+
+    for &digit in tail {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+
+        value = value * 10 + u64::from(digit - b'0');
+    }
+
+    Some(value)
+}
+
 #[cfg(test)]
 mod tests {
     use jiff::SignedDuration;
+    use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
@@ -1078,6 +1141,23 @@ mod tests {
 
     fn timestamp(value: &str) -> Timestamp {
         value.parse().unwrap()
+    }
+
+    #[rstest]
+    fn test_digit_parser_validates_every_byte_position() {
+        for len in 1..=19 {
+            for position in 0..len {
+                for byte in 0..=u8::MAX {
+                    let mut input = vec![b'1'; len];
+                    input[position] = byte;
+                    let expected = std::str::from_utf8(&input)
+                        .ok()
+                        .filter(|text| text.bytes().all(|digit| digit.is_ascii_digit()))
+                        .and_then(|text| text.parse::<u64>().ok());
+                    assert_eq!(parse_ascii_digits(&input), expected);
+                }
+            }
+        }
     }
 
     #[rstest]
@@ -1250,6 +1330,19 @@ mod tests {
     }
 
     #[rstest]
+    fn test_duration_nanos_assign_operators() {
+        let mut value = DurationNanos::new(100);
+        value += DurationNanos::new(23);
+        assert_eq!(value, DurationNanos::new(123));
+        value -= DurationNanos::new(23);
+        assert_eq!(value, DurationNanos::new(100));
+        value *= 3;
+        assert_eq!(value, DurationNanos::new(300));
+        value /= 4;
+        assert_eq!(value, DurationNanos::new(75));
+    }
+
+    #[rstest]
     #[should_panic(expected = "DurationNanos overflow in addition")]
     fn test_duration_nanos_addition_panics_on_overflow() {
         let _ = DurationNanos::MAX + DurationNanos::new(1);
@@ -1271,6 +1364,42 @@ mod tests {
     #[should_panic(expected = "DurationNanos division by zero")]
     fn test_duration_nanos_division_panics_on_zero() {
         let _ = DurationNanos::new(1) / 0;
+    }
+
+    #[rstest]
+    #[should_panic(expected = "DurationNanos overflow in from_micros")]
+    fn test_duration_nanos_from_micros_panics_on_overflow() {
+        let _ = DurationNanos::from_micros(u64::MAX);
+    }
+
+    #[rstest]
+    #[should_panic(expected = "DurationNanos overflow in from_millis")]
+    fn test_duration_nanos_from_millis_panics_on_overflow() {
+        let _ = DurationNanos::from_millis(u64::MAX);
+    }
+
+    #[rstest]
+    #[should_panic(expected = "DurationNanos overflow in from_secs")]
+    fn test_duration_nanos_from_secs_panics_on_overflow() {
+        let _ = DurationNanos::from_secs(u64::MAX);
+    }
+
+    #[rstest]
+    #[should_panic(expected = "DurationNanos overflow in from_mins")]
+    fn test_duration_nanos_from_mins_panics_on_overflow() {
+        let _ = DurationNanos::from_mins(u64::MAX);
+    }
+
+    #[rstest]
+    #[should_panic(expected = "DurationNanos overflow in from_hours")]
+    fn test_duration_nanos_from_hours_panics_on_overflow() {
+        let _ = DurationNanos::from_hours(u64::MAX);
+    }
+
+    #[rstest]
+    #[should_panic(expected = "DurationNanos overflow in from_days")]
+    fn test_duration_nanos_from_days_panics_on_overflow() {
+        let _ = DurationNanos::from_days(u64::MAX);
     }
 
     #[rstest]
@@ -1373,6 +1502,32 @@ mod tests {
     }
 
     #[rstest]
+    fn test_from_borrowed_str_and_string() {
+        assert_eq!(UnixNanos::from("123").as_u64(), 123);
+        assert_eq!(UnixNanos::from("123".to_string()).as_u64(), 123);
+    }
+
+    #[rstest]
+    #[should_panic(expected = "Failed to parse string")]
+    fn test_from_borrowed_str_panics_on_invalid() {
+        let _ = UnixNanos::from("abc");
+    }
+
+    #[rstest]
+    #[should_panic(expected = "Failed to parse string")]
+    fn test_from_string_trait_panics_on_invalid() {
+        let _ = UnixNanos::from("abc".to_string());
+    }
+
+    #[rstest]
+    fn test_into_timestamp() {
+        let nanos = UnixNanos::from(1_000_000_000);
+        let datetime = Timestamp::from(nanos);
+        assert_eq!(datetime, timestamp("1970-01-01T00:00:01Z"));
+        assert_eq!(UnixNanos::from(datetime), nanos);
+    }
+
+    #[rstest]
     fn test_try_from_datetime_valid() {
         let datetime = Timestamp::from_second(1_000_000_000).unwrap();
         let nanos = UnixNanos::from(datetime);
@@ -1419,6 +1574,15 @@ mod tests {
         assert_eq!(nanos.partial_cmp(&200), Some(Ordering::Less));
         assert_eq!(nanos.partial_cmp(&50), Some(Ordering::Greater));
         assert_eq!(nanos.partial_cmp(&None), Some(Ordering::Greater));
+    }
+
+    #[rstest]
+    fn test_u64_comparison_and_deref() {
+        let nanos = UnixNanos::from(100);
+        assert_eq!(100_u64, nanos);
+        assert_eq!(99_u64.partial_cmp(&nanos), Some(Ordering::Less));
+        assert_eq!(nanos.partial_cmp(&Some(100_u64)), Some(Ordering::Equal));
+        assert_eq!(*nanos, 100_u64);
     }
 
     #[rstest]
@@ -1683,6 +1847,34 @@ mod tests {
     }
 
     #[rstest]
+    #[case("42", Some(42))]
+    #[case("42.0", Some(42_000_000_000))]
+    #[case("1e-3", Some(1_000_000))]
+    #[case("0.9999999999", Some(1_000_000_000))]
+    #[case("1.4e-9", Some(1))]
+    #[case("18446744073709551615", Some(u64::MAX))]
+    #[case("-1", None)]
+    #[case("-0.5", None)]
+    #[case("1e30", None)]
+    #[case("1e400", None)]
+    fn test_deserialize_numeric_routes(#[case] token: &str, #[case] expected: Option<u64>) {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind")]
+        enum Tagged {
+            Time { value: UnixNanos },
+        }
+        let direct = serde_json::from_str::<UnixNanos>(token);
+        let buffered = serde_json::from_str::<serde_json::Value>(token)
+            .and_then(serde_json::from_value::<UnixNanos>);
+        let tagged = serde_json::from_str(&format!(r#"{{"kind":"Time","value":{token}}}"#))
+            .map(|Tagged::Time { value }| value);
+
+        assert_eq!(direct.ok().map(|value| value.as_u64()), expected);
+        assert_eq!(buffered.ok().map(|value| value.as_u64()), expected);
+        assert_eq!(tagged.ok().map(|value| value.as_u64()), expected);
+    }
+
+    #[rstest]
     fn test_deserialize_u64() {
         let json = "123456789";
         let deserialized: UnixNanos = serde_json::from_str(json).unwrap();
@@ -1711,11 +1903,11 @@ mod tests {
     }
 
     #[rstest]
-    fn test_deserialize_float_uses_truncation() {
-        // Truncation (not rounding) for consistency with secs_to_nanos() etc
+    fn test_deserialize_float_rounds_to_nearest() {
+        // Rounds to nearest for consistency with secs_to_nanos() etc
         let json = "0.9999999999";
         let deserialized: UnixNanos = serde_json::from_str(json).unwrap();
-        assert_eq!(deserialized.as_u64(), 999_999_999); // Truncated, not rounded to 1B
+        assert_eq!(deserialized.as_u64(), 1_000_000_000);
     }
 
     #[rstest]
@@ -1801,6 +1993,7 @@ mod tests {
         let deserializer = serde::de::value::F64Deserializer::<serde::de::value::Error>::new(
             18_446_744_073.709_553,
         );
+
         let err = UnixNanos::deserialize(deserializer).unwrap_err();
         assert!(err.to_string().contains("out of range"));
     }
@@ -1845,24 +2038,22 @@ mod tests {
         let _ = nanos.as_i64();
     }
 
-    use proptest::prelude::*;
-
     fn unix_nanos_strategy() -> impl Strategy<Value = UnixNanos> {
         prop_oneof![
             // Small values
-            0u64..1_000_000u64,
+            0_u64..1_000_000_u64,
             // Medium values (microseconds range)
-            1_000_000u64..1_000_000_000_000u64,
+            1_000_000_u64..1_000_000_000_000_u64,
             // Large values (nanoseconds since 1970)
-            1_000_000_000_000u64..=i64::MAX.cast_unsigned(),
+            1_000_000_000_000_u64..=i64::MAX.cast_unsigned(),
             // Values above i64::MAX (sentinel range, GTC/infinity)
             (i64::MAX.cast_unsigned() + 1)..=u64::MAX,
             // Edge cases
-            Just(0u64),
-            Just(1u64),
-            Just(1_000_000_000u64),               // 1 second in nanos
-            Just(1_000_000_000_000u64),           // ~2001 timestamp
-            Just(1_700_000_000_000_000_000u64),   // ~2023 timestamp
+            Just(0_u64),
+            Just(1_u64),
+            Just(1_000_000_000_u64),              // 1 second in nanos
+            Just(1_000_000_000_000_u64),          // ~2001 timestamp
+            Just(1_700_000_000_000_000_000_u64),  // ~2023 timestamp
             Just((i64::MAX / 2).cast_unsigned()), // Safe for doubling
             Just(i64::MAX.cast_unsigned()),       // i64 boundary
             Just(u64::MAX),                       // Sentinel / max value
@@ -2178,6 +2369,7 @@ mod tests {
     #[case::valid(1_700_000_000_123, Some(1_700_000_000_123_000_000))]
     #[case::negative(-1, None)]
     #[case::overflow(i64::MAX, None)]
+    #[case::zero(0, Some(0))]
     fn test_from_millis_checked(#[case] millis: i64, #[case] expected: Option<u64>) {
         assert_eq!(
             UnixNanos::from_millis_checked(millis).map(|value| value.as_u64()),
@@ -2262,6 +2454,7 @@ mod tests {
     #[case::valid(1_700_000_000_123_456, Some(1_700_000_000_123_456_000))]
     #[case::negative(-1, None)]
     #[case::overflow(i64::MAX, None)]
+    #[case::zero(0, Some(0))]
     fn test_from_micros_checked(#[case] micros: i64, #[case] expected: Option<u64>) {
         assert_eq!(
             UnixNanos::from_micros_checked(micros).map(|value| value.as_u64()),
@@ -2317,5 +2510,54 @@ mod tests {
     #[should_panic(expected = "UnixNanos overflow in from_micros")]
     fn test_from_micros_overflow_panics() {
         let _ = UnixNanos::from_micros(u64::MAX / 1_000 + 1);
+    }
+
+    #[rstest]
+    #[case("0000000000000000")]
+    #[case("1234567890123456")]
+    #[case("01234567890123456")]
+    #[case("12345678901234567")]
+    #[case("012345678901234567")]
+    #[case("123456789012345678")]
+    #[case("1234567890123456789")]
+    #[case("9876543210987654321")]
+    #[case("9999999999999999999")]
+    fn test_long_numeric_timestamp_matches_integer_parser(#[case] input: &str) {
+        assert_eq!(
+            input.parse::<UnixNanos>().unwrap().as_u64(),
+            input.parse::<u64>().unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case("1.500000000000000", 1_500_000_000)]
+    #[case("00000000000015e-1", 1_500_000_000)]
+    #[case("+000000000000123", 123)]
+    #[case("18446744073709551615", u64::MAX)]
+    #[case("1970-1-2", 86_400_000_000_000)]
+    #[case("1970-01-01t00:00:01Z", 1_000_000_000)]
+    fn test_timestamp_parser_preserves_fallback_routes(#[case] input: &str, #[case] expected: u64) {
+        assert_eq!(input.parse::<UnixNanos>().unwrap().as_u64(), expected);
+    }
+
+    #[rstest]
+    #[case("18446744073709551616", "Unix timestamp is out of range")]
+    #[case(
+        "1970-01-01T00:00:00Z[UTC]",
+        "Invalid format: 1970-01-01T00:00:00Z[UTC]"
+    )]
+    #[case("123456789012345x", "Invalid format: 123456789012345x")]
+    fn test_timestamp_parser_preserves_errors(#[case] input: &str, #[case] expected: &str) {
+        assert_eq!(
+            input.parse::<UnixNanos>().unwrap_err().to_string(),
+            expected
+        );
+    }
+
+    proptest! {
+        #[rstest]
+        fn prop_long_timestamp_digits_match_integer_parser(input in "[0-9]{16,19}") {
+            prop_assert_eq!(input.parse::<UnixNanos>().unwrap().as_u64(), input.parse::<u64>().unwrap());
+        }
     }
 }

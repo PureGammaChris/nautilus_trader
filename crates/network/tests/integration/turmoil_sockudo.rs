@@ -37,11 +37,11 @@ use crate::common::turmoil::{seeded_builder, stressed_builder};
 
 const POLL_ITERS: u32 = 200;
 const POLL_STEP: Duration = Duration::from_millis(10);
-const BASIC_CONNECT_SEED: u64 = 0x50C0_D001;
-const RECONNECTION_SEED: u64 = 0x50C0_D002;
-const NETWORK_PARTITION_SEED: u64 = 0x50C0_D003;
-const PROXY_REJECTION_SEED: u64 = 0x50C0_D004;
-const WSS_REJECTION_SEED: u64 = 0x50C0_D005;
+const BASIC_CONNECT_SEED: u64 = 0x50c0_d001;
+const RECONNECTION_SEED: u64 = 0x50c0_d002;
+const NETWORK_PARTITION_SEED: u64 = 0x50c0_d003;
+const PROXY_REJECTION_SEED: u64 = 0x50c0_d004;
+const WSS_REJECTION_SEED: u64 = 0x50c0_d005;
 
 async fn recv_text(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Message>, expected: &str) -> bool {
     for _ in 0..POLL_ITERS {
@@ -50,8 +50,10 @@ async fn recv_text(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Message>, expec
                 return true;
             }
         }
+
         tokio::time::sleep(POLL_STEP).await;
     }
+
     false
 }
 
@@ -66,8 +68,10 @@ async fn recv_application_text(
                 return Some(text.to_string());
             }
         }
+
         tokio::time::sleep(POLL_STEP).await;
     }
+
     None
 }
 
@@ -79,8 +83,10 @@ where
         if condition() {
             return true;
         }
+
         tokio::time::sleep(POLL_STEP).await;
     }
+
     false
 }
 
@@ -99,17 +105,18 @@ fn websocket_config() -> WebSocketConfig {
         reconnect_max_attempts: None,
         heartbeat_timeout_secs: None,
         idle_timeout_ms: None,
+        writer_capacity: None,
         backend: TransportBackend::Sockudo,
         proxy_url: None,
+        max_message_size_bytes: None,
+        max_frame_size_bytes: None,
     }
 }
 
 async fn ws_echo_server() -> Result<(), Box<dyn std::error::Error>> {
     let listener = net::TcpListener::bind("0.0.0.0:8080").await?;
-
     loop {
         let (stream, _) = listener.accept().await?;
-
         tokio::spawn(async move {
             if let Ok(mut ws_stream) = accept_async(stream).await {
                 while let Some(msg) = ws_stream.next().await {
@@ -119,6 +126,7 @@ async fn ws_echo_server() -> Result<(), Box<dyn std::error::Error>> {
                                 let _ = ws_stream.close(None).await;
                                 break;
                             }
+
                             let _ = ws_stream.send(Message::Text(text)).await;
                         }
                         Ok(Message::Binary(data)) => {
@@ -142,10 +150,8 @@ async fn ws_echo_server() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn ws_echo_once_then_drop_server() -> Result<(), Box<dyn std::error::Error>> {
     let listener = net::TcpListener::bind("0.0.0.0:8080").await?;
-
     loop {
         let (stream, _) = listener.accept().await?;
-
         tokio::spawn(async move {
             if let Ok(mut ws_stream) = accept_async(stream).await
                 && let Some(Ok(msg)) = ws_stream.next().await
@@ -208,9 +214,9 @@ fn test_turmoil_real_sockudo_basic_connect(websocket_config: WebSocketConfig) {
 }
 
 #[rstest]
-#[case::seed_a(0x50C0_D101)]
-#[case::seed_b(0x50C0_D102)]
-#[case::seed_c(0x50C0_D103)]
+#[case::seed_a(0x50c0_d101)]
+#[case::seed_b(0x50c0_d102)]
+#[case::seed_c(0x50c0_d103)]
 fn test_turmoil_sockudo_repeated_drops_preserve_message_order(
     mut websocket_config: WebSocketConfig,
     #[case] seed: u64,

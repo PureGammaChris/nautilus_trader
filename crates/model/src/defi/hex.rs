@@ -26,7 +26,7 @@ use serde::{Deserialize, Deserializer};
 ///
 /// # Errors
 ///
-/// Returns a `std::num::ParseIntError` if:
+/// Returns an error if:
 /// - The input string contains non-hexadecimal characters.
 /// - The hexadecimal value is too large to fit in a u64.
 /// - The hex string is longer than 16 characters (excluding 0x prefix).
@@ -72,8 +72,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns a [`serde::de::Error`] if the provided string is not valid hexadecimal or if the value
-/// is larger than the `u64` range.
+/// Returns an error if the provided string is not valid hexadecimal or if the value is larger than
+/// the `u64` range.
 pub fn deserialize_opt_hex_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: Deserializer<'de>,
@@ -81,7 +81,6 @@ where
     // We first deserialize the value into an `Option<String>` so that missing / null JSON keys
     // gracefully map to `None`.
     let opt = Option::<String>::deserialize(deserializer)?;
-
     match opt {
         None => Ok(None),
         Some(hex_string) => from_str_hex_to_u64(hex_string.as_str())
@@ -95,13 +94,12 @@ where
 ///
 /// # Errors
 ///
-/// Returns a [`serde::de::Error`] if the string is not valid hex or cannot be parsed into `U256`.
+/// Returns an error if the string is not valid hex or cannot be parsed into `U256`.
 pub fn deserialize_opt_hex_u256<'de, D>(deserializer: D) -> Result<Option<U256>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let opt = Option::<String>::deserialize(deserializer)?;
-
     match opt {
         None => Ok(None),
         Some(hex_string) => {
@@ -189,7 +187,7 @@ mod tests {
     fn test_deserialize_opt_hex_u256_present() {
         let json = "\"0x1a\"";
         let value: Option<U256> = serde_json::from_str(json).unwrap();
-        assert_eq!(value, Some(U256::from(26u8)));
+        assert_eq!(value, Some(U256::from(26_u8)));
     }
 
     #[rstest]

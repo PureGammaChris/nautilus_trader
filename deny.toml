@@ -15,41 +15,14 @@ feature-depth = 1
 # Security Advisories
 # =============================================================================
 [advisories]
+unmaintained = "workspace"
 unused-ignored-advisory = "deny"
 # Ignored advisories (use sparingly - document the reason)
 ignore = [
-  # paste unmaintained, transitive via alloy
-  # TODO: Monitor https://github.com/alloy-rs/alloy for migration to pastey or alternative
-  { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, transitive via alloy" },
-
-  # unic-* unmaintained, transitive via pyo3-stub-gen -> rustpython-parser (dev tool only).
-  # TODO: Monitor https://github.com/Jij-Inc/pyo3-stub-gen for migration away from rustpython-parser
-  { id = "RUSTSEC-2025-0075", reason = "unic-char-range unmaintained, transitive via pyo3-stub-gen (dev tool only)" },
-  { id = "RUSTSEC-2025-0080", reason = "unic-common unmaintained, transitive via pyo3-stub-gen (dev tool only)" },
-  { id = "RUSTSEC-2025-0081", reason = "unic-char-property unmaintained, transitive via pyo3-stub-gen (dev tool only)" },
-  { id = "RUSTSEC-2025-0090", reason = "unic-emoji-char unmaintained, transitive via pyo3-stub-gen (dev tool only)" },
-  { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version unmaintained, transitive via pyo3-stub-gen (dev tool only)" },
-  { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident unmaintained, transitive via pyo3-stub-gen (dev tool only)" },
-
-  # bincode 1.3.3 unmaintained, transitive via madsim and hypersync-client. Not a vulnerability.
-  # TODO: Monitor madsim and hypersync-client upstreams for migration
-  { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained, transitive via madsim and hypersync-client (not a vulnerability)" },
-
-  # capnp unsound APIs in constant::Reader and StructSchema, transitive via hypersync-client.
-  # Generated code supplies static schema metadata; no remote schema input path is known.
-  { id = "RUSTSEC-2025-0143", reason = "capnp unsound APIs, transitive via hypersync-client, awaiting upstream fix" },
-
-  # quick-xml duplicate-attribute check DoS, transitive via object_store 0.13.2.
-  # object_store 0.14 is fixed, but the current DataFusion release requires object_store 0.13.
-  { id = "RUSTSEC-2026-0194", reason = "quick-xml DoS via DataFusion-aligned object_store 0.13.2" },
-
-  # quick-xml NsReader namespace-allocation DoS, transitive via object_store 0.13.2.
-  # object_store 0.14 is fixed, but the current DataFusion release requires object_store 0.13.
-  { id = "RUSTSEC-2026-0195", reason = "quick-xml NsReader DoS via DataFusion-aligned object_store 0.13.2" },
-
-  # NOTE: lockfile scanners also flag RUSTSEC-2024-0388 (derivative), which cargo-deny
-  # does not surface. Its scanner-specific ignores are in .cargo/audit.toml and
-  # osv-scanner.toml.
+  # crypto-bigint timing leaks affect secret arithmetic in transaction signing.
+  # Alloy and cosmrs require k256 0.13 -> elliptic-curve 0.13 -> crypto-bigint 0.5.
+  # Accept this risk until upstream permits crypto-bigint >=0.7.6 or backports the fix.
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint timing leaks in signing, accepted pending an upstream-compatible fix" },
 ]
 
 # =============================================================================
@@ -66,11 +39,9 @@ allow = [
   "BSD-3-Clause",
   "BSL-1.0",
   "ISC",
-  "MPL-2.0",
   "CC0-1.0",
   "CDLA-Permissive-2.0",
   "Zlib",
-  "Unicode-DFS-2016",
   "Unicode-3.0",
   "0BSD",
   "LGPL-3.0-only",
@@ -88,7 +59,7 @@ confidence-threshold = 0.8
 name = "implied-vol"
 version = "*"
 expression = "MIT"
-license-files = [{ path = "LICENSE", hash = 0xb0803f0e }]
+license-files = [{ path = "LICENSE", hash = 0x526ab6d5 }]
 
 # dydx-proto uses "LicenseRef-dYdX-Custom" but is effectively MIT licensed.
 # The dYdX custom license is a permissive license compatible with MIT terms.
@@ -128,100 +99,91 @@ external-default-features = "allow"
 allow = []
 
 # Explicitly denied crates
-deny = []
+deny = [{ crate = "ring", use-instead = "aws-lc-rs" }]
 
 # Skip certain crates during duplicate detection.
 # These are transitive duplicates from upstream crates outside our control.
-# Last reviewed: 2026-09-10
+# Each entry covers only the older versions, so a new duplicate still fails.
+# Last reviewed: 2026-09-29
 skip = [
   # Crypto ecosystem - version-locked together, pulled by various blockchain crates
-  { crate = "block-buffer" },
-  { crate = "const-oid" },
-  { crate = "crypto-common" },
-  { crate = "digest" },
-  { crate = "hmac" },
-  { crate = "md-5" },
-  { crate = "sha1" },
-  { crate = "sha2" },
+  { crate = "block-buffer:<0.12" },
+  { crate = "const-oid:<0.10" },
+  { crate = "crypto-common:<0.2" },
+  { crate = "digest:<0.11" },
+  { crate = "hmac:<0.13" },
+  { crate = "sha2:<0.11" },
 
   # RNG ecosystem - version-locked together, pulled by crypto and blockchain crates
-  { crate = "getrandom" },
-  { crate = "r-efi" },
-  { crate = "rand" },
-  { crate = "rand_chacha" },
-  { crate = "rand_core" },
+  { crate = "getrandom:<0.4" },
+  { crate = "r-efi:<6" },
+  { crate = "rand:<0.10" },
+  { crate = "rand_chacha:<0.9" },
+  { crate = "rand_core:<0.10" },
+
+  # Tokio and DataFusion still require the parking_lot 0.12 dependency family
+  { crate = "lock_api:<0.5" },
+  { crate = "parking_lot:<0.13" },
+  { crate = "parking_lot_core:<0.10" },
+  { crate = "redox_syscall:<0.9" },
 
   # Proc-macro support crates - transitive via derive macros in various crates
-  { crate = "darling" },
-  { crate = "darling_core" },
-  { crate = "darling_macro" },
-  { crate = "derive_more" },
-  { crate = "derive_more-impl" },
+  { crate = "darling:<0.24" },
+  { crate = "darling_core:<0.24" },
+  { crate = "darling_macro:<0.24" },
 
   # syn 1 and strsim 0.10 - transitive via madsim -> darling 0.14 (dev-only simulator)
-  { crate = "syn" },
-  { crate = "strsim" },
-
-  # Enum derive macros - strum 0.27 (alloy, hypersync) vs 0.28 (nautilus)
-  { crate = "strum" },
-  { crate = "strum_macros" },
-
-  # Case conversion - version fragmentation via derive_more
-  { crate = "convert_case" },
-
-  # Arrow/Parquet compatibility facades - hypersync requires the 57.x package IDs
-  { crate = "arrow" },
-  { crate = "parquet" },
+  { crate = "syn:<3" },
+  { crate = "strsim:<0.11" },
 
   # Common utility crates with version fragmentation across ecosystem
   # base64 0.23 is used directly; upstream dependencies still require 0.22
-  { crate = "base64" },
-  { crate = "hashbrown" },
-  { crate = "itertools" },
-  { crate = "foldhash" },
-  { crate = "num-bigint" },
-  { crate = "petgraph" },
-  { crate = "socket2" },
+  { crate = "base64:<0.23" },
+  { crate = "hashbrown:<0.17" },
+  { crate = "itertools:<0.15" },
+  { crate = "foldhash:<0.2" },
+  { crate = "num-bigint:<0.5" },
+  { crate = "petgraph:<0.8" },
 
   # Signature traits - v2 via cosmrs/tendermint, v3 via ed25519-dalek
-  { crate = "ed25519" },
-  { crate = "signature" },
+  { crate = "ed25519:<3" },
+  { crate = "signature:<3" },
+
+  # ECDSA retains DER/SPKI 0.7 while Ed25519 PKCS8 requires 0.8
+  { crate = "der:=0.7.10" },
+  { crate = "spki:=0.7.3" },
 
   # Perfect hash function crates - transitive
-  { crate = "phf" },
-  { crate = "phf_shared" },
+  { crate = "phf:<0.14" },
+  { crate = "phf_shared:<0.14" },
 
   # Error handling - thiserror 1.x vs 2.x transition in progress
-  { crate = "thiserror" },
-  { crate = "thiserror-impl" },
+  { crate = "thiserror:<2" },
+  { crate = "thiserror-impl:<2" },
 
   # CPU feature detection - cpufeatures 0.2 vs 0.3 (const-hex vs chacha20/rand)
-  { crate = "cpufeatures" },
-
-  # HTTP client - reqwest 0.12 vs 0.13 transition (databento, hypersync, object_store on 0.12)
-  { crate = "reqwest" },
-  { crate = "wasm-streams" },
+  { crate = "cpufeatures:<0.3" },
 
   # Reqwest requires tower-http 0.6; the direct HTTP transport uses 0.7
-  { crate = "tower-http@0.6.11" },
+  { crate = "tower-http:<0.7" },
 
   # Protobuf runtime - dYdX/cosmos/tonic use 0.13, ibapi uses 0.14
-  { crate = "prost" },
-  { crate = "prost-derive" },
-
-  # Cap'n Proto - hypersync-client uses 0.23.x, nautilus-serialization uses 0.27.x
-  { crate = "capnp" },
+  { crate = "prost:<0.14" },
+  { crate = "prost-derive:<0.14" },
 
   # TOML parser - cbindgen requires 0.9.x; the workspace and pyo3-stub-gen use 1.x
-  { crate = "toml" },
-  { crate = "toml_datetime" },
-  { crate = "winnow" },
+  { crate = "toml:<1" },
+  { crate = "toml_datetime:<1" },
+  { crate = "winnow:<1" },
 
   # TLS roots - version fragmentation in TLS ecosystem
-  { crate = "webpki-roots" },
+  { crate = "webpki-roots:<1" },
 
-  # Windows platform crates - notoriously fragmented across Windows SDK versions
-  { crate = "windows-sys" },
+  # SQLx 0.9 uses atoi 2 alongside atoi 3
+  { crate = "atoi:=2.0.0" },
+
+  # Flume and madsim use spin 0.9 alongside spin 0.10
+  { crate = "spin:=0.9.9" },
 ]
 
 skip-tree = []

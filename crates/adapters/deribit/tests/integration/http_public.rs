@@ -20,6 +20,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use axum::{
     Router,
     extract::State,
+    http::StatusCode,
     response::{IntoResponse, Json},
     routing::{get, post},
 };
@@ -41,13 +42,14 @@ use nautilus_deribit::{
 use nautilus_model::{
     data::BarType,
     identifiers::{InstrumentId, Symbol},
+    instruments::Instrument,
 };
 use nautilus_network::http::HttpClient;
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RequiredInstrumentCachePath {
     Trades,
     Bars,
@@ -58,6 +60,8 @@ enum RequiredInstrumentCachePath {
 struct TestServerState {
     request_counts: Arc<DashMap<String, usize>>,
     last_request_params: Arc<DashMap<String, serde_json::Value>>,
+    bulk_instrument_requests:
+        Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
 }
 
 fn load_test_data(filename: &str) -> serde_json::Value {
@@ -124,7 +128,15 @@ async fn handle_jsonrpc_request(
     // Route based on method field
     match method {
         "public/get_instrument" => handle_get_instrument(id, params).await,
-        "public/get_instruments" => handle_get_instruments(id, params).await,
+        "public/get_instruments" => {
+            if let Some(requests) = &state.bulk_instrument_requests {
+                let (release, wait) = tokio::sync::oneshot::channel();
+                requests.send(release).unwrap();
+                wait.await.unwrap();
+            }
+
+            handle_get_instruments(id, params).await
+        }
         "public/get_expirations" => handle_get_expirations(id, params).await,
         "public/get_last_trades_by_instrument_and_time" => handle_get_last_trades(id, params).await,
         "public/get_tradingview_chart_data" => handle_get_tradingview_chart_data(id, params).await,
@@ -456,6 +468,128 @@ fn create_router(state: TestServerState) -> Router {
         .with_state(state)
 }
 
+async fn start_raw_response_server(status: StatusCode, body: &'static str) -> SocketAddr {
+    let app = Router::new()
+        .route("/api/v2", post(move || async move { (status, body) }))
+        .route("/health", get(|| async { "OK" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("Failed to bind test server");
+    let addr = listener.local_addr().expect("Failed to get local addr");
+
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("Test server failed");
+    });
+
+    addr
+}
+
+async fn get_instrument_from_raw_response(
+    status: StatusCode,
+    body: &'static str,
+) -> DeribitHttpError {
+    let addr = start_raw_response_server(status, body).await;
+    wait_for_server(addr).await;
+
+    let client = DeribitRawHttpClient::new(
+        Some(format!("http://{addr}/api/v2")),
+        DeribitEnvironment::Mainnet,
+        5,
+        0,
+        1000,
+        10_000,
+        None,
+    )
+    .unwrap();
+
+    let params = GetInstrumentParams {
+        instrument_name: "BTC-PERPETUAL".to_string(),
+    };
+
+    client.get_instrument(params).await.unwrap_err()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_non_json_response_returns_unexpected_status() {
+    let error =
+        get_instrument_from_raw_response(StatusCode::BAD_REQUEST, "<html>Bad Request</html>").await;
+
+    match error {
+        DeribitHttpError::UnexpectedStatus { status, body, .. } => {
+            assert_eq!(status, 400);
+            assert_eq!(body, "<html>Bad Request</html>");
+        }
+        other => panic!("Expected UnexpectedStatus, was {other:?}"),
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_json_response_with_invalid_result_returns_json_error() {
+    let error = get_instrument_from_raw_response(
+        StatusCode::OK,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"unexpected":true}}"#,
+    )
+    .await;
+
+    match error {
+        DeribitHttpError::JsonError(message) => {
+            assert!(message.contains("missing field"), "{message}");
+        }
+        other => panic!("Expected JsonError, was {other:?}"),
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_deribit_instrument_timestamp_precedes_later_request() {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_test_server(TestServerState {
+        bulk_instrument_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    wait_for_server(addr).await;
+
+    let client = DeribitHttpClient::new(
+        Some(format!("http://{addr}/api/v2")),
+        DeribitEnvironment::Mainnet,
+        5,
+        0,
+        1,
+        1,
+        None,
+    )
+    .unwrap();
+    let instrument_id = InstrumentId::new(Symbol::from("BTC-PERPETUAL"), *DERIBIT_VENUE);
+    let earlier =
+        client.request_instruments(DeribitCurrency::BTC, Some(DeribitProductType::Future));
+
+    let later = async {
+        let release = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let instrument = client.request_instrument(instrument_id).await.unwrap();
+        release.send(()).unwrap();
+        instrument
+    };
+
+    let (earlier, later) = tokio::join!(earlier, later);
+    let earlier = earlier
+        .unwrap()
+        .into_iter()
+        .find(|instrument| instrument.id() == instrument_id)
+        .unwrap();
+    assert_eq!(later.id(), instrument_id);
+    assert!(earlier.ts_init() < later.ts_init());
+}
+
 #[rstest]
 #[case::trades(RequiredInstrumentCachePath::Trades)]
 #[case::bars(RequiredInstrumentCachePath::Bars)]
@@ -527,7 +661,7 @@ async fn test_get_instrument_success() {
     let instrument = response.result.expect("Response should have result");
 
     assert_eq!(instrument.instrument_name, "BTC-PERPETUAL");
-    assert_eq!(instrument.instrument_id, 124972);
+    assert_eq!(instrument.instrument_id, 124_972);
     assert_eq!(instrument.base_currency, "BTC");
     assert_eq!(instrument.quote_currency, "USD");
     assert_eq!(instrument.contract_size, dec!(10.0));
@@ -610,6 +744,7 @@ async fn test_get_instrument_not_found() {
         DeribitHttpError::DeribitError {
             error_code,
             message,
+            ..
         } => {
             assert_eq!(error_code, 13020);
             assert!(message.contains("instrument_not_found"));
@@ -654,7 +789,7 @@ async fn test_get_instruments_success() {
     let future = &instruments[1];
     assert_eq!(future.instrument_name, "BTC-27DEC24");
     assert_eq!(future.kind, DeribitProductType::Future);
-    assert_eq!(future.expiration_timestamp, Some(1735300800000));
+    assert_eq!(future.expiration_timestamp, Some(1_735_300_800_000));
 
     let option = &instruments[2];
     assert_eq!(option.instrument_name, "BTC-27DEC24-100000-C");
@@ -882,9 +1017,9 @@ async fn test_get_last_trades_success() {
 
     let params = GetLastTradesByInstrumentAndTimeParams::new(
         "ETH-PERPETUAL",
-        1766332000000, // start_timestamp
-        1766332100000, // end_timestamp
-        Some(10),      // count
+        1_766_332_000_000, // start_timestamp
+        1_766_332_100_000, // end_timestamp
+        Some(10),          // count
         Some("asc".to_string()),
     );
     let result = client.get_last_trades_by_instrument_and_time(params).await;
@@ -903,7 +1038,7 @@ async fn test_get_last_trades_success() {
     assert_eq!(first_trade.price, dec!(2968.3));
     assert_eq!(first_trade.amount, dec!(1.0));
     assert_eq!(first_trade.trade_id, "ETH-284830839");
-    assert_eq!(first_trade.trade_seq, 203024587);
+    assert_eq!(first_trade.trade_seq, 203_024_587);
     assert_eq!(first_trade.tick_direction, 0);
     assert_eq!(first_trade.index_price, Some(dec!(2967.73)));
     assert_eq!(first_trade.mark_price, Some(dec!(2968.01)));
@@ -934,11 +1069,11 @@ async fn test_get_last_trades_success() {
     );
     assert_eq!(
         captured_params.get("start_timestamp").unwrap().as_i64(),
-        Some(1766332000000)
+        Some(1_766_332_000_000)
     );
     assert_eq!(
         captured_params.get("end_timestamp").unwrap().as_i64(),
-        Some(1766332100000)
+        Some(1_766_332_100_000)
     );
 }
 
@@ -962,8 +1097,8 @@ async fn test_get_last_trades_invalid_params() {
 
     let params = GetLastTradesByInstrumentAndTimeParams::new(
         "INVALID",
-        1766332000000,
-        1766332100000,
+        1_766_332_000_000,
+        1_766_332_100_000,
         None,
         None,
     );
@@ -1001,8 +1136,8 @@ async fn test_get_last_trades_instrument_not_found() {
 
     let params = GetLastTradesByInstrumentAndTimeParams::new(
         "NONEXISTENT",
-        1766332000000,
-        1766332100000,
+        1_766_332_000_000,
+        1_766_332_100_000,
         None,
         None,
     );
@@ -1015,6 +1150,7 @@ async fn test_get_last_trades_instrument_not_found() {
         DeribitHttpError::DeribitError {
             error_code,
             message,
+            ..
         } => {
             assert_eq!(error_code, 13020);
             assert!(message.contains("instrument_not_found"));
@@ -1043,9 +1179,9 @@ async fn test_get_tradingview_chart_data_success() {
 
     let params = GetTradingViewChartDataParams::new(
         "BTC-PERPETUAL".to_string(),
-        1766483460000,   // start_timestamp
-        1766483700000,   // end_timestamp
-        "1".to_string(), // resolution (1 minute)
+        1_766_483_460_000, // start_timestamp
+        1_766_483_700_000, // end_timestamp
+        "1".to_string(),   // resolution (1 minute)
     );
     let result = client.get_tradingview_chart_data(params).await;
 
@@ -1062,20 +1198,20 @@ async fn test_get_tradingview_chart_data_success() {
     assert_eq!(chart_data.volume.len(), 5);
 
     // Verify first bar data
-    assert_eq!(chart_data.ticks[0], 1766483460000);
-    assert_eq!(chart_data.open[0], 87451.0);
-    assert_eq!(chart_data.high[0], 87456.5);
-    assert_eq!(chart_data.low[0], 87451.0);
-    assert_eq!(chart_data.close[0], 87456.5);
-    assert_eq!(chart_data.volume[0], 2.94375216);
+    assert_eq!(chart_data.ticks[0], 1_766_483_460_000);
+    assert_eq!(chart_data.open[0], dec!(87451.0));
+    assert_eq!(chart_data.high[0], dec!(87456.5));
+    assert_eq!(chart_data.low[0], dec!(87451.0));
+    assert_eq!(chart_data.close[0], dec!(87456.5));
+    assert_eq!(chart_data.volume[0], dec!(2.94375216));
 
     // Verify last bar data
-    assert_eq!(chart_data.ticks[4], 1766483700000);
-    assert_eq!(chart_data.open[4], 87456.0);
-    assert_eq!(chart_data.high[4], 87456.5);
-    assert_eq!(chart_data.low[4], 87456.0);
-    assert_eq!(chart_data.close[4], 87456.0);
-    assert_eq!(chart_data.volume[4], 0.1018798);
+    assert_eq!(chart_data.ticks[4], 1_766_483_700_000);
+    assert_eq!(chart_data.open[4], dec!(87456.0));
+    assert_eq!(chart_data.high[4], dec!(87456.5));
+    assert_eq!(chart_data.low[4], dec!(87456.0));
+    assert_eq!(chart_data.close[4], dec!(87456.0));
+    assert_eq!(chart_data.volume[4], dec!(0.1018798));
 
     // Verify request was tracked
     assert_eq!(
@@ -1097,11 +1233,11 @@ async fn test_get_tradingview_chart_data_success() {
     );
     assert_eq!(
         captured_params.get("start_timestamp").unwrap().as_i64(),
-        Some(1766483460000)
+        Some(1_766_483_460_000)
     );
     assert_eq!(
         captured_params.get("end_timestamp").unwrap().as_i64(),
-        Some(1766483700000)
+        Some(1_766_483_700_000)
     );
     assert_eq!(
         captured_params.get("resolution").unwrap().as_str(),
@@ -1129,8 +1265,8 @@ async fn test_get_tradingview_chart_data_instrument_not_found() {
 
     let params = GetTradingViewChartDataParams::new(
         "NONEXISTENT".to_string(),
-        1766483460000,
-        1766483700000,
+        1_766_483_460_000,
+        1_766_483_700_000,
         "1".to_string(),
     );
     let result = client.get_tradingview_chart_data(params).await;
@@ -1142,6 +1278,7 @@ async fn test_get_tradingview_chart_data_instrument_not_found() {
         DeribitHttpError::DeribitError {
             error_code,
             message,
+            ..
         } => {
             assert_eq!(error_code, 13020);
             assert!(message.contains("instrument_not_found"));
@@ -1189,15 +1326,15 @@ async fn test_get_order_book_success() {
     assert_eq!(order_book.best_ask_amount, Some(dec!(125090.0)));
 
     // Verify first bid level
-    assert_eq!(order_book.bids[0][0], 87002.5); // price
-    assert_eq!(order_book.bids[0][1], 199190.0); // amount
+    assert_eq!(order_book.bids[0][0], dec!(87002.5)); // price
+    assert_eq!(order_book.bids[0][1], dec!(199190.0)); // amount
 
     // Verify first ask level
-    assert_eq!(order_book.asks[0][0], 87003.0); // price
-    assert_eq!(order_book.asks[0][1], 125090.0); // amount
+    assert_eq!(order_book.asks[0][0], dec!(87003.0)); // price
+    assert_eq!(order_book.asks[0][1], dec!(125090.0)); // amount
 
     // Verify timestamp
-    assert_eq!(order_book.timestamp, 1766554855140);
+    assert_eq!(order_book.timestamp, 1_766_554_855_140);
 
     // Verify request was tracked
     assert_eq!(
@@ -1248,6 +1385,7 @@ async fn test_get_order_book_instrument_not_found() {
         DeribitHttpError::DeribitError {
             error_code,
             message,
+            ..
         } => {
             assert_eq!(error_code, 13020);
             assert!(message.contains("instrument_not_found"));

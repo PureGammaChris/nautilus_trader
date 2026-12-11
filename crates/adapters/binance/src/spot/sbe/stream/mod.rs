@@ -41,7 +41,7 @@ pub use depth_diff::DepthDiffStreamEvent;
 pub use depth_snapshot::DepthSnapshotStreamEvent;
 pub use trades::{Trade, TradesStreamEvent};
 
-/// Stream schema ID (from stream_1_0.xml).
+/// Stream schema ID (from `stream_1_0.xml`).
 pub const STREAM_SCHEMA_ID: u16 = 1;
 
 /// Stream schema version.
@@ -60,7 +60,7 @@ pub mod template_id {
 }
 
 /// Stream decode error.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamDecodeError {
     /// Buffer too short to decode expected data.
     BufferTooShort { expected: usize, actual: usize },
@@ -147,7 +147,7 @@ impl From<SbeDecodeError> for StreamDecodeError {
 }
 
 /// SBE message header (8 bytes).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct MessageHeader {
     pub block_length: u16,
     pub template_id: u16,
@@ -162,7 +162,7 @@ impl MessageHeader {
     ///
     /// # Errors
     ///
-    /// Returns error if buffer is less than 8 bytes.
+    /// Returns an error if buffer is less than 8 bytes.
     pub fn decode(buf: &[u8]) -> Result<Self, StreamDecodeError> {
         if buf.len() < Self::ENCODED_LENGTH {
             return Err(StreamDecodeError::BufferTooShort {
@@ -182,7 +182,7 @@ impl MessageHeader {
     ///
     /// # Errors
     ///
-    /// Returns `SchemaMismatch` if the schema ID does not match [`STREAM_SCHEMA_ID`].
+    /// Returns an error if the schema ID does not match [`STREAM_SCHEMA_ID`].
     pub fn validate_schema(&self) -> Result<(), StreamDecodeError> {
         if self.schema_id != STREAM_SCHEMA_ID {
             return Err(StreamDecodeError::SchemaMismatch {
@@ -195,7 +195,7 @@ impl MessageHeader {
 }
 
 /// Price/quantity level in order book.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct PriceLevel {
     /// Price mantissa (multiply by 10^exponent to get actual price).
     pub price_mantissa: i64,
@@ -206,11 +206,26 @@ pub struct PriceLevel {
 impl PriceLevel {
     pub const ENCODED_LENGTH: usize = 16;
 
+    pub(crate) fn decode_group(cursor: &mut SbeCursor<'_>) -> Result<Vec<Self>, SbeDecodeError> {
+        let (block_length, count) = cursor.read_group_header_16()?;
+        if usize::from(block_length) < Self::ENCODED_LENGTH {
+            return Err(SbeDecodeError::InvalidBlockLength {
+                expected: Self::ENCODED_LENGTH as u16,
+                actual: block_length,
+            });
+        }
+
+        cursor.read_group(block_length, u32::from(count), |entry| {
+            let mut entry = SbeCursor::new(entry.read_bytes(Self::ENCODED_LENGTH)?);
+            Self::decode(&mut entry)
+        })
+    }
+
     /// Decode price level from cursor.
     ///
     /// # Errors
     ///
-    /// Returns error if buffer is too short.
+    /// Returns an error if buffer is too short.
     pub fn decode(cursor: &mut SbeCursor<'_>) -> Result<Self, SbeDecodeError> {
         Ok(Self {
             price_mantissa: cursor.read_i64_le()?,
@@ -242,7 +257,7 @@ mod tests {
 
     #[rstest]
     fn test_message_header_too_short() {
-        let buf = [0u8; 7];
+        let buf = [0_u8; 7];
         let err = MessageHeader::decode(&buf).unwrap_err();
         assert_eq!(
             err,
@@ -256,7 +271,7 @@ mod tests {
     #[rstest]
     fn test_group_size_too_large() {
         // Craft a buffer with num_in_group = MAX_GROUP_SIZE + 1
-        let mut buf = [0u8; 6];
+        let mut buf = [0_u8; 6];
         let count = (MAX_GROUP_SIZE + 1) as u32;
         buf[2..6].copy_from_slice(&count.to_le_bytes());
 
@@ -273,14 +288,14 @@ mod tests {
     #[rstest]
     fn test_decode_var_string8_truncated() {
         // Length says 10 bytes, but only 5 available
-        let buf = [10u8, b'H', b'E', b'L', b'L'];
+        let buf = [10_u8, b'H', b'E', b'L', b'L'];
         let err = decode_var_string8(&buf).unwrap_err();
         assert!(matches!(err, SbeDecodeError::BufferTooShort { .. }));
     }
 
     #[rstest]
     fn test_decode_var_string8_valid() {
-        let buf = [5u8, b'H', b'E', b'L', b'L', b'O'];
+        let buf = [5_u8, b'H', b'E', b'L', b'L', b'O'];
         let (s, consumed) = decode_var_string8(&buf).unwrap();
         assert_eq!(s, "HELLO");
         assert_eq!(consumed, 6);
