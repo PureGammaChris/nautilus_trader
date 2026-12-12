@@ -13,14 +13,16 @@ if ! git ls-remote --exit-code --heads origin nightly; then
   exit 1
 fi
 
-git fetch origin +refs/heads/develop:refs/remotes/origin/develop
+git fetch origin \
+  +refs/heads/develop:refs/remotes/origin/develop \
+  +refs/heads/nightly:refs/remotes/origin/nightly
 if ! git merge-base --is-ancestor "$develop_sha" refs/remotes/origin/develop; then
   echo "ERROR: Planned commit $develop_sha is outside current origin/develop" >&2
   exit 1
 fi
 
-git fetch origin nightly:nightly
-git checkout nightly
+# A manual run may already have the local nightly branch checked out
+git checkout --detach refs/remotes/origin/nightly
 
 if ! git merge --ff-only "$develop_sha"; then
   echo "ERROR: Fast-forward merge failed - nightly may have diverged from develop" >&2
@@ -35,6 +37,6 @@ if [[ "$nightly_sha" != "$develop_sha" ]]; then
 fi
 
 echo "Successfully merged $develop_sha into nightly"
-git push origin nightly
+git push origin "$nightly_sha:refs/heads/nightly"
 echo "Changes pushed to nightly"
 echo "Nightly is now at develop commit $develop_sha"

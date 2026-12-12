@@ -207,6 +207,16 @@ if grep -Fq 'branch=develop' "$case_root/curl-log"; then
   exit 1
 fi
 
+# Manual dispatch can start on nightly instead of develop
+nightly_runner="$case_root/nightly-runner"
+git clone -q --branch nightly "$origin" "$nightly_runner"
+if ! run_merge_with_push_log "$nightly_runner" "$latest_sha"; then
+  echo "Expected promotion to work from a nightly checkout" >&2
+  cat "$case_root/stderr" >&2
+  exit 1
+fi
+grep -Fxq "push origin $latest_sha:refs/heads/nightly" "$case_root/push-log"
+
 (
   cd "$runner"
   bash "$merge_script" "$latest_sha"
