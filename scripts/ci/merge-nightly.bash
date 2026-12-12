@@ -13,8 +13,13 @@ if ! git ls-remote --exit-code --heads origin nightly; then
   exit 1
 fi
 
+git fetch origin +refs/heads/develop:refs/remotes/origin/develop
+if ! git merge-base --is-ancestor "$develop_sha" refs/remotes/origin/develop; then
+  echo "ERROR: Planned commit $develop_sha is outside current origin/develop" >&2
+  exit 1
+fi
+
 git fetch origin nightly:nightly
-git fetch origin develop
 git checkout nightly
 
 if ! git merge --ff-only "$develop_sha"; then

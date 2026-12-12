@@ -131,6 +131,20 @@ run_plan() {
   set -e
 }
 
+run_merge_with_push_log() {
+  local checkout="$1"
+  local sha="$2"
+
+  : > "$case_root/push-log"
+  (
+    cd "$checkout" || exit 1
+    PATH="$fake_bin:$PATH" \
+      NIGHTLY_PUSH_LOG="$case_root/push-log" \
+      REAL_GIT="$real_git" \
+      bash "$merge_script" "$sha"
+  ) > "$case_root/stdout" 2> "$case_root/stderr"
+}
+
 expect_status() {
   local expected="$1"
 
@@ -209,14 +223,7 @@ if (cd "$runner" && bash "$merge_script" invalid) > /dev/null 2>&1; then
 fi
 
 git -C "$runner" switch -q develop
-: > "$case_root/push-log"
-if (
-  cd "$runner"
-  PATH="$fake_bin:$PATH" \
-    NIGHTLY_PUSH_LOG="$case_root/push-log" \
-    REAL_GIT="$real_git" \
-    bash "$merge_script" "$older_sha"
-) > "$case_root/stdout" 2> "$case_root/stderr"; then
+if run_merge_with_push_log "$runner" "$older_sha"; then
   echo "Expected a stale nightly promotion to fail" >&2
   exit 1
 fi
@@ -225,6 +232,28 @@ if [[ -s "$case_root/push-log" ]]; then
   echo "A stale nightly promotion reached git push" >&2
   exit 1
 fi
+
+# Keep the planned commit in the checkout while resetting remote develop
+write_response "$current_sha" completed '"success"' 30
+run_plan
+expect_status 0
+expect_output $'sha='"$current_sha"$'\nhas_changes=true'
+
+reset_runner="$case_root/reset-runner"
+git clone -q "$origin" "$reset_runner"
+git --git-dir="$origin" update-ref refs/heads/develop "$latest_sha" "$current_sha"
+if run_merge_with_push_log "$reset_runner" "$current_sha"; then
+  echo "Expected a planned commit removed from develop to fail" >&2
+  cat "$case_root/push-log" >&2
+  exit 1
+fi
+grep -Fq 'is outside current origin/develop' "$case_root/stderr"
+if [[ -s "$case_root/push-log" ]]; then
+  echo "A planned commit removed from develop reached git push" >&2
+  exit 1
+fi
+git --git-dir="$origin" update-ref refs/heads/develop "$current_sha" "$latest_sha"
+write_response "$current_sha" in_progress null 30
 
 run_plan
 expect_status 0
