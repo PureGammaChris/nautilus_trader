@@ -21,7 +21,7 @@ use super::{StateStore, clock, nanos::Nanos, quota::Quota};
 ///
 /// `t` is one cell's weight in time, `tau` is the burst capacity in time, and `tat` is the
 /// theoretical arrival time used to calculate the next admissible request.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StateSnapshot {
     t: Nanos,
     tau: Nanos,
@@ -63,8 +63,7 @@ impl<P: clock::Reference> NotUntil<P> {
     /// that are made in the meantime).
     #[inline]
     pub fn earliest_possible(&self) -> P {
-        let tat: Nanos = self.state.tat;
-        self.start + tat
+        self.start + self.state.tat
     }
 
     /// Returns the minimum amount of time from the time that the
@@ -87,7 +86,7 @@ impl<P: clock::Reference> NotUntil<P> {
 
 impl<P: clock::Reference> Display for NotUntil<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> Result<(), std::fmt::Error> {
-        write!(f, "rate-limited until {:?}", self.start + self.state.tat)
+        write!(f, "rate-limited until {:?}", self.earliest_possible())
     }
 }
 
@@ -149,7 +148,49 @@ impl Gcra {
                 start,
             ))
         } else {
-            Ok(cmp::max(tat, t0) + self.t)
+            Ok(cmp::max(tat, self.starting_state(t0)) + self.t)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::{fixture, rstest};
+
+    use super::*;
+
+    #[rstest]
+    fn rejection_preserves_quota_and_deadline(rejection: NotUntil<Nanos>) {
+        let quota = rejection.quota();
+
+        assert_eq!(rejection.earliest_possible(), Nanos::new(135));
+        assert_eq!(quota.replenish_interval(), Duration::from_nanos(7));
+        assert_eq!(quota.burst_size().get(), 3);
+        assert_eq!(quota.burst_size_replenished_in(), Duration::from_nanos(21));
+        assert_eq!(rejection.to_string(), "rate-limited until Nanos(135ns)");
+    }
+
+    #[rstest]
+    #[case(100, 35)]
+    #[case(134, 1)]
+    #[case(135, 0)]
+    #[case(136, 0)]
+    fn rejection_wait_saturates_at_deadline(
+        rejection: NotUntil<Nanos>,
+        #[case] now: u64,
+        #[case] wait: u64,
+    ) {
+        assert_eq!(
+            rejection.wait_time_from(Nanos::new(now)),
+            Duration::from_nanos(wait)
+        );
+    }
+
+    #[fixture]
+    fn rejection() -> NotUntil<Nanos> {
+        NotUntil::new(
+            StateSnapshot::new(Nanos::new(7), Nanos::new(21), Nanos::new(35)),
+            Nanos::new(100),
+        )
     }
 }

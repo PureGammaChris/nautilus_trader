@@ -18,9 +18,16 @@
     reason = "integration tests combine arrange-act-assert flows that exceed the default threshold"
 )]
 
+mod account_bills;
+mod book_lifecycle;
+mod common;
+mod config;
 mod data_client;
 mod dst;
 mod exec_client;
+mod factories;
 mod http;
+mod node;
 mod python;
+mod reconnect;
 mod websocket;

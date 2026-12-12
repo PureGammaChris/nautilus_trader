@@ -21,7 +21,12 @@ crate-type = ["rlib"]
 
 [features]
 default = []
-defi = ["nautilus-common/defi", "nautilus-model/defi", "nautilus-system/defi"]
+defi = [
+  "nautilus-common/defi",
+  "nautilus-model/defi",
+  "nautilus-persistence?/defi",
+  "nautilus-system/defi",
+]
 live = ["nautilus-common/live"]
 persistence = ["dep:nautilus-persistence"]
 
@@ -57,7 +62,6 @@ nautilus-model = { workspace = true, features = ["test-support"] }
 async-trait = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
-redb = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 

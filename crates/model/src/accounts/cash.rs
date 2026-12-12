@@ -18,9 +18,17 @@
 //! # Balance locking
 //!
 //! The account tracks locked balances per `(InstrumentId, Currency)` to support
-//! instruments that lock different currencies depending on order side:
-//! - BUY orders lock quote currency (cost of purchase).
-//! - SELL orders lock base currency (assets being sold).
+//! instruments that lock different currencies depending on order side.
+//! The portfolio computes locks for open orders as follows:
+//! - BUY orders lock quote currency (cost of purchase), unless marked `reduce_only`.
+//! - SELL orders lock base currency (assets being sold), unless marked `reduce_only`.
+//! - Negative-price SELL orders also lock the cash disposal cost, including `reduce_only` orders.
+//!
+//! Instruments that model no base currency (binary options, equities, and the other types whose
+//! `base_currency()` is `None`) have no asset to reserve, so a SELL locks only a negative-price
+//! disposal cost, when present. Inventory availability for those instruments is not
+//! tracked or checked locally, including across concurrent SELLs, and is left to the venue,
+//! whose rejections arrive through the normal order lifecycle.
 //!
 //! Callers must clear all existing locks via [`CashAccount::clear_balance_locked`]
 //! before applying new locks. This prevents stale currency entries when order
@@ -48,13 +56,13 @@ use crate::{
     enums::{AccountType, OrderSide},
     events::{AccountState, OrderFilled},
     identifiers::InstrumentId,
-    instruments::InstrumentAny,
+    instruments::{Instrument, InstrumentAny},
     position::Position,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 
 /// Represents a cash account that cannot hold leveraged positions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -127,8 +135,6 @@ impl CashAccount {
     /// # Errors
     ///
     /// Returns an error if `allow_borrowing` is false and any balance has a negative total.
-    ///
-    /// TODO: Force stop backtest engine on error (like Python's `set_backtest_force_stop`)
     pub fn update_balances(&mut self, balances: &[AccountBalance]) -> anyhow::Result<()> {
         if !self.allow_borrowing {
             for balance in balances {
@@ -142,6 +148,7 @@ impl CashAccount {
                 }
             }
         }
+
         self.base.update_balances(balances);
         Ok(())
     }
@@ -183,7 +190,6 @@ impl Account for CashAccount {
 
     fn apply(&mut self, event: AccountState) -> anyhow::Result<()> {
         self.check_event_account_id(&event)?;
-
         if !self.allow_borrowing {
             for balance in &event.balances {
                 if balance.total.is_negative() {
@@ -215,6 +221,16 @@ impl Account for CashAccount {
         price: Price,
         use_quote_for_inverse: Option<bool>,
     ) -> anyhow::Result<Money> {
+        if side == OrderSide::Sell && price.is_negative() && instrument.base_currency().is_none() {
+            return self.base_calculate_balance_locked(
+                instrument,
+                OrderSide::Buy,
+                quantity,
+                -price,
+                use_quote_for_inverse,
+            );
+        }
+
         self.base_calculate_balance_locked(instrument, side, quantity, price, use_quote_for_inverse)
     }
 
@@ -271,20 +287,43 @@ mod tests {
     use indexmap::IndexMap;
     use rstest::rstest;
     use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
 
     use crate::{
         accounts::{Account, CashAccount, stubs::*},
         enums::{AccountType, CurrencyType, LiquiditySide, OrderSide, OrderType},
-        events::{AccountState, account::stubs::*},
+        events::{AccountState, account::stubs::*, order::spec::OrderFilledSpec},
+        fees::MakerTakerFeeRates,
         identifiers::{AccountId, InstrumentId, position_id::PositionId, stubs::uuid4},
         instruments::{
-            Commodity, CryptoFuture, CryptoPerpetual, CurrencyPair, Equity, Instrument,
-            InstrumentAny, stubs::*,
+            BinaryOption, Commodity, CryptoFuture, CryptoPerpetual, CurrencyPair, Equity,
+            Instrument, InstrumentAny, stubs::*,
         },
         orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
         types::{AccountBalance, Currency, Money, Price, Quantity},
     };
+
+    #[rstest]
+    fn test_account_type_predicates(cash_account: CashAccount) {
+        assert!(cash_account.is_cash_account());
+        assert!(!cash_account.is_margin_account());
+        assert!(cash_account.is_unleveraged());
+        assert!(Account::is_cash_account(&cash_account));
+        assert!(!Account::is_margin_account(&cash_account));
+    }
+
+    #[rstest]
+    fn test_equality_compares_account_ids(cash_account_state: AccountState) {
+        let account = CashAccount::new(cash_account_state.clone(), true, false);
+        let same = CashAccount::new(cash_account_state.clone(), true, false);
+        let mut other_state = cash_account_state;
+        other_state.account_id = AccountId::from("OTHER-001");
+        let other = CashAccount::new(other_state, true, false);
+
+        assert_eq!(account, same);
+        assert_ne!(account, other);
+    }
 
     #[rstest]
     fn test_display(cash_account: CashAccount) {
@@ -321,6 +360,39 @@ mod tests {
         cash_account
             .update_balance_locked(instrument.id(), locked)
             .unwrap();
+    }
+
+    #[rstest]
+    #[case::whole("3", "-7.00", dec!(21))]
+    #[case::fractional("0.3", "-0.02", dec!(0.006))]
+    #[case::subcurrency("0.3", "-0.00000001", dec!(0.000000003))]
+    fn test_calculate_balance_locked_negative_price_sell_reserves_disposal_cost(
+        #[case] quantity: &str,
+        #[case] price: &str,
+        #[case] expected: Decimal,
+        cash_account: CashAccount,
+        mut commodity_gold: Commodity,
+    ) {
+        commodity_gold.price_precision = 8;
+        commodity_gold.price_increment = Price::from("0.00000001");
+        commodity_gold.size_precision = 1;
+        commodity_gold.size_increment = Quantity::from("0.1");
+        let instrument = InstrumentAny::Commodity(commodity_gold);
+
+        let locked = cash_account
+            .calculate_balance_locked(
+                &instrument,
+                OrderSide::Sell,
+                Quantity::from(quantity),
+                Price::from(price),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            locked,
+            Money::from_decimal_native(expected, Currency::USD()).unwrap()
+        );
     }
 
     #[rstest]
@@ -475,7 +547,7 @@ mod tests {
             Some(cash_account_state_multi_changed_btc.clone())
         );
         assert_eq!(
-            cash_account_multi.events,
+            *cash_account_multi.events,
             vec![
                 cash_account_state_multi,
                 cash_account_state_multi_changed_btc
@@ -526,6 +598,109 @@ mod tests {
     }
 
     #[rstest]
+    #[case(OrderSide::Buy, "0.01", "0.001234 USD")]
+    #[case(OrderSide::Sell, "0.0001", "0.0001 AUD")]
+    fn test_balance_locked_preserves_native_precision(
+        mut cash_account_million_usd: CashAccount,
+        audusd_sim: CurrencyPair,
+        #[case] side: OrderSide,
+        #[case] qty: &str,
+        #[case] expected: &str,
+    ) {
+        let instrument = audusd_sim.into_any();
+        let locked = cash_account_million_usd
+            .calculate_balance_locked(
+                &instrument,
+                side,
+                Quantity::from(qty),
+                Price::from("0.1234"),
+                None,
+            )
+            .unwrap();
+        cash_account_million_usd
+            .update_balance_locked(instrument.id(), locked)
+            .unwrap();
+        let expected = Money::from_str_exact(expected).unwrap();
+
+        assert_eq!(locked, expected);
+        assert_eq!(
+            cash_account_million_usd.balances_locked[&(instrument.id(), expected.currency)],
+            expected,
+        );
+
+        if side == OrderSide::Buy {
+            assert_eq!(
+                cash_account_million_usd
+                    .balance(Some(Currency::USD()))
+                    .copied(),
+                Some(AccountBalance::new(
+                    Money::from("1000000 USD"),
+                    expected,
+                    Money::from_str_exact("999999.998766 USD").unwrap(),
+                )),
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::profit("0 USD", "1000000.000001 USD")]
+    #[case::fee("0.000001 USD", "1000000 USD")]
+    fn test_fill_cash_flows_preserve_micro_profit_and_fee(
+        mut cash_account_million_usd: CashAccount,
+        audusd_sim: CurrencyPair,
+        #[case] fee: &str,
+        #[case] expected: &str,
+    ) {
+        let instrument = audusd_sim.into_any();
+        let fee = Money::from_str_exact(fee).unwrap();
+        let mut cash_flows = Vec::new();
+
+        for (side, price, commission) in [
+            (OrderSide::Buy, "0.1234", fee),
+            (OrderSide::Sell, "0.1235", Money::zero(Currency::USD())),
+        ] {
+            let fill = OrderFilledSpec::builder()
+                .instrument_id(instrument.id())
+                .order_side(side)
+                .last_qty(Quantity::from("0.01"))
+                .last_px(Price::from(price))
+                .commission(commission)
+                .build();
+            let pnls = cash_account_million_usd
+                .calculate_pnls(&instrument, &fill, None)
+                .unwrap();
+            let current = cash_account_million_usd.balance_total(None).unwrap();
+            let total = current
+                .checked_add(pnls[0])
+                .unwrap()
+                .checked_sub(commission)
+                .unwrap();
+            let balance = AccountBalance::new(total, Money::zero(Currency::USD()), total);
+            cash_account_million_usd
+                .update_balances(&[balance])
+                .unwrap();
+            cash_flows.extend(pnls);
+        }
+
+        let expected = Money::from_str_exact(expected).unwrap();
+        assert_eq!(
+            cash_flows,
+            vec![
+                Money::from_str_exact("-0.001234 USD").unwrap(),
+                Money::from_str_exact("0.001235 USD").unwrap(),
+            ],
+        );
+        assert_eq!(
+            cash_account_million_usd.balance(None).copied(),
+            Some(AccountBalance::new(
+                expected,
+                Money::zero(Currency::USD()),
+                expected
+            )),
+        );
+    }
+
+    #[rstest]
     fn test_calculate_balance_locked_buy_returns_error_for_unrepresentable_notional(
         cash_account_million_usd: CashAccount,
         audusd_sim: CurrencyPair,
@@ -542,7 +717,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_calculate_balance_locked_buy_quanto_uses_quote_currency(
+    fn test_calculate_balance_locked_buy_quanto_uses_settlement_currency(
         cash_account_million_usd: CashAccount,
         ethbtc_quanto: CryptoFuture,
     ) {
@@ -555,7 +730,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(balance_locked, Money::from("0.18 BTC"));
+        assert_eq!(balance_locked, Money::from("0.18 USDT"));
     }
 
     #[rstest]
@@ -565,11 +740,11 @@ mod tests {
         #[case] use_quote_for_inverse: bool,
         #[case] expected: Money,
         cash_account_million_usd: CashAccount,
-        xbtusd_inverse_perp: CryptoPerpetual,
+        btcusd_inverse_perp: CryptoPerpetual,
     ) {
         let balance_locked = cash_account_million_usd
             .calculate_balance_locked(
-                &xbtusd_inverse_perp.into_any(),
+                &btcusd_inverse_perp.into_any(),
                 OrderSide::Buy,
                 Quantity::from("100"),
                 Price::from("50000"),
@@ -610,7 +785,43 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(balance_locked, Money::from("100 USD"));
+        assert_eq!(balance_locked, Money::zero(Currency::USD()));
+    }
+
+    #[rstest]
+    fn test_calculate_balance_locked_sell_binary_option_reserves_nothing(
+        cash_account_million_usd: CashAccount,
+        binary_option: BinaryOption,
+    ) {
+        // BinaryOption::base_currency() is None: there is no modeled asset to reserve, so a
+        // SELL must not reserve quote collateral.
+        let balance_locked = cash_account_million_usd
+            .calculate_balance_locked(
+                &InstrumentAny::BinaryOption(binary_option),
+                OrderSide::Sell,
+                Quantity::from("5.00"),
+                Price::from("0.500"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(balance_locked, Money::zero(Currency::USDC()));
+    }
+
+    #[rstest]
+    fn test_calculate_balance_locked_buy_no_base_currency_still_reserves_notional(
+        cash_account_million_usd: CashAccount,
+        binary_option: BinaryOption,
+    ) {
+        let balance_locked = cash_account_million_usd
+            .calculate_balance_locked(
+                &binary_option.into_any(),
+                OrderSide::Buy,
+                Quantity::from("5"),
+                Price::from("0.500"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(balance_locked, Money::new(2.5, Currency::USDC()));
     }
 
     #[rstest]
@@ -642,6 +853,60 @@ mod tests {
             .calculate_pnls(&audusd_sim, &fill_owned, Some(position))
             .unwrap();
         assert_eq!(pnls, vec![Money::from("-800000 USD")]);
+    }
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_fill_cash_flows_reject_unrepresentable_foreign_commission(
+        cash_account: CashAccount,
+        audusd_sim: CurrencyPair,
+    ) {
+        let instrument = audusd_sim.into_any();
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .last_qty(Quantity::from("0.01"))
+            .last_px(Price::from("0.1234"))
+            .commission(Money::from_raw(
+                100_000_000_000_000_000_000_000_000_001,
+                Currency::EUR(),
+            ))
+            .build();
+
+        let error = cash_account
+            .calculate_pnls(&instrument, &fill, None)
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "position input exceeds exact Decimal representation"
+        );
+    }
+
+    #[rstest]
+    fn test_fill_cash_flows_preserve_sub_cent_base_and_quote(
+        cash_account_multi: CashAccount,
+        audusd_sim: CurrencyPair,
+    ) {
+        let instrument = audusd_sim.into_any();
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from("0.0001"))
+            .last_px(Price::from("0.1234"))
+            .commission(Money::zero(Currency::USD()))
+            .build();
+
+        let pnls = cash_account_multi
+            .calculate_pnls(&instrument, &fill, None)
+            .unwrap();
+
+        assert_eq!(
+            pnls,
+            vec![
+                Money::from_str_exact("0.0001 AUD").unwrap(),
+                Money::from_str_exact("-0.00001234 USD").unwrap(),
+            ],
+        );
     }
 
     #[rstest]
@@ -719,14 +984,16 @@ mod tests {
         #[case] use_quote_for_inverse: bool,
         #[case] expected: Money,
         cash_account_million_usd: CashAccount,
-        xbtusd_bitmex: CryptoPerpetual,
+        btcusd_bybit: CryptoPerpetual,
     ) {
+        let fee_rates = MakerTakerFeeRates::new(dec!(-0.00025), dec!(0.00075));
         let result = cash_account_million_usd
             .calculate_commission(
-                &xbtusd_bitmex.into_any(),
+                &btcusd_bybit.into_any(),
                 Quantity::from("100000"),
                 Price::from("11450.50"),
                 LiquiditySide::Maker,
+                fee_rates,
                 Some(use_quote_for_inverse),
             )
             .unwrap();
@@ -738,12 +1005,14 @@ mod tests {
         cash_account_million_usd: CashAccount,
         audusd_sim: CurrencyPair,
     ) {
+        let fee_rates = MakerTakerFeeRates::new(dec!(0.00002), dec!(0.00002));
         let result = cash_account_million_usd
             .calculate_commission(
                 &audusd_sim.into_any(),
                 Quantity::from("1500000"),
                 Price::from("0.8005"),
                 LiquiditySide::Taker,
+                fee_rates,
                 None,
             )
             .unwrap();
@@ -753,14 +1022,16 @@ mod tests {
     #[rstest]
     fn test_calculate_commission_crypto_taker(
         cash_account_million_usd: CashAccount,
-        xbtusd_bitmex: CryptoPerpetual,
+        btcusd_bybit: CryptoPerpetual,
     ) {
+        let fee_rates = MakerTakerFeeRates::new(dec!(-0.00025), dec!(0.00075));
         let result = cash_account_million_usd
             .calculate_commission(
-                &xbtusd_bitmex.into_any(),
+                &btcusd_bybit.into_any(),
                 Quantity::from("100000"),
                 Price::from("11450.50"),
                 LiquiditySide::Taker,
+                fee_rates,
                 None,
             )
             .unwrap();
@@ -770,12 +1041,14 @@ mod tests {
     #[rstest]
     fn test_calculate_commission_fx_taker(cash_account_million_usd: CashAccount) {
         let instrument = usdjpy_idealpro();
+        let fee_rates = MakerTakerFeeRates::new(dec!(0.00002), dec!(0.00002));
         let result = cash_account_million_usd
             .calculate_commission(
                 &instrument.into_any(),
                 Quantity::from("2200000"),
                 Price::from("120.310"),
                 LiquiditySide::Taker,
+                fee_rates,
                 None,
             )
             .unwrap();
@@ -986,6 +1259,7 @@ mod tests {
         mut cash_account_borrowing: CashAccount,
     ) {
         let usd = Currency::USD();
+
         let balance = AccountBalance::new(
             Money::from("-500 USD"),
             Money::zero(usd),

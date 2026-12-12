@@ -19,8 +19,9 @@ use std::sync::LazyLock;
 
 use ahash::AHashMap;
 use jiff::civil::{Time, Weekday};
-use nautilus_core::python::{
-    clone_py_object, to_pynotimplemented_err, to_pytype_err, to_pyvalue_err,
+use nautilus_core::{
+    datetime::get_timezone,
+    python::{clone_py_object, to_pynotimplemented_err, to_pytype_err, to_pyvalue_err},
 };
 use nautilus_model::{
     data::Data,
@@ -206,10 +207,9 @@ impl PySimulationModuleContext {
 #[pyclass(
     module = "nautilus_trader.backtest",
     name = "AccountAdjustmentOutcome",
-    frozen,
-    skip_from_py_object
+    frozen
 )]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyAccountAdjustmentOutcome {
     applied: bool,
     error: Option<String>,
@@ -424,14 +424,12 @@ pub fn simulation_module_any_to_pyobject(
 impl InterestRateRecord {
     /// A single interest rate data entry.
     #[new]
-    fn py_new(location: String, time: String, value: f64) -> PyResult<Self> {
-        let record = Self {
+    fn py_new(location: String, time: String, value: Decimal) -> Self {
+        Self {
             location,
             time,
             value,
-        };
-        record.validate().map_err(to_pyvalue_err)?;
-        Ok(record)
+        }
     }
 
     fn __repr__(&self) -> String {
@@ -449,9 +447,9 @@ impl FXRolloverInterestModule {
     /// rollovers are tripled (Wednesday for T+2 settlement, Friday for the weekend).
     #[new]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
-    fn py_new(records: Vec<InterestRateRecord>) -> PyResult<PyClassInitializer<Self>> {
-        let module = Self::new(records).map_err(to_pyvalue_err)?;
-        Ok(PyClassInitializer::from(PySimulationModule).add_subclass(module))
+    fn py_new(records: Vec<InterestRateRecord>) -> PyClassInitializer<Self> {
+        let module = Self::new(records);
+        PyClassInitializer::from(PySimulationModule).add_subclass(module)
     }
 
     fn __repr__(&self) -> String {
@@ -491,25 +489,34 @@ impl CfdSwapRate {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl CfdSwapModule {
-    /// Simulates daily CFD swap adjustments at a configurable UTC rollover time.
+    /// Simulates daily CFD swap adjustments at a configurable rollover time and time zone.
     #[new]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
-    #[pyo3(signature = (rates, rollover_hour=17, rollover_minute=0, triple_roll_weekday=5))]
+    #[pyo3(signature = (
+        rates,
+        rollover_hour=17,
+        rollover_minute=0,
+        triple_roll_weekday=5,
+        rollover_time_zone="UTC",
+    ))]
     fn py_new(
         rates: Vec<CfdSwapRate>,
         rollover_hour: i8,
         rollover_minute: i8,
         triple_roll_weekday: i8,
+        rollover_time_zone: &str,
     ) -> PyResult<PyClassInitializer<Self>> {
         let rollover_time =
             Time::new(rollover_hour, rollover_minute, 0, 0).map_err(to_pyvalue_err)?;
+        let rollover_time_zone = get_timezone(rollover_time_zone).map_err(to_pyvalue_err)?;
         let triple_roll_weekday =
             Weekday::from_monday_one_offset(triple_roll_weekday).map_err(to_pyvalue_err)?;
         Ok(
-            PyClassInitializer::from(PySimulationModule).add_subclass(Self::new(
+            PyClassInitializer::from(PySimulationModule).add_subclass(Self::new_with_time_zone(
                 rates,
                 rollover_time,
                 triple_roll_weekday,
+                rollover_time_zone,
             )),
         )
     }
@@ -525,6 +532,7 @@ mod tests {
 
     use indexmap::IndexMap;
     use nautilus_common::cache::Cache;
+    use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
     use nautilus_model::{
         data::Data,
         enums::{AccountType, BookType, OmsType},
@@ -747,6 +755,7 @@ mod tests {
                     .book_type(BookType::L1_MBP)
                     .starting_balances(vec![Money::from("1000 USD")])
                     .modules(vec![module])
+                    .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
                     .build()
                     .unwrap(),
             )
@@ -786,7 +795,7 @@ mod tests {
 
             assert_eq!(
                 engine.run(None, None, None, false).unwrap_err().to_string(),
-                format!("Simulation module failure requires exchange reset: {message}")
+                format!("Simulation callback failure requires exchange reset: {message}")
             );
         });
     }

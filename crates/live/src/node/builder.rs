@@ -17,6 +17,7 @@
 
 use std::{cell::RefCell, collections::HashMap, fmt::Debug, rc::Rc, time::Duration};
 
+use ahash::{AHashMap, AHashSet};
 use nautilus_common::{
     cache::{CacheConfig, database::CacheDatabaseFactory},
     clients::ExecutionClient,
@@ -34,23 +35,22 @@ use nautilus_common::{
 use nautilus_core::UUID4;
 use nautilus_data::client::DataClientAdapter;
 use nautilus_execution::engine::ExecutionEngine;
-use nautilus_model::identifiers::{TraderId, Venue};
+use nautilus_model::identifiers::{ClientId, TraderId, Venue};
 use nautilus_portfolio::config::PortfolioConfig;
-#[cfg(feature = "python")]
-use nautilus_system::trader::Trader;
+#[cfg(feature = "streaming")]
+use nautilus_system::config::StreamingConfig;
 use nautilus_system::{
     clock_factory::ClockFactory,
-    config::StreamingConfig,
     event_store::{EventStoreFactory, KernelEventStore},
     kernel::{NautilusKernel, NautilusKernelDependencies},
 };
 use nautilus_trading::ImportableControllerConfig;
 
 use super::{
-    LiveNode,
+    LiveNode, LiveNodeHandle, ProcessOwner,
     config::{
         LiveDataEngineConfig, LiveExecutionEngineConfig, LiveNodeConfig, LiveRiskEngineConfig,
-        RoutingConfig, validate_live_environment,
+        RoutingConfig, SubmissionRecoveryPolicy, validate_live_environment,
     },
 };
 use crate::{
@@ -243,14 +243,14 @@ impl LiveNodeBuilder {
 
     /// Set the connection timeout in seconds.
     #[must_use]
-    pub const fn with_timeout_connection(mut self, timeout_secs: u64) -> Self {
+    pub const fn with_timeout_connection_secs(mut self, timeout_secs: u64) -> Self {
         self.config.timeout_connection = Duration::from_secs(timeout_secs);
         self
     }
 
     /// Set the reconciliation timeout in seconds.
     #[must_use]
-    pub const fn with_timeout_reconciliation(mut self, timeout_secs: u64) -> Self {
+    pub const fn with_timeout_reconciliation_secs(mut self, timeout_secs: u64) -> Self {
         self.config.timeout_reconciliation = Duration::from_secs(timeout_secs);
         self
     }
@@ -271,7 +271,7 @@ impl LiveNodeBuilder {
 
     /// Set the portfolio initialization timeout in seconds.
     #[must_use]
-    pub const fn with_timeout_portfolio(mut self, timeout_secs: u64) -> Self {
+    pub const fn with_timeout_portfolio_secs(mut self, timeout_secs: u64) -> Self {
         self.config.timeout_portfolio = Duration::from_secs(timeout_secs);
         self
     }
@@ -287,13 +287,6 @@ impl LiveNodeBuilder {
     #[must_use]
     pub const fn with_delay_post_stop_secs(mut self, delay_secs: u64) -> Self {
         self.config.delay_post_stop = Duration::from_secs(delay_secs);
-        self
-    }
-
-    /// Set the shutdown timeout in seconds.
-    #[must_use]
-    pub const fn with_delay_shutdown_secs(mut self, delay_secs: u64) -> Self {
-        self.config.timeout_shutdown = Duration::from_secs(delay_secs);
         self
     }
 
@@ -343,8 +336,9 @@ impl LiveNodeBuilder {
 
     /// Set the streaming configuration.
     ///
-    /// The Rust live runtime does not support this setting yet.
-    /// `build()` returns an error when it is set.
+    /// The node streams data and events to local Feather files and, with a catalog configured,
+    /// promotes them into it. Stop flushes the writer and dispose closes it.
+    #[cfg(feature = "streaming")]
     #[must_use]
     pub fn with_streaming_config(mut self, config: StreamingConfig) -> Self {
         self.config.streaming = Some(config);
@@ -473,7 +467,6 @@ impl LiveNodeBuilder {
         routing: RoutingConfig,
     ) -> anyhow::Result<Self> {
         let name = name.unwrap_or_else(|| factory.name().to_string());
-
         if self.data_client_factories.contains_key(&name) {
             anyhow::bail!("Data client '{name}' is already registered");
         }
@@ -503,6 +496,10 @@ impl LiveNodeBuilder {
 
     /// Adds an execution client factory with configuration and explicit routing.
     ///
+    /// Explicit venue routes take precedence over automatic routes. The only client for a
+    /// venue routes it automatically. Multiple clients for that venue require an explicit
+    /// venue route or a default client.
+    ///
     /// # Errors
     ///
     /// Returns an error if a client with the same name is already registered.
@@ -514,7 +511,6 @@ impl LiveNodeBuilder {
         routing: RoutingConfig,
     ) -> anyhow::Result<Self> {
         let name = name.unwrap_or_else(|| factory.name().to_string());
-
         if self.exec_client_factories.contains_key(&name) {
             anyhow::bail!("Execution client '{name}' is already registered");
         }
@@ -541,7 +537,6 @@ impl LiveNodeBuilder {
         config: Box<dyn ClientConfig>,
     ) -> anyhow::Result<Self> {
         let name = name.unwrap_or_else(|| factory.name().to_string());
-
         if self.exec_client_factories.contains_key(&name) {
             anyhow::bail!("Execution client '{name}' is already registered");
         }
@@ -563,12 +558,20 @@ impl LiveNodeBuilder {
     ///
     /// # Errors
     ///
-    /// Returns an error if node construction fails.
-    pub fn build(mut self) -> anyhow::Result<LiveNode> {
-        self.build_in_place()
+    /// Returns an error if node construction fails, including conflicting execution routes
+    /// or multiple execution clients for a venue without an explicit route or default client.
+    /// The node's submission recovery policy must satisfy all execution client requirements.
+    /// Also returns an error if another live node exists or is being built in the process.
+    pub fn build(self) -> anyhow::Result<LiveNode> {
+        let process_owner = LiveNode::acquire_process()?;
+        let mut builder = self;
+        builder.build_in_place(&process_owner)
     }
 
-    pub(crate) fn build_in_place(&mut self) -> anyhow::Result<LiveNode> {
+    pub(crate) fn build_in_place(
+        &mut self,
+        process_owner: &Rc<ProcessOwner>,
+    ) -> anyhow::Result<LiveNode> {
         log::info!(
             "Building LiveNode with {} data clients and {} execution clients",
             self.data_client_factories.len(),
@@ -576,6 +579,7 @@ impl LiveNodeBuilder {
         );
 
         self.config.validate_runtime_support()?;
+        self.validate_submission_recovery_policy()?;
 
         if self.config.event_store.is_some() && self.event_store_factory.is_none() {
             anyhow::bail!(
@@ -592,8 +596,9 @@ impl LiveNodeBuilder {
             );
         }
 
+        let handle = LiveNodeHandle::new();
         let runner = AsyncRunner::new();
-        runner.bind_senders();
+        runner.bind_senders_for_node(handle.clone());
 
         let socket_registry = SocketReconnectRegistry::default();
 
@@ -604,21 +609,10 @@ impl LiveNodeBuilder {
                 .with_clock_factory(self.clock_factory.clone())
                 .with_event_store_factory(self.event_store_factory.take()),
         )?;
-        #[cfg(feature = "python")]
-        if let Some(controller) = self.config.controller.as_ref() {
-            Trader::add_controller_from_importable_config(&kernel.trader, controller)?;
-        }
 
-        #[cfg(not(feature = "python"))]
-        if let Some(controller) = self.config.controller.as_ref() {
-            anyhow::bail!(
-                "LiveNodeConfig.controller for importable controller '{}' requires the python feature",
-                controller.controller_path
-            );
-        }
+        LiveNode::register_configured_controller(&kernel, &self.config)?;
 
         let (external_egress, external_ingress) = self.create_external_msgbus(&kernel)?;
-
         if let Some(external_egress) = external_egress {
             let config = self.config.msgbus.clone().unwrap_or_default();
             nautilus_common::msgbus::get_message_bus()
@@ -626,110 +620,8 @@ impl LiveNodeBuilder {
                 .set_external_egress_config(external_egress, &config)?;
         }
 
-        for (name, factory) in &self.data_client_factories {
-            if let Some(config) = self.data_client_configs.get(name) {
-                log::debug!("Creating data client {name}");
-
-                let client = socket_registry.scope(|| {
-                    factory.create(name, config.as_ref(), kernel.cache().into(), kernel.clock())
-                })?;
-
-                let client_id = client.client_id();
-                let venue = client.venue();
-                socket_registry.register_client(client_id);
-
-                let adapter = DataClientAdapter::new(
-                    client_id, venue, true, // handles_order_book_deltas
-                    true, // handles_order_book_snapshots
-                    client,
-                );
-
-                let routing = self
-                    .data_client_routing
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_default();
-
-                {
-                    let mut data_engine = kernel.data_engine.borrow_mut();
-                    data_engine.register_client(adapter, venue);
-
-                    if routing.default {
-                        data_engine.set_default_client(client_id)?;
-                    }
-
-                    if let Some(venues) = &routing.venues {
-                        for venue_str in venues {
-                            data_engine.register_venue_routing(
-                                client_id,
-                                Venue::new(venue_str.as_str()),
-                            )?;
-                        }
-                    }
-                }
-
-                log::info!("Registered DataClient-{client_id}");
-            } else {
-                log::warn!("No config found for data client factory {name}");
-            }
-        }
-
-        let mut exec_clients = Vec::new();
-
-        for (name, factory) in &self.exec_client_factories {
-            if let Some(config) = self.exec_client_configs.get(name) {
-                log::debug!("Creating execution client {name}");
-
-                let client = socket_registry.scope(|| match factory {
-                    ExecutionClientFactoryEntry::Adapter(factory) => factory.create(
-                        self.config.trader_id,
-                        name,
-                        config.as_ref(),
-                        kernel.cache().into(),
-                        kernel.clock(),
-                    ),
-                    ExecutionClientFactoryEntry::Simulated(factory) => {
-                        factory.create(self.config.trader_id, name, config.as_ref(), kernel.cache())
-                    }
-                })?;
-
-                let client = LiveExecutionClient::new(client);
-                let client_id = client.client_id();
-                let venue = client.venue();
-                socket_registry.register_client(client_id);
-
-                let routing = self
-                    .exec_client_routing
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_default();
-
-                {
-                    let mut exec_engine = kernel.exec_engine.borrow_mut();
-                    exec_engine.register_client(Box::new(client.clone()))?;
-
-                    if routing.default {
-                        exec_engine.set_default_client(client_id)?;
-                    }
-
-                    if let Some(venues) = &routing.venues {
-                        for venue_str in venues {
-                            exec_engine.register_venue_routing(
-                                client_id,
-                                Venue::new(venue_str.as_str()),
-                            )?;
-                        }
-                    }
-                }
-
-                ExecutionEngine::subscribe_venue_instruments(&kernel.exec_engine, venue);
-                exec_clients.push(client);
-
-                log::info!("Registered ExecutionClient-{client_id}");
-            } else {
-                log::warn!("No config found for execution client factory {name}");
-            }
-        }
+        self.register_data_clients(&kernel, &socket_registry)?;
+        let exec_clients = self.register_exec_clients(&kernel, &socket_registry)?;
 
         let exec_manager_config = ExecutionManagerConfig::from(&self.config.exec_engine)
             .with_trader_id(self.config.trader_id);
@@ -747,15 +639,16 @@ impl LiveNodeBuilder {
             );
         }
 
-        let mut node = LiveNode::new_from_builder(
+        let mut node = LiveNode::from_parts(
             kernel,
             runner,
             self.config.clone(),
+            handle,
             exec_manager,
             exec_clients,
             socket_registry,
-            None,
             external_ingress,
+            Rc::clone(process_owner),
         );
         node.load_configured_plugins()?;
         node.cache_database_factory = self.cache_database_factory.take();
@@ -763,6 +656,183 @@ impl LiveNodeBuilder {
         log::info!("Built successfully");
 
         Ok(node)
+    }
+
+    fn validate_submission_recovery_policy(&self) -> anyhow::Result<()> {
+        if self.config.exec_engine.submission_recovery_policy
+            == SubmissionRecoveryPolicy::RetainUnresolved
+        {
+            return Ok(());
+        }
+
+        for (name, entry) in &self.exec_client_factories {
+            if let ExecutionClientFactoryEntry::Adapter(factory) = entry
+                && factory.requires_order_retention_on_command_timeout()
+            {
+                anyhow::bail!(
+                    "Execution client '{name}' requires submission_recovery_policy=RetainUnresolved, configured ResolveLocally"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    fn register_data_clients(
+        &self,
+        kernel: &NautilusKernel,
+        socket_registry: &SocketReconnectRegistry,
+    ) -> anyhow::Result<()> {
+        for (name, factory) in &self.data_client_factories {
+            let Some(config) = self.data_client_configs.get(name) else {
+                log::warn!("No config found for data client factory {name}");
+                continue;
+            };
+
+            log::debug!("Creating data client {name}");
+
+            let client = socket_registry.scope(|| {
+                factory.create(name, config.as_ref(), kernel.cache().into(), kernel.clock())
+            })?;
+
+            let client_id = client.client_id();
+            let venue = client.venue();
+            socket_registry.register_client(client_id);
+
+            let adapter = DataClientAdapter::new(
+                client_id, venue, true, // handles_order_book_deltas
+                true, // handles_order_book_snapshots
+                client,
+            );
+
+            let routing = self
+                .data_client_routing
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+
+            {
+                let mut data_engine = kernel.data_engine.borrow_mut();
+                data_engine.register_client(adapter, venue);
+                if routing.default {
+                    data_engine.set_default_client(client_id)?;
+                }
+
+                for venue_str in routing.venues.iter().flatten() {
+                    data_engine
+                        .register_venue_routing(client_id, Venue::new(venue_str.as_str()))?;
+                }
+            }
+
+            log::info!("Registered DataClient-{client_id}");
+        }
+
+        Ok(())
+    }
+
+    fn register_exec_clients(
+        &self,
+        kernel: &NautilusKernel,
+        socket_registry: &SocketReconnectRegistry,
+    ) -> anyhow::Result<Vec<LiveExecutionClient>> {
+        let mut exec_clients = Vec::new();
+        let mut venue_candidates = AHashMap::<Venue, Vec<_>>::new();
+        let mut venues_explicit = AHashSet::new();
+        let mut has_default_client = false;
+        let mut instrument_venues = AHashSet::new();
+        let mut self_settling_venues = AHashSet::new();
+
+        for (name, factory) in &self.exec_client_factories {
+            let Some(config) = self.exec_client_configs.get(name) else {
+                log::warn!("No config found for execution client factory {name}");
+                continue;
+            };
+
+            log::debug!("Creating execution client {name}");
+
+            let client = socket_registry
+                .scope(|| factory.create(self.config.trader_id, name, config.as_ref(), kernel))?;
+
+            let client = LiveExecutionClient::new(client);
+            let client_id = client.client_id();
+            let venue = client.venue();
+            socket_registry.register_client(client_id);
+
+            let routing = self
+                .exec_client_routing
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+
+            {
+                let mut exec_engine = kernel.exec_engine.borrow_mut();
+                exec_engine.register_client(Box::new(client.clone()))?;
+                if routing.default {
+                    exec_engine.set_default_client(client_id)?;
+                    has_default_client = true;
+                }
+
+                for venue_str in routing.venues.iter().flatten() {
+                    let route_venue = Venue::new(venue_str.as_str());
+                    exec_engine.register_venue_routing(client_id, route_venue)?;
+                    venues_explicit.insert(route_venue);
+                    instrument_venues.insert(route_venue);
+                    if client.settles_contract_expirations() {
+                        self_settling_venues.insert(route_venue);
+                    }
+                }
+            }
+
+            venue_candidates.entry(venue).or_default().push(client_id);
+            instrument_venues.insert(venue);
+            if client.settles_contract_expirations() {
+                self_settling_venues.insert(venue);
+            }
+
+            exec_clients.push(client);
+
+            log::info!("Registered ExecutionClient-{client_id}");
+        }
+
+        Self::register_inferred_exec_routes(
+            kernel,
+            venue_candidates,
+            &venues_explicit,
+            has_default_client,
+        )?;
+
+        for venue in instrument_venues {
+            if !self_settling_venues.contains(&venue) {
+                ExecutionEngine::subscribe_venue_instrument_closes(&kernel.exec_engine, venue);
+            }
+        }
+
+        Ok(exec_clients)
+    }
+
+    fn register_inferred_exec_routes(
+        kernel: &NautilusKernel,
+        venue_candidates: AHashMap<Venue, Vec<ClientId>>,
+        venues_explicit: &AHashSet<Venue>,
+        has_default_client: bool,
+    ) -> anyhow::Result<()> {
+        let mut exec_engine = kernel.exec_engine.borrow_mut();
+
+        for (venue, candidates) in venue_candidates {
+            if venues_explicit.contains(&venue) {
+                continue;
+            }
+
+            if let [client_id] = candidates.as_slice() {
+                exec_engine.register_venue_routing(*client_id, venue)?;
+            } else if !has_default_client {
+                anyhow::bail!(
+                    "Multiple execution clients for venue {venue}: configure an explicit venue route or default client"
+                );
+            }
+        }
+
+        Ok(())
     }
 
     #[expect(
@@ -790,7 +860,6 @@ impl LiveNodeBuilder {
             .is_some_and(|streams| !streams.is_empty());
         config.validate()?;
         let backing = factory.create(self.config.trader_id, kernel.instance_id, config)?;
-
         if has_external_streams {
             let (external_egress, external_ingress) = external_io_from_backing(backing);
             Ok((
@@ -799,6 +868,27 @@ impl LiveNodeBuilder {
             ))
         } else {
             Ok((Some(external_egress_from_backing(backing)), None))
+        }
+    }
+}
+
+impl ExecutionClientFactoryEntry {
+    fn create(
+        &self,
+        trader_id: TraderId,
+        name: &str,
+        config: &dyn ClientConfig,
+        kernel: &NautilusKernel,
+    ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        match self {
+            Self::Adapter(factory) => factory.create(
+                trader_id,
+                name,
+                config,
+                kernel.cache().into(),
+                kernel.clock(),
+            ),
+            Self::Simulated(factory) => factory.create(trader_id, name, config, kernel.cache()),
         }
     }
 }
@@ -828,7 +918,7 @@ mod tests {
     use nautilus_trading::ImportableControllerConfig;
     use rstest::rstest;
 
-    use super::LiveNodeBuilder;
+    use super::{LiveNode, LiveNodeBuilder, LiveNodeConfig};
 
     #[rstest]
     fn test_with_controller_sets_config_controller() {
@@ -843,5 +933,32 @@ mod tests {
             .with_controller(controller);
 
         assert!(builder.config.controller.is_some());
+    }
+
+    #[rstest]
+    #[case::direct(false)]
+    #[case::builder(true)]
+    fn test_build_rejects_invalid_importable_controller(#[case] use_builder: bool) {
+        let config = LiveNodeConfig {
+            controller: Some(ImportableControllerConfig {
+                controller_path: "InvalidControllerPath".to_string(),
+                config_path: "module:ControllerConfig".to_string(),
+                config: HashMap::new(),
+            }),
+            ..Default::default()
+        };
+
+        let result = if use_builder {
+            LiveNodeBuilder::from_config(config).unwrap().build()
+        } else {
+            LiveNode::build("DirectNode".to_string(), Some(config))
+        };
+
+        #[cfg(feature = "python")]
+        let expected = "actor_path must be in format 'module.path:ClassName'";
+        #[cfg(not(feature = "python"))]
+        let expected = "LiveNodeConfig.controller for importable controller 'InvalidControllerPath' requires the python feature";
+
+        assert_eq!(result.unwrap_err().to_string(), expected);
     }
 }

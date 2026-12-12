@@ -19,7 +19,7 @@ Adapter, testkit, and example configurations remain in their owning packages.
 
 """
 
-from nautilus_trader.analysis import TearsheetConfig
+from nautilus_trader.analysis.config import TearsheetConfig
 from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.backtest import BacktestRunConfig
@@ -46,6 +46,7 @@ from nautilus_trader.live import RoutingConfig
 from nautilus_trader.live.config import ImportableConfig
 from nautilus_trader.live.config import ImportableFactoryConfig
 from nautilus_trader.persistence import DataCatalogConfig
+from nautilus_trader.persistence import RotationConfig
 from nautilus_trader.persistence import StreamingConfig
 from nautilus_trader.portfolio import PortfolioConfig
 from nautilus_trader.risk import RiskEngineConfig
@@ -88,6 +89,7 @@ __all__ = [
     "PortfolioConfig",
     "QueueMonitorConfig",
     "RiskEngineConfig",
+    "RotationConfig",
     "RoutingConfig",
     "StrategyConfig",
     "StreamingConfig",

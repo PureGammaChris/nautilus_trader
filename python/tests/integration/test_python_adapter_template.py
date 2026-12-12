@@ -32,11 +32,16 @@ from nautilus_trader.config import ExecutionClientConfig
 from nautilus_trader.config import InstrumentProviderConfig
 from nautilus_trader.config import LiveNodeConfig
 from nautilus_trader.live import LiveNode
+from nautilus_trader.live import QuotesResponse
+from nautilus_trader.live.clients import ClientRuntime
 from nautilus_trader.live.clients import ExecutionClientFactory
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import ClientId
+from nautilus_trader.model import Currency
+from nautilus_trader.model import CurrencyPair
 from nautilus_trader.model import ExecutionMassStatus
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import LiquiditySide
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
@@ -50,14 +55,19 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import StrategyId
+from nautilus_trader.model import Symbol
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import Venue
 from nautilus_trader.model import VenueOrderId
+from nautilus_trader.testkit.functions import eventually
 from nautilus_trader.trading import Strategy
 from tests.unit.model.factories import make_fill_report
 from tests.unit.model.factories import make_order_status_report
 from tests.unit.model.factories import make_position_status_report
+
+
+pytestmark = pytest.mark.usefixtures("collect_node_cycles")
 
 
 constants = load_example_module("_template", "constants")
@@ -158,6 +168,124 @@ def test_deterministic_template_runs_through_live_engines(launch) -> None:
     assert node.cache.quote(INSTRUMENT_ID).bid_price == Price.from_str("1.12345")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1024, 1025])
+async def test_startup_instrument_burst_reaches_execution_client(count: int) -> None:
+    """
+    Deliver every instrument published by the data client during startup.
+    """
+    instruments = [
+        CurrencyPair(
+            instrument_id=InstrumentId(Symbol(f"EURUSD{index}"), VENUE),
+            raw_symbol=Symbol(f"EURUSD{index}"),
+            base_currency=Currency.from_str("EUR"),
+            quote_currency=Currency.from_str("USD"),
+            price_precision=5,
+            size_precision=0,
+            price_increment=Price.from_str("0.00001"),
+            size_increment=Quantity.from_str("1"),
+            ts_event=11,
+            ts_init=13,
+        )
+        for index in range(count)
+    ]
+    cached_at_connect = []
+    received = []
+    first_callback = asyncio.Event()
+
+    class DataClient(TemplateDataClient):
+        async def _connect(self):
+            for instrument in instruments:
+                self._handle_instrument(instrument)
+
+    class DataFactory(TemplateDataClientFactory):
+        @staticmethod
+        def create(**kwargs: object) -> DataClient:
+            return DataClient(**kwargs, venue=VENUE)
+
+    class ExecClient(TemplateExecutionClient):
+        async def _connect(self):
+            cached_at_connect.extend(self.cache.instrument(item.id) for item in instruments)
+            await first_callback.wait()
+            await super()._connect()
+
+        async def _on_instrument(self, instrument):
+            received.append(instrument.to_dict())
+            first_callback.set()
+
+    class ExecFactory(ExecutionClientFactory):
+        @staticmethod
+        def create(**kwargs: object) -> ExecClient:
+            return ExecClient(
+                **kwargs,
+                venue=VENUE,
+                account_id=AccountId("TEMPLATE-001"),
+                account_type=AccountType.CASH,
+                oms_type=OmsType.NETTING,
+            )
+
+    node = LiveNode.build(
+        "PYTHON-STARTUP-INSTRUMENTS",
+        LiveNodeConfig(
+            environment=Environment.SANDBOX,
+            trader_id=TraderId("TEMPLATE-001"),
+            timeout_connection_secs=5,
+            timeout_reconciliation_secs=5,
+            timeout_portfolio_secs=5,
+            delay_post_stop_secs=0,
+            data_clients={"TEMPLATE": DataClientConfig()},
+            exec_clients={"TEMPLATE": ExecutionClientConfig()},
+        ),
+        data_factories={"TEMPLATE": DataFactory},
+        exec_factories={"TEMPLATE": ExecFactory},
+    )
+    handle = node.handle()
+    async with asyncio.timeout(10):
+        task = asyncio.create_task(node.run_async())
+        try:
+            await eventually(lambda: handle.is_running or task.done(), timeout_secs=9)
+            running = handle.is_running
+        finally:
+            handle.stop()
+            await task
+
+    assert running is True
+    assert cached_at_connect == instruments
+    assert received == [instrument.to_dict() for instrument in instruments]
+
+
+def test_node_rejects_replacement_during_client_disposal(monkeypatch) -> None:
+    """
+    Keep process ownership while the wrapper drops its custom clients.
+    """
+    rejections = []
+    dispose = ClientRuntime.dispose
+
+    def dispose_and_try_replacement(runtime):
+        try:
+            LiveNode.build("REPLACEMENT")
+        except RuntimeError as e:
+            rejections.append(str(e))
+        finally:
+            dispose(runtime)
+
+    monkeypatch.setattr(ClientRuntime, "dispose", dispose_and_try_replacement)
+    node, _ = build_node()
+
+    del node
+
+    assert (
+        rejections
+        == [
+            "A LiveNode already exists or is being built in this process. "
+            "Drop it before building another LiveNode",
+        ]
+        * 2
+    )
+    replacement = LiveNode.build("REPLACEMENT")
+    replacement.dispose()
+
+
 @pytest.mark.parametrize(
     "kind",
     ["order", "fill", "position", "mass_order", "mass_fill", "mass_position", "mass_venue"],
@@ -178,6 +306,7 @@ def test_execution_output_rejects_foreign_report_identity(kind) -> None:
                 report = make_fill_report(INSTRUMENT_ID)
             elif kind.endswith("position"):
                 report = make_position_status_report(INSTRUMENT_ID)
+
             if kind.startswith("mass_"):
                 mass = ExecutionMassStatus(
                     self.client_id,
@@ -291,6 +420,7 @@ def test_order_list_batch_fields_and_shutdown_cancellation(shutdown_cancel) -> N
             self.accepted += 1
             if self.accepted != 2:
                 return
+
             if shutdown_cancel:
                 self.shutdown_system("Cancel during grace period")
             else:
@@ -340,7 +470,7 @@ def test_order_list_batch_fields_and_shutdown_cancellation(shutdown_cancel) -> N
     node = (
         LiveNode.builder("BATCH", TraderId("TEMPLATE-001"), Environment.SANDBOX)
         .with_delay_post_stop_secs(1 if shutdown_cancel else 0)
-        .with_timeout_connection(2)
+        .with_timeout_connection_secs(2)
         .with_timeout_disconnection_secs(1)
         .add_data_client(
             "TEMPLATE",
@@ -433,6 +563,7 @@ def test_reconciliation_rejects_foreign_returned_reports(source) -> None:
                 account_type=AccountType.CASH,
                 oms_type=OmsType.NETTING,
             )
+
             clients.append(client)
             return client
 
@@ -461,6 +592,7 @@ def test_reconciliation_calls_external_order_and_commission_hooks() -> None:
 
         async def _generate_order_status_reports(self, _command):
             now = self.clock.timestamp_ns()
+
             return [
                 OrderStatusReport(
                     self.account_id,
@@ -481,6 +613,7 @@ def test_reconciliation_calls_external_order_and_commission_hooks() -> None:
 
         async def _generate_position_status_reports(self, _command):
             now = self.clock.timestamp_ns()
+
             return [
                 PositionStatusReport(
                     self.account_id,
@@ -603,6 +736,7 @@ def test_execution_generated_event_reaches_core_and_strategy(kind, expected_stat
                 account_type=AccountType.CASH,
                 oms_type=OmsType.NETTING,
             )
+
             emitted.append(client)
             return client
 
@@ -631,7 +765,7 @@ def test_execution_generated_event_reaches_core_and_strategy(kind, expected_stat
     node = (
         LiveNode.builder("EVENTS", TraderId("TEMPLATE-001"), Environment.SANDBOX)
         .with_delay_post_stop_secs(0)
-        .with_timeout_connection(2)
+        .with_timeout_connection_secs(2)
         .with_timeout_disconnection_secs(1)
         .add_data_client(
             "TEMPLATE",
@@ -653,15 +787,19 @@ def test_execution_generated_event_reaches_core_and_strategy(kind, expected_stat
     assert event.client_order_id == consumer.order.client_order_id
     if kind != "denied":
         assert event.reconciliation is False
+
     if kind == "denied":
         assert event.ts_event == event.ts_init
     else:
         assert event.account_id == AccountId("TEMPLATE-001")
         assert event.ts_event == event_ns
+
     if kind in ("denied", "rejected", "modify_rejected", "cancel_rejected"):
         assert event.reason == reason
+
     if kind == "rejected":
         assert event.due_post_only is True
+
     if kind not in ("denied", "rejected"):
         assert event.venue_order_id == venue_order_id
     assert node.cache.order(consumer.order.client_order_id).status == expected_status
@@ -691,12 +829,14 @@ def test_adapter_cache_queries_follow_core_order_and_position_states(monkeypatch
     def capture(self, event):
         cache = clients[0].cache
         order_id = event.client_order_id
+
         filters = {
             "venue": VENUE,
             "instrument_id": INSTRUMENT_ID,
             "strategy_id": self.strategy_id,
             "account_id": AccountId("TEMPLATE-001"),
         }
+
         mismatches = {
             "venue": Venue("OTHER"),
             "instrument_id": InstrumentId.from_str("GBP/USD.TEMPLATE"),
@@ -704,6 +844,7 @@ def test_adapter_cache_queries_follow_core_order_and_position_states(monkeypatch
             "account_id": AccountId("OTHER-001"),
             "side": OrderSide.SELL,
         }
+
         collections = {}
 
         for method in ("orders", "orders_open", "orders_inflight"):
@@ -779,7 +920,6 @@ def test_adapter_cache_queries_follow_core_order_and_position_states(monkeypatch
         assert snapshot["order"].client_order_id == strategy.order.client_order_id
         assert snapshot["collections"]["orders"] == [strategy.order.client_order_id]
         assert snapshot["collections"]["orders:unfiltered"] == [strategy.order.client_order_id]
-
         for method, expected in (
             ("orders_open", status == OrderStatus.ACCEPTED),
             ("orders_inflight", status == OrderStatus.SUBMITTED),
@@ -910,6 +1050,7 @@ def test_execution_output_rejects_invalid_payload_before_core_dispatch(kind) -> 
                     149,
                     151,
                 )
+
                 with pytest.raises(
                     TypeError,
                     match="Execution output identity does not match its owner",
@@ -966,6 +1107,7 @@ def test_cancel_all_orders_preserves_filter_and_cancels_core_order(output) -> No
                     181,
                     187,
                 )
+
                 accepted = OrderAccepted(
                     self.trader_id,
                     command.strategy_id,
@@ -988,6 +1130,7 @@ def test_cancel_all_orders_preserves_filter_and_cancels_core_order(output) -> No
 
         async def _cancel_all_orders(self, command):
             commands.append(command)
+
             for order in self.cache.orders_open(
                 instrument_id=command.instrument_id,
                 side=command.order_side,
@@ -1051,7 +1194,7 @@ def test_cancel_all_orders_preserves_filter_and_cancels_core_order(output) -> No
     node = (
         LiveNode.builder("CANCEL-ALL", TraderId("TEMPLATE-001"), Environment.SANDBOX)
         .with_delay_post_stop_secs(0)
-        .with_timeout_connection(2)
+        .with_timeout_connection_secs(2)
         .with_timeout_disconnection_secs(1)
         .add_data_client(
             "TEMPLATE",
@@ -1087,6 +1230,97 @@ def test_cancel_all_orders_preserves_filter_and_cancels_core_order(output) -> No
         assert received[0].strategy_id == consumer.strategy_id
         assert received[0].instrument_id == INSTRUMENT_ID
         assert received[0].reconciliation is False
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_hosted_historical_callbacks_and_join(failed: bool) -> None:
+    """
+    Complete a joined Python adapter request after partial output on the hosted loop.
+    """
+    events = []
+    failures = []
+
+    quotes = [
+        QuoteTick(
+            instrument_id=INSTRUMENT_ID,
+            bid_price=Price.from_str("1.12345"),
+            ask_price=Price.from_str("1.12349"),
+            bid_size=Quantity.from_str("17000"),
+            ask_size=Quantity.from_str("23000"),
+            ts_event=19,
+            ts_init=29,
+        ),
+    ]
+
+    class Client(TemplateDataClient):
+        async def _request_quotes(self, request):
+            response = QuotesResponse(
+                client_id=self.client_id,
+                instrument_id=request.instrument_id,
+                data=quotes,
+                correlation_id=request.request_id,
+                ts_init=37,
+            )
+
+            if failed:
+                self._output.request_failed(request.request_id, "Partial history", response)
+            else:
+                self._handle_response(response)
+
+    class Factory(TemplateDataClientFactory):
+        @staticmethod
+        def create(**kwargs: object) -> object:
+            return Client(
+                **kwargs,
+                venue=VENUE,
+                instrument_provider=TemplateInstrumentProvider(),
+            )
+
+    class Consumer(Strategy):
+        def on_start(self):
+            self.root = self.request_quotes(INSTRUMENT_ID, callback=self.complete)
+            self.group = self.request_join([self.root], callback=self.joined)
+
+        def on_historical_quotes(self, batch):
+            events.append(("payload", batch))
+
+        def on_data_response(self, response):
+            failures.append(response.failure_reason)
+            events.append(("response", response.correlation_id))
+
+        def complete(self, request_id):
+            events.append(("callback", request_id, self.is_pending_request(request_id)))
+
+        def joined(self, request_id):
+            events.append(("joined", request_id, self.pending_requests()))
+            self.shutdown_system("Historical completion checked")
+
+    node = (
+        LiveNode.builder("HISTORY", TraderId("TEMPLATE-001"), Environment.SANDBOX)
+        .with_delay_post_stop_secs(0)
+        .with_timeout_connection_secs(2)
+        .with_timeout_disconnection_secs(1)
+        .add_data_client(
+            "TEMPLATE",
+            Factory,
+            DataClientConfig(instrument_provider=InstrumentProviderConfig(load_all=True)),
+        )
+        .build()
+    )
+    consumer = Consumer()
+    node.add_strategy(consumer)
+    asyncio.run(run_hosted(node))
+
+    assert events == [
+        ("payload", quotes),
+        ("response", consumer.root),
+        ("callback", consumer.root, False),
+        ("response", consumer.group),
+        ("joined", consumer.group, set()),
+    ]
+    assert failures == (
+        ["Partial history", f"Request {consumer.root}: Partial history"] if failed else [None, None]
+    )
 
 
 def build_node(

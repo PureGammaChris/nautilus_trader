@@ -31,7 +31,10 @@ use nautilus_core::{
     string::secret::SecretString,
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Deserializer, Serialize, de::Visitor};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use ustr::Ustr;
 use zeroize::Zeroize;
 
@@ -46,8 +49,8 @@ use crate::common::{
         StreamingOrderType, StreamingPersistenceType, StreamingSide,
     },
     types::{
-        Handicap, MarketId, SelectionId, deserialize_optional_string_lenient,
-        deserialize_selection_id,
+        Handicap, JsonDecimal, MarketId, SelectionId, deserialize_optional_decimal_native,
+        deserialize_optional_string_lenient, deserialize_selection_id,
     },
 };
 
@@ -55,7 +58,7 @@ use crate::common::{
 ///
 /// Deserializing a raw JSON line into this enum replaces the Python
 /// `stream_decode()` function from `betfair_parser`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op")]
 pub enum StreamMessage {
     #[serde(rename = "connection")]
@@ -73,7 +76,7 @@ pub enum StreamMessage {
 }
 
 /// Connection confirmation sent on stream connect.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub id: Option<u64>,
@@ -81,7 +84,7 @@ pub struct Connection {
 }
 
 /// Status response for errors or informational messages.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub id: Option<u64>,
@@ -94,7 +97,7 @@ pub struct Status {
 }
 
 /// Market Change Message (MCM) - price/market data updates.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct MCM {
     pub id: Option<u64>,
     /// Publish time (epoch millis).
@@ -128,7 +131,7 @@ impl MCM {
 }
 
 /// Order Change Message (OCM) - order/position updates.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OCM {
     pub id: Option<u64>,
     /// Publish time (epoch millis).
@@ -156,7 +159,7 @@ impl OCM {
 }
 
 /// Delta update for a single market.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct MarketChange {
     /// Market identifier.
     pub id: MarketId,
@@ -176,12 +179,13 @@ pub struct MarketChange {
 }
 
 /// Delta update for a single runner (selection).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RunnerChange {
     /// Selection identifier.
     #[serde(deserialize_with = "deserialize_selection_id")]
     pub id: SelectionId,
     /// Handicap value.
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_native")]
     pub hc: Option<Handicap>,
     /// Available to back.
     pub atb: Option<Vec<PV>>,
@@ -223,7 +227,7 @@ where
 {
     struct LenientOptionalDecimalVisitor;
 
-    impl Visitor<'_> for LenientOptionalDecimalVisitor {
+    impl<'de> Visitor<'de> for LenientOptionalDecimalVisitor {
         type Value = Option<Decimal>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -256,6 +260,11 @@ where
 
         fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
             Ok(Decimal::try_from(value).ok())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let number = serde_json::Number::deserialize(MapAccessDeserializer::new(map))?;
+            self.visit_str(&number.to_string())
         }
 
         fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
@@ -294,7 +303,7 @@ fn is_non_finite_decimal(value: &str) -> bool {
 }
 
 /// Full market definition snapshot.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketDefinition {
     pub bet_delay: Option<i32>,
@@ -346,11 +355,12 @@ pub struct MarketDefinition {
 }
 
 /// Runner (selection) definition within a market definition.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerDefinition {
     #[serde(deserialize_with = "deserialize_selection_id")]
     pub id: SelectionId,
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_native")]
     pub hc: Option<Handicap>,
     pub sort_priority: Option<u32>,
     pub name: Option<String>,
@@ -363,7 +373,7 @@ pub struct RunnerDefinition {
 }
 
 /// Price ladder definition within a market definition.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PriceLadderDefinition {
     #[serde(rename = "type")]
     pub ladder_type: Option<PriceLadderType>,
@@ -373,7 +383,7 @@ pub struct PriceLadderDefinition {
 // [level, price, volume] respectively.
 
 /// Price-volume pair, serialized as a JSON array `[price, volume]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PV {
     pub price: Decimal,
     pub volume: Decimal,
@@ -385,15 +395,15 @@ impl<'de> Deserialize<'de> for PV {
         D: serde::Deserializer<'de>,
     {
         // Handles both `[price, volume]` and `[level, price, volume]` (RESUB_DELTA)
-        let arr: Vec<Decimal> = Deserialize::deserialize(deserializer)?;
+        let arr: Vec<JsonDecimal> = Deserialize::deserialize(deserializer)?;
         match arr.len() {
             2 => Ok(Self {
-                price: arr[0],
-                volume: arr[1],
+                price: arr[0].0,
+                volume: arr[1].0,
             }),
             3 => Ok(Self {
-                price: arr[1],
-                volume: arr[2],
+                price: arr[1].0,
+                volume: arr[2].0,
             }),
             n => Err(serde::de::Error::invalid_length(n, &"2 or 3 elements")),
         }
@@ -410,7 +420,7 @@ impl Serialize for PV {
 }
 
 /// Level-price-volume triple, serialized as a JSON array `[level, price, volume]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LPV {
     pub level: u32,
     pub price: Decimal,
@@ -422,11 +432,11 @@ impl<'de> Deserialize<'de> for LPV {
     where
         D: serde::Deserializer<'de>,
     {
-        let arr: (u32, Decimal, Decimal) = Deserialize::deserialize(deserializer)?;
+        let arr: (u32, JsonDecimal, JsonDecimal) = Deserialize::deserialize(deserializer)?;
         Ok(Self {
             level: arr.0,
-            price: arr.1,
-            volume: arr.2,
+            price: arr.1.0,
+            volume: arr.2.0,
         })
     }
 }
@@ -441,7 +451,7 @@ impl Serialize for LPV {
 }
 
 /// Order changes for a single market.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OrderMarketChange {
     /// Market identifier.
     pub id: MarketId,
@@ -455,7 +465,7 @@ pub struct OrderMarketChange {
 }
 
 /// Order changes for a single runner within a market.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct OrderRunnerChange {
     /// Selection identifier.
     #[serde(deserialize_with = "deserialize_selection_id")]
@@ -463,6 +473,7 @@ pub struct OrderRunnerChange {
     #[serde(rename = "fullImage", default)]
     pub full_image: bool,
     /// Handicap.
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_native")]
     pub hc: Option<Handicap>,
     /// Matched backs.
     pub mb: Option<Vec<MatchedOrder>>,
@@ -475,7 +486,7 @@ pub struct OrderRunnerChange {
 }
 
 /// Matched order (price-size pair), serialized as `[price, size]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MatchedOrder {
     pub price: Decimal,
     pub size: Decimal,
@@ -486,10 +497,10 @@ impl<'de> Deserialize<'de> for MatchedOrder {
     where
         D: serde::Deserializer<'de>,
     {
-        let arr: (Decimal, Decimal) = Deserialize::deserialize(deserializer)?;
+        let arr: (JsonDecimal, JsonDecimal) = Deserialize::deserialize(deserializer)?;
         Ok(Self {
-            price: arr.0,
-            size: arr.1,
+            price: arr.0.0,
+            size: arr.1.0,
         })
     }
 }
@@ -504,7 +515,7 @@ impl Serialize for MatchedOrder {
 }
 
 /// Strategy-level match changes.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct StrategyMatchChange {
     /// Matched backs.
     pub mb: Option<Vec<MatchedOrder>>,
@@ -513,7 +524,7 @@ pub struct StrategyMatchChange {
 }
 
 /// Unmatched order on the streaming API.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct UnmatchedOrder {
     /// Bet identifier.
     pub id: String,
@@ -576,7 +587,7 @@ pub struct UnmatchedOrder {
 }
 
 /// Authentication request sent on stream connect.
-#[derive(Debug, Clone, Serialize, Zeroize)]
+#[derive(Clone, Debug, Serialize, Zeroize)]
 pub struct Authentication {
     pub op: String,
     pub id: Option<u64>,
@@ -614,7 +625,7 @@ impl Authentication {
 }
 
 /// Market subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketSubscription {
     pub op: String,
@@ -634,7 +645,7 @@ pub struct MarketSubscription {
 }
 
 /// Order subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderSubscription {
     pub op: String,
@@ -654,7 +665,7 @@ pub struct OrderSubscription {
 }
 
 /// Race stream subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RaceSubscription {
     pub op: String,
@@ -672,7 +683,7 @@ impl RaceSubscription {
 }
 
 /// Cricket stream subscription request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CricketSubscription {
     pub op: String,
@@ -690,7 +701,7 @@ impl CricketSubscription {
 }
 
 /// Heartbeat request to keep the connection alive.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct StreamHeartbeat {
     pub op: String,
     pub id: Option<u64>,
@@ -713,7 +724,7 @@ impl Default for StreamHeartbeat {
 }
 
 /// Market filter for streaming subscriptions.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamMarketFilter {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -739,7 +750,7 @@ pub struct StreamMarketFilter {
 }
 
 /// Market data filter for streaming subscriptions.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketDataFilter {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -749,7 +760,7 @@ pub struct MarketDataFilter {
 }
 
 /// Order filter for streaming subscriptions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderFilter {
     #[serde(default = "default_true")]
@@ -778,7 +789,7 @@ fn default_true() -> bool {
 }
 
 /// Race Change Message (RCM) - live GPS tracking data (Total Performance Data).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RCM {
     pub id: Option<u64>,
     /// Publish time (epoch millis).
@@ -790,7 +801,7 @@ pub struct RCM {
 }
 
 /// Delta update for a single race within an RCM.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RaceChange {
     /// Race identifier (e.g. "28587288.1650").
     pub id: Option<String>,
@@ -803,39 +814,51 @@ pub struct RaceChange {
 }
 
 /// GPS tracking data for a single runner.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RaceRunnerChange {
     /// Feed time (epoch millis).
     pub ft: Option<u64>,
     /// Selection identifier.
     pub id: Option<i64>,
     /// Latitude (GPS coordinate).
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub lat: Option<f64>,
     /// Longitude (GPS coordinate).
-    #[serde(rename = "long")]
+    #[serde(
+        rename = "long",
+        default,
+        deserialize_with = "deserialize_optional_f64"
+    )]
     pub lng: Option<f64>,
     /// Speed in m/s (Doppler-derived).
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub spd: Option<f64>,
     /// Distance to finish in meters.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub prg: Option<f64>,
     /// Stride frequency in Hz.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub sfq: Option<f64>,
 }
 
 /// Race-level progress summary.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RaceProgressChange {
     /// Feed time (epoch millis).
     pub ft: Option<u64>,
     /// Gate/sectional name (e.g. "1f", "2f", "Finish").
     pub g: Option<String>,
     /// Sectional time in seconds.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub st: Option<f64>,
     /// Running time since race start in seconds.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub rt: Option<f64>,
     /// Speed of lead horse in m/s.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub spd: Option<f64>,
     /// Distance to finish for leading horse in meters.
+    #[serde(default, deserialize_with = "deserialize_optional_f64")]
     pub prg: Option<f64>,
     /// Runner order by selection ID (current race position).
     pub ord: Option<Vec<i64>>,
@@ -845,7 +868,7 @@ pub struct RaceProgressChange {
 }
 
 /// Cricket Change Message (CCM) - live cricket match data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CCM {
     /// Subscription identifier.
     pub id: Option<u64>,
@@ -858,7 +881,7 @@ pub struct CCM {
 }
 
 /// Delta update for a single cricket match within a CCM.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CricketChange {
     /// Betfair event identifier.
@@ -879,14 +902,32 @@ pub struct CricketChange {
 }
 
 /// Jump obstacle location data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Jump {
     /// Jump number.
     #[serde(rename = "J")]
     pub number: i32,
     /// Distance from finish line in meters.
-    #[serde(rename = "L")]
+    #[serde(rename = "L", deserialize_with = "deserialize_f64")]
     pub distance: f64,
+}
+
+fn deserialize_f64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    serde_json::Number::deserialize(deserializer)?
+        .as_f64()
+        .ok_or_else(|| serde::de::Error::custom("number out of range for f64"))
+}
+
+fn deserialize_optional_f64<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    Option::<serde_json::Number>::deserialize(deserializer)?
+        .map(|number| {
+            number
+                .as_f64()
+                .ok_or_else(|| serde::de::Error::custom("number out of range for f64"))
+        })
+        .transpose()
 }
 
 /// Decode a single JSON stream line into a [`StreamMessage`].
@@ -904,6 +945,266 @@ mod tests {
 
     use super::*;
     use crate::common::testing::load_test_json;
+
+    #[rstest]
+    fn test_decimal_preserves_rounding() {
+        let text = include_str!("../../test_data/stream/decimal_compatibility.json");
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        let direct: RunnerChange = serde_json::from_str(text).unwrap();
+        let buffered: RunnerChange = serde_json::from_value(value.clone()).unwrap();
+        let tagged =
+            serde_json::json!({"op": "mcm", "pt": 123, "mc": [{"id": "1.2", "rc": [value]}]});
+
+        let StreamMessage::MarketChange(message) =
+            stream_decode(tagged.to_string().as_bytes()).unwrap()
+        else {
+            panic!("expected market change");
+        };
+
+        let tagged = message.mc.unwrap().remove(0).rc.unwrap().remove(0);
+
+        let numeric = if is_arbitrary_precision() {
+            Decimal::from_str_exact("13.223699999999997").unwrap()
+        } else {
+            Decimal::from_str_exact("13.2237").unwrap()
+        };
+
+        let rounded = Decimal::from_str_exact("0.1234567890123456789012345679").unwrap();
+
+        for (runner, expected_numeric) in [
+            (direct, numeric),
+            (buffered, Decimal::from_str_exact("13.2237").unwrap()),
+            (tagged, numeric),
+        ] {
+            assert_eq!(runner.spn, Some(expected_numeric));
+            assert_eq!(runner.spf, Some(rounded));
+            assert_eq!(runner.hc, Some(rounded));
+            assert_eq!(
+                runner.atb,
+                Some(vec![PV {
+                    price: rounded,
+                    volume: Decimal::new(12500, 4)
+                }])
+            );
+            assert_eq!(runner.atb.unwrap()[0].volume.scale(), 4);
+            assert_eq!(
+                runner.batb,
+                Some(vec![LPV {
+                    level: 3,
+                    price: rounded,
+                    volume: Decimal::new(23750, 4)
+                }])
+            );
+            assert_eq!(runner.batb.unwrap()[0].volume.scale(), 4);
+        }
+    }
+
+    #[rstest]
+    fn test_matched_order_preserves_rounding() {
+        let value = serde_json::json!(["0.12345678901234567890123456789", "1.2500"]);
+        let direct: MatchedOrder = serde_json::from_str(&value.to_string()).unwrap();
+        let buffered: MatchedOrder = serde_json::from_value(value).unwrap();
+        let expected = Decimal::from_str_exact("0.1234567890123456789012345679").unwrap();
+
+        for order in [direct, buffered] {
+            assert_eq!(order.price, expected);
+            assert_eq!(order.size, Decimal::new(12500, 4));
+            assert_eq!(order.size.scale(), 4);
+        }
+    }
+
+    #[rstest]
+    fn test_decimal_routes_preserve_available_precision() {
+        let text = include_str!("../../test_data/stream/decimal_routes.json");
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+
+        let expected_price = if is_arbitrary_precision() {
+            Decimal::from_str_exact("123456789.123456789").unwrap()
+        } else {
+            Decimal::from_str_exact("123456789.12345679").unwrap()
+        };
+
+        let direct: MCM = serde_json::from_str(text).unwrap();
+        let buffered: MCM = serde_json::from_value(value.clone()).unwrap();
+
+        let StreamMessage::MarketChange(tagged) = stream_decode(text.as_bytes()).unwrap() else {
+            panic!("expected market change");
+        };
+
+        let StreamMessage::MarketChange(buffered_tagged) = serde_json::from_value(value).unwrap()
+        else {
+            panic!("expected market change");
+        };
+
+        let direct_scale = u32::from(is_arbitrary_precision());
+        let buffered_scale = serde_json::from_value::<Decimal>(serde_json::json!(2.0))
+            .unwrap()
+            .scale();
+
+        for (message, numeric_scale) in [
+            (direct, direct_scale),
+            (buffered, buffered_scale),
+            (tagged, direct_scale),
+            (buffered_tagged, buffered_scale),
+        ] {
+            let markets = message.mc.unwrap();
+            let runner = &markets[0].rc.as_ref().unwrap()[0];
+            assert_eq!(message.pt, 123);
+            assert_eq!(markets[0].id, "1.2");
+            assert_eq!(runner.id, 7);
+            assert_eq!(
+                runner.hc,
+                Some(Decimal::from_str_exact("-0.1234567890123456789012345678").unwrap())
+            );
+            assert_eq!(
+                runner.atb,
+                Some(vec![PV {
+                    price: expected_price,
+                    volume: Decimal::from(9_007_199_254_740_993_u64)
+                }])
+            );
+            assert_eq!(
+                runner.atl,
+                Some(vec![PV {
+                    price: Decimal::new(2125, 3),
+                    volume: Decimal::from(17)
+                }])
+            );
+            assert_eq!(
+                runner.batb,
+                Some(vec![LPV {
+                    level: 3,
+                    price: Decimal::new(4875, 3),
+                    volume: Decimal::from(29)
+                }])
+            );
+            assert_eq!(runner.spn, None);
+            assert_eq!(runner.spf, Some(Decimal::new(125, 1)));
+            let other = &markets[0].rc.as_ref().unwrap()[1];
+            assert_eq!(other.id, 8);
+            assert_eq!(other.hc, Some(Decimal::from(2)));
+            assert_eq!(other.hc.unwrap().scale(), numeric_scale);
+            assert_eq!(
+                crate::common::parse::make_symbol(&markets[0].id, other.id, other.hc.unwrap())
+                    .as_str(),
+                if numeric_scale == 0 {
+                    "1.2-8-2"
+                } else {
+                    "1.2-8-2.0"
+                }
+            );
+        }
+    }
+
+    fn is_arbitrary_precision() -> bool {
+        serde_json::from_str::<serde_json::Number>("1.2500")
+            .unwrap()
+            .to_string()
+            == "1.2500"
+    }
+
+    #[rstest]
+    fn test_matched_order_decimal_routes() {
+        let value =
+            serde_json::json!(["0.1234567890123456789012345678", 9_007_199_254_740_993_u64]);
+
+        let expected = MatchedOrder {
+            price: Decimal::from_str_exact("0.1234567890123456789012345678").unwrap(),
+            size: Decimal::from(9_007_199_254_740_993_u64),
+        };
+
+        assert_eq!(
+            serde_json::from_str::<MatchedOrder>(&value.to_string()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            serde_json::from_value::<MatchedOrder>(value).unwrap(),
+            expected
+        );
+
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!(true),
+        ] {
+            assert!(
+                serde_json::from_value::<MatchedOrder>(serde_json::json!([invalid, 1])).is_err()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case("1e400")]
+    #[case("-1e400")]
+    fn test_deserialize_numeric_out_of_range(#[case] input: &str) {
+        let required = deserialize_f64(&mut serde_json::Deserializer::from_str(input));
+        let optional = deserialize_optional_f64(&mut serde_json::Deserializer::from_str(input));
+
+        assert!(required.is_err());
+        assert!(optional.is_err());
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_stream_decode_race_optional_floats(#[case] explicit_null: bool) {
+        let runner = if explicit_null {
+            serde_json::json!({"lat": null, "long": null, "spd": null, "prg": null, "sfq": null})
+        } else {
+            serde_json::json!({})
+        };
+        let progress = if explicit_null {
+            serde_json::json!({"st": null, "rt": null, "spd": null, "prg": null})
+        } else {
+            serde_json::json!({})
+        };
+        let json = serde_json::json!({
+            "op": "rcm", "pt": 123, "rc": [{"rrc": [runner], "rpc": progress}]
+        });
+        let StreamMessage::RaceChange(message) =
+            stream_decode(json.to_string().as_bytes()).unwrap()
+        else {
+            panic!("Expected race change");
+        };
+        let races = message.rc.unwrap();
+        let runner = &races[0].rrc.as_ref().unwrap()[0];
+        let progress = races[0].rpc.as_ref().unwrap();
+
+        assert_eq!(
+            (runner.lat, runner.lng, runner.spd, runner.prg, runner.sfq),
+            (None, None, None, None, None)
+        );
+        assert_eq!(
+            (progress.st, progress.rt, progress.spd, progress.prg),
+            (None, None, None, None)
+        );
+    }
+
+    #[rstest]
+    #[case(serde_json::json!({"J": 2}))]
+    #[case(serde_json::json!({"J": 2, "L": null}))]
+    #[case(serde_json::json!({"J": 2, "L": "370.1"}))]
+    #[case(serde_json::json!({"J": 2, "L": {"number": "370.1"}}))]
+    fn test_stream_decode_jump_requires_number(#[case] jump: serde_json::Value) {
+        let json = serde_json::json!({
+            "op": "rcm", "pt": 123, "rc": [{"rpc": {"J": [jump]}}]
+        });
+
+        assert!(stream_decode(json.to_string().as_bytes()).is_err());
+    }
+
+    #[rstest]
+    fn test_jump_serialization() {
+        let jump = Jump {
+            number: 2,
+            distance: 370.1,
+        };
+
+        assert_eq!(
+            serde_json::to_value(jump).unwrap(),
+            serde_json::json!({"J": 2, "L": 370.1})
+        );
+    }
 
     #[rstest]
     #[case("stream/ocm_NEW_FULL_IMAGE.json")]
@@ -1072,6 +1373,10 @@ mod tests {
                     "spf":"NaN",
                     "ltp":5.0,
                     "tv":10.63
+                }, {
+                    "id":96146808,
+                    "spn":6.75,
+                    "spf":7.5e-1
                 }]
             }]
         }"#;
@@ -1085,6 +1390,9 @@ mod tests {
                 assert_eq!(rc.spf, None);
                 assert_eq!(rc.ltp, Some(Decimal::new(50, 1)));
                 assert_eq!(rc.tv, Some(Decimal::new(1063, 2)));
+                let rc = &mcm.mc.as_ref().unwrap()[0].rc.as_ref().unwrap()[1];
+                assert_eq!(rc.spn, Some(Decimal::new(675, 2)));
+                assert_eq!(rc.spf, Some(Decimal::new(75, 2)));
             }
             other => panic!("Expected MarketChange, was {other:?}"),
         }
@@ -1120,7 +1428,7 @@ mod tests {
 
                 let runners = race.rrc.as_ref().unwrap();
                 assert_eq!(runners.len(), 1);
-                assert_eq!(runners[0].id, Some(7390417));
+                assert_eq!(runners[0].id, Some(7_390_417));
                 assert!((runners[0].lat.unwrap() - 51.4189543).abs() < 1e-6);
                 assert!((runners[0].spd.unwrap() - 17.8).abs() < 1e-6);
                 assert!((runners[0].sfq.unwrap() - 2.07).abs() < 1e-6);
@@ -1132,7 +1440,7 @@ mod tests {
 
                 let order = progress.ord.as_ref().unwrap();
                 assert_eq!(order.len(), 5);
-                assert_eq!(order[0], 7390417);
+                assert_eq!(order[0], 7_390_417);
 
                 let jumps = progress.jumps.as_ref().unwrap();
                 assert_eq!(jumps.len(), 2);
@@ -1154,7 +1462,10 @@ mod tests {
                 assert_eq!(runners.len(), 5);
 
                 let ids: Vec<i64> = runners.iter().filter_map(|r| r.id).collect();
-                assert_eq!(ids, vec![35467839, 24947967, 299569, 31422647, 41694785]);
+                assert_eq!(
+                    ids,
+                    vec![35_467_839, 24_947_967, 299_569, 31_422_647, 41_694_785]
+                );
             }
             other => panic!("Expected RaceChange, was {other:?}"),
         }

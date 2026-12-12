@@ -21,12 +21,13 @@
 use alloy_primitives::U256;
 
 use super::{PoolProfiler, error::PoolEventKind};
+use crate::defi::tick_map::full_math::FullMath;
 
 /// Configuration for size estimation algorithms.
 ///
 /// Controls the behavior of the binary search algorithm including convergence
 /// criteria and adaptive bound expansion.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct EstimationConfig {
     /// Enable adaptive upper bound expansion during binary search (default: true).
     pub enable_adaptive_bounds: bool,
@@ -53,7 +54,7 @@ impl Default for EstimationConfig {
 ///
 /// Contains diagnostics about the binary search process including
 /// convergence information, iterations taken, bounds used, and final accuracy.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -99,6 +100,7 @@ impl SizeForImpactResult {
         if self.target_impact_bps == 0 {
             return 100.0;
         }
+
         let diff = f64::from(self.actual_impact_bps.abs_diff(self.target_impact_bps));
         let target = f64::from(self.target_impact_bps);
         100.0 - (diff / target * 100.0).min(100.0)
@@ -108,7 +110,7 @@ impl SizeForImpactResult {
 /// Internal state from binary search algorithm.
 ///
 /// Captures all binary search tracking information without timing overhead.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct BinarySearchState {
     /// Final lower bound when search terminated.
     low: U256,
@@ -131,7 +133,12 @@ struct BinarySearchState {
 /// Uses active liquidity, the current square root price, swap direction, and target impact in basis
 /// points, then applies a fixed 2x safety factor. Set `zero_for_one` to `true` for token0-to-token1
 /// swaps. The binary search refines the estimate.
+/// The estimate is clamped to `[10^6, 10^30]` raw token units.
 #[must_use]
+#[allow(
+    clippy::missing_panics_doc,
+    reason = "u128 liquidity times U160 price times u32 impact divided by 2^96 * 10000 fits U256"
+)]
 pub fn estimate_max_size_for_impact(
     profiler: &PoolProfiler,
     impact_bps: u32,
@@ -143,20 +150,24 @@ pub fn estimate_max_size_for_impact(
     }
 
     let sqrt_price = U256::from(profiler.state.price_sqrt_ratio_x96);
-    let q96 = U256::from(1u128) << 96;
+    let q96 = U256::from(1_u128) << 96;
     let liquidity_u256 = U256::from(liquidity);
     let impact_ratio = U256::from(impact_bps);
-
     let base = if zero_for_one {
         (liquidity_u256 * q96 * impact_ratio) / (sqrt_price * U256::from(10000))
     } else {
-        (liquidity_u256 * sqrt_price * impact_ratio) / (q96 * U256::from(10000))
+        FullMath::mul_div(
+            liquidity_u256,
+            sqrt_price * impact_ratio,
+            q96 * U256::from(10000),
+        )
+        .expect("Size estimate from u128 liquidity, U160 price, and u32 impact fits U256")
     };
 
     // 2x safety factor, clamp to reasonable range
     let doubled = base * U256::from(2);
     let min_val = U256::from(1_000_000);
-    let max_val = U256::from(1_000_000_000_000_000_000_000_000_000_000u128);
+    let max_val = U256::from(1_000_000_000_000_000_000_000_000_000_000_u128);
 
     if doubled < min_val {
         min_val
@@ -174,7 +185,7 @@ pub fn estimate_max_size_for_impact(
 ///
 /// # Errors
 ///
-/// Returns error if:
+/// Returns an error if:
 /// - The pool is not initialized.
 /// - The swap simulation fails.
 /// - The trade info or slippage calculation fails.
@@ -213,6 +224,7 @@ fn binary_search_for_size(
     if impact_bps > 10000 {
         anyhow::bail!("Impact cannot exceed 100% (10000 bps)");
     }
+
     profiler.check_if_initialized(PoolEventKind::Swap)?;
 
     // Estimate initial bounds
@@ -231,7 +243,6 @@ fn binary_search_for_size(
 
         // Calculate midpoint
         let mid = (low + high) / U256::from(2);
-
         if mid.is_zero() {
             break;
         }
@@ -258,13 +269,10 @@ fn binary_search_for_size(
         if slippage_mid < impact_bps {
             low = mid;
 
-            // Adaptive expansion: only expand when midpoint is in the top 20% of the range
-            // This indicates we're approaching the upper bound
-            let range = high - low;
-            let threshold = range / U256::from(5); // 20% of range
-
+            // Adaptive expansion: only expand when the midpoint is within the top 20% of the
+            // upper bound, which indicates the target lies at or beyond it.
             if config.enable_adaptive_bounds
-                && high - mid <= threshold
+                && high - mid <= high / U256::from(5)
                 && expansions < config.max_bound_expansions
             {
                 high *= U256::from(2);
@@ -315,7 +323,7 @@ fn binary_search_for_size(
 ///
 /// # Errors
 ///
-/// Returns error if:
+/// Returns an error if:
 /// - The target impact is zero or exceeds 10,000 basis points.
 /// - The pool is not initialized.
 pub fn size_for_impact_bps(
@@ -336,7 +344,7 @@ pub fn size_for_impact_bps(
 ///
 /// # Errors
 ///
-/// Returns error if:
+/// Returns an error if:
 /// - The target impact is zero or exceeds 10,000 basis points.
 /// - The pool is not initialized.
 /// - The final slippage calculation fails.

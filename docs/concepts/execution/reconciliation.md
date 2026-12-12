@@ -1,12 +1,12 @@
 # Execution Reconciliation
 
-Execution reconciliation aligns the venue's actual order and position state with the system's
-internal event-sourced state. Use this guide to understand startup state recovery and the
-continuous checks that detect runtime discrepancies.
+Execution reconciliation aligns the venue's order and position state with the system's event-sourced state.
+
+- [Startup reconciliation](reconciliation_startup.md) covers recovery before actors and strategies start.
+- [Runtime reconciliation](reconciliation_runtime.md) covers polling, late evidence, and query limits.
 
 Unresolved live command outcomes are one source of state divergence. For how Nautilus classifies
-local failures, definitive results, and unknown outcomes, see
-[Command outcomes](policies.md#command-outcomes).
+local failures, definitive results, and unknown outcomes, see [Command outcomes](policies.md#command-outcomes).
 
 For the complete node lifecycle, see [Live trading](../live.md). For the available settings and
 recommended values, see
@@ -22,10 +22,35 @@ Two scenarios:
 - **Cached state exists**: report data generates missing events to align the state.
 - **No cached state**: all orders and positions at the venue are generated from scratch.
 
+:::info[Position reports at startup]
+**During startup reconciliation, the engine aligns to an explicit position report within
+reconciliation tolerances or fails closed.**
+
+Authoritative position reports:
+
+- An explicit open report, including quantity and direction.
+- An explicit flat report.
+
+Not evidence of a flat position:
+
+- A missing report.
+- A null quantity.
+- A venue that does not publish positions.
+
+The fill window does not decide whether the report is authoritative. See
+[Missing position reports](reconciliation_runtime.md#missing-position-reports) for the runtime rule.
+
+By default, `generate_missing_orders` is enabled. The engine generates the
+orders and fills needed to align local state to the report. Disabling generation
+does not allow an unresolved report through startup.
+
+This guarantee covers reports included by the position-report and instrument
+filters, with reconciliation enabled. Unresolved reports prevent actors and strategies from starting.
+:::
+
 :::tip
 Persist all execution events to the cache database. This reduces reliance on venue history
-and gives reconciliation the retained order and position state needed to interpret short history
-windows.
+and gives reconciliation the retained order and position state needed to interpret short history windows.
 :::
 
 ### Component responsibilities
@@ -34,9 +59,9 @@ windows.
 activity, retries, and fill identities, interprets cached state, and prepares reconciliation events.
 `ExecutionEngine` applies events to orders and positions and handles individual execution reports.
 
-The UML diagram shows ownership and dependencies. A filled diamond denotes ownership; dashed arrows
-point from a caller to a component it uses. The kernel owns the engine and shared cache; it is omitted
-here to focus on reconciliation.
+The UML diagram shows ownership and dependencies. A filled diamond denotes ownership. Dashed arrows point from
+a caller to a component it uses. The kernel owns the engine and shared cache. It is omitted here to focus on
+reconciliation.
 
 ```mermaid
 classDiagram
@@ -66,9 +91,9 @@ classDiagram
     ExecutionEngine ..> Cache : updates orders and positions
 ```
 
-The live client facade shares one adapter instance between the node and engine. Pending report
-requests can retain client borrows while the event loop handles other work. Instrument updates are
-deferred until those borrows are released, then flushed on request completion or cancellation.
+The live client facade shares one adapter instance between the node and engine. Pending report requests can
+keep client borrows while the event loop handles other work. Instrument updates are deferred until those
+borrows are released, then flushed on request completion or cancellation.
 
 Within `nautilus-live`, the source modules divide these responsibilities as follows:
 
@@ -82,20 +107,28 @@ Within `nautilus-live`, the source modules divide these responsibilities as foll
 The separate `nautilus_execution::reconciliation` module supplies report-to-event and arithmetic
 operations shared with the execution engine.
 
-At startup, the manager publishes raw reports, applies order and fill events, verifies historical
-fill application, and then evaluates positions against the updated cache. During continuous
-position checks, the node coordinates authoritative fill queries and dispatch before asking the
-manager to generate synthetic events. Activity revisions detect local changes during requests or
-callbacks; applying authoritative fills defers synthetic reconciliation until a fresh position report.
+Reconciliation follows different paths at startup and during continuous checks:
 
-The manager remains available without the `node` feature. Standalone callers can use its individual
-polling methods and apply the returned events themselves. Standalone position polling directly
-returns synthetic discrepancy events; the node adds the authoritative-fill recovery sequence.
+- **Startup**: the manager publishes raw reports, applies order and fill events, verifies historical
+  fill application, and then evaluates positions against the updated cache.
+- **Continuous position checks**: the node coordinates authoritative fill queries and dispatch before asking
+  the manager to generate synthetic events. Activity revisions detect local changes during requests or
+  callbacks. Applying authoritative fills defers synthetic reconciliation until a fresh position report.
+
+A fill that fails preparation or that the engine does not apply also defers synthetic reconciliation. This
+deferral lasts only until `position_check_threshold_ms` has passed since its first failure. Later checks skip
+that fill and reconcile the position synthetically. Each check stops at the first such fill for an instrument
+and account, so each refused fill delays the fallback by at least one check. If a skipped fill later applies
+through another path (such as the execution stream), it can add to the synthetic correction. The next position
+check reconciles the difference.
+
+The manager stays available without the `node` feature. Standalone callers can use its individual polling
+methods and apply the returned events themselves. Standalone position polling directly returns synthetic
+discrepancy events. The node adds the authoritative-fill recovery sequence.
 
 ### Execution-client origins
 
-An **execution-client origin** is a write-once binding between an order and the client responsible
-for its execution.
+An **execution-client origin** is a write-once binding between an order and the client responsible for its execution.
 
 An origin is recorded:
 
@@ -109,24 +142,25 @@ An origin is recorded:
 An origin may be absent for:
 
 - Cache data written before resolved origins were persisted.
-- External orders whose runtime report does not identify exactly one registered client by account
-  and instrument venue.
+- Orders restored after an origin write failed or the process exited before it committed.
+- External orders whose runtime report does not identify exactly one registered client by account and instrument venue.
 - Synthetic reconciliation orders.
 
-The built-in cache backends enqueue a resolved origin for persistence before transport. Their
-writes remain asynchronous, so enqueue order does not guarantee that the origin is durable before
-the order reaches the client.
+The built-in cache backends attempt to enqueue a resolved origin for persistence before transport.
+Enqueue failures are logged without blocking transport. These writes are asynchronous, so enqueue order
+does not guarantee that the origin is durable before the order reaches the client.
 
-At startup, each client's mass status is checked against the cached origins: an order the client
-reports is expected to be bound to that same client. A missing origin logs an aggregated warning
-and remains compatible with existing cache data. A conflicting origin logs an aggregated
-deprecation warning and reconciles for compatibility. A future release rejects the conflict as a
-startup error. See the origin rows in
-[Startup reconciliation](#startup-reconciliation).
+At startup, each client's mass status is checked against the cached origins. An order the client reports is
+expected to be bound to that same client.
+
+- **Missing origin**: logs an aggregated warning and stays compatible with existing cache data.
+- **Conflicting origin**: logs an aggregated deprecation warning and reconciles for compatibility.
+  A future release rejects the conflict as a startup error.
+
+See the origin rows in [Startup scenarios](reconciliation_startup.md#startup-scenarios).
 
 This is separate from [external order claims](#external-order-creation), which attribute
-venue-sourced orders to a *strategy*. The execution-client origin records which *client* an order
-belongs to.
+venue-sourced orders to a *strategy*. The execution-client origin records which *client* an order belongs to.
 
 ### Reconciliation reports
 
@@ -139,35 +173,112 @@ history can instead use [order-only fill projection](#order-only-fill-projection
 | `OrderStatusReport`    | Order state update.      | Creates an order and infers any reported fill.       |
 | `FillReport`           | Standalone fill.         | Creates a market order, then applies fill metadata.  |
 | `OrderWithFills`       | Order state plus fills.  | Creates an order, applies fills, and infers residue. |
-| `PositionStatusReport` | Venue position snapshot. | Logs the report; positions remain fill-derived.      |
+| `PositionStatusReport` | Venue position snapshot. | Logs the report. Positions stay fill-derived.        |
+
+When a `FillReport` has no cached order, the execution engine creates a market order tagged `FILL_REPORT`.
+Each distinct trade can increase its quantity, including after an earlier fill closes the order.
+Status reports do not generate inferred fills for these orders or cap their quantity against later distinct trades.
+Replaying an unchanged fill leaves order and position totals unchanged.
+Orders without this marker retain their existing overfill checks.
+Older versions that reject additional fills on filled orders cannot replay these order histories.
+
+Clients that require authoritative fills, such as OKX, do not infer executions from order status.
+Missing fills and dependent status transitions wait for venue fill reports or private fill events.
+An uncached runtime order status creates and accepts the order while its executions remain pending.
 
 #### When to use each variant
 
 Adapters choose the variant that matches the venue event:
 
-- Use `OrderStatusReport` for order lifecycle updates when fill details arrive on a separate
-  stream.
+- Use `OrderStatusReport` for order lifecycle updates when fill details arrive on a separate stream.
 - Use `FillReport` for a venue-initiated closure that has a fill but no user-level order.
   Hyperliquid liquidations follow this pattern.
 - Use `OrderWithFills` when one venue event contains both an order status and its fills. Binance
   Futures uses this for exchange-generated ADL, liquidation, and settlement orders.
 
+Streamed `OrderWithFills` reports can infer fill voids from a lower cumulative filled quantity only
+when their status is `VOIDED`. Use mass status for authoritative snapshot corrections.
+
+### Snapshot freshness and fill corrections
+
+A snapshot must not undo a fill that occurs after the state it describes. Receiving a snapshot after a stream
+event does not make the snapshot newer: REST requests and stream delivery can overlap during recovery. For
+example, a request can observe zero filled quantity. A stream can then deliver a fill of five units, and the
+older response can arrive last. Interpreting that response as a correction would wrongly void the five units.
+
+Snapshot corrections require a distinction between:
+
+- **A snapshot that predates a fill**: its lower filled quantity does not establish that the fill was voided.
+- **A snapshot that covers the fill and reports a reduction**: the reduction can represent a
+  genuine correction, derived from retained fill history.
+- **An explicit venue fill-void event**: process it under the
+  [OrderFillVoided contract](../events/order_fill_voided.md), including its identity, quantity,
+  and ordering checks. It does not depend on inferring a correction from a snapshot total.
+
+Timestamp meaning matters when establishing coverage:
+
+- The Derive adapter reports an order-update timestamp.
+- Betfair's `matchedDate` describes the last match, not the time of a snapshot or correction.
+
+Response arrival time, equal timestamps, or timestamps from different clocks do not by themselves
+prove that a snapshot includes a fill.
+
+Rejecting a genuine correction as stale can leave local filled quantity and exposure overstated
+until later reconciliation resolves the discrepancy. Conversely, a stale snapshot carrying a
+misleadingly newer timestamp can still cause a false void if freshness checks trust that timestamp.
+
+The execution engine applies mass-status filled-quantity decreases to retained fills even when the
+snapshot contains no companion trades.
+
+**Overlapping fill activity**: collection starts at `ExecutionMassStatus.ts_init`. The engine automatically
+skips an order snapshot when a cached fill or fill void has a local initialization timestamp at or after that
+boundary. This skips all changes from that order report, including status, quantity, and price updates.
+
+The engine still publishes the raw report and processes companion trades through normal
+deduplication. It does not queue the skipped snapshot. A later snapshot can apply a genuine
+correction once collection starts after the cached fill activity. The skip requires no
+configuration and does not suppress explicit fill-void events.
+
+This protection applies to runtime mass-status handling in `ExecutionEngine`. Startup reconciliation
+uses `ExecutionManager`, which does not apply this timestamp boundary.
+
+For runtime protection, adapters must capture the mass-status timestamp before collecting reports, using the
+same local clock as fill events. This boundary protects against overlapping local activity. It cannot detect
+venue state that is already stale when collection starts.
+
 ### Order-only fill projection
 
-During startup reconciliation, a bounded historical report can prove an order's status and filled
-quantity without proving that its fill belongs in the current position lifecycle. The engine then
-projects the `OrderFilled` event onto the order only. The order reaches the exact reported state,
-while the fill does not create or change a position and does not update portfolio economics.
+During startup reconciliation, a bounded historical fill normally updates only order state when its
+instrument has no in-scope explicit position report. Omission is not a flat report. Explicit closing fills
+can reduce a retained position under the [retained closing recovery](reconciliation_startup.md#retained-closing-recovery) rules.
 
-This projection applies only to reconciliation recovery. Raw reports remain available, and an
-authoritative position report can reconcile the current venue position separately. See
-[Bounded history safety](#bounded-history-safety) for the required evidence.
+An explicit position report, open or flat, is the quantity target. The engine applies the available fills,
+generates the difference when configured, or leaves the position unresolved.
+
+This projection applies only to reconciliation recovery. Raw reports stay available. Setting
+`filter_position_reports` makes bounded historical fills order-only, even when the mass status contains
+position reports. See [Bounded history safety](reconciliation_startup.md#bounded-history-safety) for the undeclared-window exception
+and retained-fill rules.
 
 ### External order creation
 
 When a report references an order that is absent from the cache, the engine creates an **external
 order**. This covers venue-initiated ADL, liquidation, or settlement, orders placed by another
 process, and orders not yet observed locally.
+
+**Missing limit prices.** When creating an external limit order from a report that omits the price,
+reconciliation sets the limit price to `0` and adds the `RECONCILIATION_PRICE_UNKNOWN` tag if all three conditions hold.
+
+- The reported status is canceled, rejected, or expired.
+- The reported filled quantity is zero.
+- No accompanying fill has a nonzero quantity.
+
+Later reconciliation reports leave the tagged placeholder in place. While the tag is present,
+the order skips slippage calculations, and reconciliation excludes the placeholder from inferred
+fill prices. Reconciliation also excludes a reported limit price of zero because it may echo the
+cached placeholder. A reported average fill price, including zero, remains valid fill evidence.
+
+If the order is already cached, a report that omits the price leaves the cached limit price in place.
 
 The naming distinguishes configuration intent from live ownership state:
 
@@ -176,15 +287,16 @@ The naming distinguishes configuration intent from live ownership state:
 - An **external order claim** is an active cache entry that maps one `InstrumentId` to one `StrategyId`.
   The code uses `external_order_claims` for the collection of these live entries.
 
-Live strategy registration materializes the configured instrument IDs with
-`register_external_order_claims`. This operation is additive and strict: it rejects a repeated
-instrument or any instrument that already has a claim, including a claim for the same strategy.
+Live strategy registration materializes the configured instrument IDs with `register_external_order_claims`.
+This operation is additive and strict. It rejects a repeated instrument or any instrument that already has a
+claim, including a claim for the same strategy.
 
 The strategy method `set_external_order_instrument_ids(...)` delegates to the cache operation
-`set_external_order_claims`. This operation treats its input as the strategy's complete desired
-active set. It can retain or release that strategy's existing claims and acquire unclaimed
-instruments, but it cannot take a claim from another strategy. Validation covers the complete input
-before changing the cache, so a conflict leaves every existing claim unchanged.
+`set_external_order_claims`. This operation treats its input as the strategy's complete desired active set. It
+can keep or release that strategy's existing claims and acquire unclaimed instruments, but it cannot take a
+claim from another strategy.
+
+Validation covers the complete input before changing the cache, so a conflict leaves each existing claim unchanged.
 
 The `ExecutionManager` and `ExecutionEngine` read the same canonical claim map from the cache when
 they process external reports. They assign an external order to:
@@ -192,14 +304,15 @@ they process external reports. They assign an external order to:
 - The strategy identified by the active claim for the report's instrument.
 - The `EXTERNAL` strategy as a default fallback.
 
-An active-claim update is therefore visible to both components without a coordination message. The
-claim present when an external order is created determines the assignment. Existing cached orders
-keep their assigned `StrategyId`; changing a claim does not reassign them.
+An active-claim update is thus visible to both components without a coordination message. The claim present
+when an external order is created determines the assignment. Existing cached orders keep their assigned
+`StrategyId`. Changing a claim does not reassign them.
 
-Transferring an instrument between strategies requires the current owner to release it before the
-new owner claims it. There is no atomic handoff across strategies. A report processed between the
-release and acquisition has no active claim and is assigned to `EXTERNAL`. Cache resets preserve
-active claims so registered routing remains configured, while retiring a strategy clears its claims.
+To transfer an instrument between strategies, the current owner must release it before the new owner claims
+it. The handoff across strategies is not atomic. A report processed between the release and acquisition has no
+active claim and is assigned to `EXTERNAL`.
+
+Cache resets preserve active claims so registered routing stays configured, while retiring a strategy clears its claims.
 
 The external order uses the report's `client_order_id` when present and otherwise derives one from
 the `venue_order_id`. The engine adds the order to the cache, registers its venue order ID, and
@@ -215,9 +328,9 @@ A strategy can use reduce-only fills to reduce inherited `EXTERNAL` inventory un
 
 #### Position selection
 
-Existing cached position links remain authoritative. Without a cached link, a reduce-only fill
-uses the strategy's own open position when available. If that position is absent or closed, the
-engine looks for positions that meet all of these conditions:
+Existing cached position links stay authoritative. Without a cached link, a reduce-only fill uses the
+strategy's own open position when available. If that position is absent or closed, the engine looks for
+positions that meet all of these conditions:
 
 - Belong to `EXTERNAL` and use NETTING.
 - Are open on the opposite side of the fill.
@@ -225,13 +338,12 @@ engine looks for positions that meet all of these conditions:
 
 The engine selects a fallback only when **exactly one** position matches. The fill quantity must
 not exceed that position's quantity, though the order's remaining quantity can be larger.
-If no safe fallback exists, an otherwise valid fill updates the order but neither opens nor
-updates a position.
+If no safe fallback exists, an otherwise valid fill updates the order but neither opens nor updates a position.
 
 #### Ownership and events
 
-After a successful reduction, the engine links the order to the external position so subsequent
-fills use the same target. The position retains `EXTERNAL` ownership:
+After a successful reduction, the engine links the order to the external position so subsequent fills use the
+same target. The position keeps `EXTERNAL` ownership:
 
 - `OrderFilled` keeps the reducing strategy's ID and identifies the external position.
 - `PositionChanged` and `PositionClosed` use the `EXTERNAL` strategy's event topic.
@@ -247,11 +359,10 @@ it repairs order history without changing the position.
 
 ## Reconciliation configuration
 
-Unless `reconciliation` is set to false, the live node runs startup reconciliation for each
-execution client. The `reconciliation_lookback_mins` parameter controls how far back it requests
-history through the execution engine. Startup enablement and polling intervals belong to the node's
-`LiveExecutionEngineConfig`; the manager receives the thresholds, retry limits, filters, and lookbacks
-used to make reconciliation decisions.
+Unless `reconciliation` is set to false, the live node runs startup reconciliation for each execution client.
+The `reconciliation_lookback_mins` parameter controls how far back it requests history through the execution
+engine. Startup enablement and polling intervals belong to the node's `LiveExecutionEngineConfig`. The manager
+receives the thresholds, retry limits, filters, and lookbacks used to make reconciliation decisions.
 
 :::tip
 Leave `reconciliation_lookback_mins` unset to use the adapter's documented default. Many adapters
@@ -260,386 +371,138 @@ match venue retention and request limits. See the integration guide for the sele
 :::
 
 :::warning
-A bounded history window can begin after the fill that opened a position. When an adapter declares
-the lower bound in its mass status, the engine applies historical fill economics only when the
-bounded report set and retained state prove a coherent position transition. Adapters that do not
-declare the bound use the compatibility fill-adjustment path, which can generate synthetic events
-with information loss. Some venues also filter or drop older execution data.
+A bounded history window can begin after the fill that opened a position. Some venues also filter
+or drop older execution data. That does not change the position-report rule above: an explicit
+report is still the quantity target.
 :::
+
+For all live trading options, see the `LiveExecutionEngineConfig`
+[API reference](/docs/python-api-latest/config.html#nautilus_trader.live.LiveExecutionEngineConfig).
+
+### Order ownership and tags
 
 Each strategy can configure `external_order_instrument_ids` as its intent to claim venue-sourced
 external orders and materialized reconciliation activity for specific instruments. Live strategy
 registration materializes that intent as active claims, which the strategy can replace at runtime.
 This lets a strategy resume managing open orders and positions when no cached state exists.
 
-Unclaimed external orders use strategy ID `EXTERNAL` with tag `VENUE`. Unclaimed orders
-generated during position reconciliation use strategy ID `EXTERNAL` with tag `RECONCILIATION`.
-Claimed orders and fills use the claiming strategy ID and have no external/reconciliation tag,
-so the strategy can continue managing the recovered state.
+An external order's strategy ID and origin tag depend on its source and on whether a strategy
+claims its instrument. Claimed orders and fills use the claiming strategy ID, so the strategy can
+continue managing the recovered state.
+
+| Order source                  | Unclaimed                        | Claimed                                 |
+| ----------------------------- | -------------------------------- | --------------------------------------- |
+| Venue order                   | `EXTERNAL`, tag `VENUE`          | Claiming strategy, no origin tag        |
+| Position reconciliation order | `EXTERNAL`, tag `RECONCILIATION` | Claiming strategy, tag `RECONCILIATION` |
 
 :::tip
 To detect unclaimed external orders in your strategy, check `order.strategy_id.value == "EXTERNAL"`.
 Ownership does not exclude these orders from position tracking or portfolio calculations. Historical
-fills still follow the [bounded history safety](#bounded-history-safety) rules when applicable.
+fills still follow the [bounded history safety](reconciliation_startup.md#bounded-history-safety) rules when applicable.
 :::
-
-For all live trading options, see the `LiveExecutionEngineConfig`
-[API reference](/docs/python-api-latest/config.html#nautilus_trader.live.LiveExecutionEngineConfig).
 
 ### Instrument availability
 
-Adapters parse reconciliation reports using the instrument, so every instrument a report references
-must already be loaded. Adapters do not fetch missing instruments from the venue during
-reconciliation.
+Adapters parse reconciliation reports using the instrument, so each instrument a report references must
+already be loaded. Adapters do not fetch missing instruments from the venue during reconciliation.
 
 Instrument scope comes from the adapter's provider config rather than the engine.
 `InstrumentProviderConfig.load_ids` decides which instruments the adapter holds, while
 `reconciliation_instrument_ids` filters reports only after the adapter has produced them.
 
-Reports for instruments outside an explicit `load_ids` scope are expected: they are dropped at debug
-level, so a node scoped to one instrument stays quiet about the rest of the venue. An in-scope
-instrument that does not resolve means something is wrong, whether it was named in `load_ids` or
-covered by `load_all=True`, and the outcome depends on what the report describes:
+Reports for instruments outside an explicit `load_ids` scope are expected and dropped at debug level. Thus, a
+node scoped to one instrument stays quiet about the rest of the venue. An in-scope instrument that does not
+resolve means something is wrong, whether it was named in `load_ids` or covered by `load_all=True`. The
+outcome depends on what the report describes:
 
 - An open order or position report fails reconciliation, so the system does not start. A live
   position that cannot be priced is never silently dropped.
 - A closed or historical record logs a warning instead of aborting startup. When the adapter
   declares a bounded history, the record also marks the report set incomplete, applying the
-  [bounded history safety](#bounded-history-safety) rules. Expiries routinely retire instruments
+  [bounded history safety](reconciliation_startup.md#bounded-history-safety) rules. Expiries routinely retire instruments
   that older fills still reference.
-
-## Reconciliation procedure
-
-All adapter execution clients follow the same reconciliation procedure, calling three methods
-to produce an execution mass status:
-
-- `generate_order_status_reports`
-- `generate_fill_reports`
-- `generate_position_status_reports`
-
-```mermaid
-flowchart TD
-    Start[Startup Reconciliation] --> Fetch[Fetch venue reports<br/>orders, fills, positions]
-    Fetch --> Dedup[Deduplicate reports<br/>log warnings for duplicates]
-    Dedup --> Orders[Order Reconciliation<br/>align order states, generate missing events]
-    Orders --> Fills[Fill Reconciliation<br/>verify fills, generate missing OrderFilled events]
-    Fills --> Pos[Position Reconciliation<br/>compare net positions per instrument]
-    Pos --> Match{Positions<br/>match venue?}
-    Match -->|Yes| Done[Reconciliation complete<br/>system ready for trading]
-    Match -->|No| Gen[Generate missing orders<br/>strategy: EXTERNAL, tag: RECONCILIATION]
-    Gen --> Done
-```
-
-These reports represent external reality. The procedure processes them in the order shown so each
-position check builds on reconciled order and fill state.
-
-### Mass-status history contract
-
-An `ExecutionMassStatus` can declare the provenance of its historical reports:
-
-- `lookback_start=None` means that the adapter has not declared an explicit lower time bound.
-- `lookback_start=Some(timestamp)` means that historical order and fill reports exclude venue
-  activity before that timestamp.
-- `reports_complete=true` means that every order, fill, and position source needed to interpret
-  the bounded history completed and all required records were mapped successfully.
-
-An adapter can still return authoritative active orders when a historical source fails. It marks
-the mass status incomplete so the engine can recover those orders without treating the partial
-history as proof of position or portfolio economics.
-
-### Report deduplication
-
-- Deduplicates order reports within the batch and logs warnings.
-- Logs duplicate trade IDs as warnings for investigation.
-
-### Order reconciliation
-
-- Generates and applies events to move orders from cached state to current state.
-- Generates external order events for unrecognized client order IDs or reports missing a client
-  order ID.
-
-### Fill reconciliation
-
-- Infers `OrderFilled` events for missing trade reports.
-- Verifies fill report data consistency with tolerance-based price and commission comparisons.
-
-### Position reconciliation
-
-- Matches the net position per account and instrument against venue position reports using
-  instrument precision.
-- Generates external order events when order reconciliation leaves a position that differs from
-  the venue.
-- When `generate_missing_orders` is enabled (default: True), generates orders with strategy ID
-  `EXTERNAL` and tag `RECONCILIATION` to align discrepancies.
-- Logs a warning when NETTING ownership is split across multiple strategies for the same account
-  and instrument, since venue position reports are account-level net positions.
-
-When generating reconciliation orders, the engine uses this price hierarchy:
-
-1. **Calculated reconciliation price** (preferred): targets the correct average position.
-1. **Market mid-price**: uses the current bid-ask midpoint.
-1. **Current position average**: uses the existing position's average price.
-1. **MARKET order** (last resort): used only when no price data exists (no positions, no market data).
-
-The engine uses LIMIT orders when a price can be determined (cases 1-3) to preserve PnL accuracy
-and skips zero quantity differences after precision rounding.
-
-### Fill adjustment without an explicit report bound
-
-For compatibility, a mass status without an explicit `lookback_start` follows the existing fill
-adjustment path. The engine can analyze zero-crossings, remove closed lifecycles, and generate a
-synthetic fill when the reported fills do not explain the current venue position.
-
-When `generate_missing_orders` is disabled, the engine still processes raw venue order reports. It
-filters completed lifecycles when the current lifecycle explains the venue position, but it does
-not add or replace synthetic reports to align a fill window with the venue position or materialize
-an order for a fill group that has no order report.
-
-Adapters that apply a history cutoff should declare it through the
-[mass-status history contract](#mass-status-history-contract) instead of relying on this inference.
-
-### Bounded history safety
-
-For explicitly bounded NETTING history without a venue position ID, the engine applies historical
-fills to positions and the portfolio only when all of the following evidence agrees:
-
-- The report set is complete, and each fill has coherent account, instrument, order, side, and
-  strategy ownership.
-- Retained fills are excluded, and any cached predecessor is an unambiguous NETTING position for
-  the same account, instrument, and strategy.
-- A reduce-only fill has a sufficient opposite-side predecessor.
-- Fill intervals are ordered without overlapping or equal timestamp boundaries that make their
-  sequence ambiguous.
-- Replaying the fills from retained state matches one unambiguous authoritative position report,
-  including an explicit flat report.
-
-If any condition fails, the engine projects the affected historical fill onto its order only. This
-preserves the reported order status and filled quantity without opening, closing, or changing a
-position and without publishing fill economics to the portfolio. Raw reconciliation reports remain
-available, and position reconciliation can align an authoritative current position separately.
-
-Reports with an explicit `venue_position_id` follow the position-specific reconciliation path and
-do not require NETTING lifecycle inference.
-
-### Failure handling
-
-- An adapter can preserve successful report legs after an individual source failure. Explicitly
-  bounded mass statuses must mark the result incomplete, which makes unsupported historical fills
-  order-only.
-- Fill reports arriving before order status reports are deferred until order state is available.
-
-#### Commission failures
-
-An adapter fill commission that cannot be calculated or represented fails the report request under
-the [adapter contract](../../developer_guide/adapters.md#commission-failure-handling). The adapter does
-not drop that fill or replace its commission with zero or a generic formula. Startup stops before
-applying that client's mass status.
-
-When the engine asks the responsible execution client to calculate an inferred-fill commission, a
-failure defers the inferred quantity and dependent terminal transition until a later reconciliation
-cycle succeeds. Valid explicit fills from the same report set can still apply. For an external order,
-the engine resolves the commission before adding the order to the cache or publishing its initial
-event, so a failure defers the entire external order. An unavailable responsible execution client
-has the same fail-closed result.
-
-An inferred-fill commission failure while applying an otherwise successful mass status does not
-stop startup. The unresolved work remains pending for a later reconciliation cycle.
-
-If startup reconciliation fails for any other reason, the system logs an error and does not start.
-
-## Common reconciliation scenarios
-
-The tables below cover startup reconciliation (mass status) and runtime checks
-(in-flight order checks, open-order polls, own-books audits).
-
-### Startup reconciliation
-
-| Scenario                               | Description                                                                     | System behavior                                                                                          |
-| -------------------------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| **Order state discrepancy**            | Local state differs from venue (e.g., local `SUBMITTED`, venue `REJECTED`).     | Updates local order to match venue state, emits missing events.                                          |
-| **Missed fills**                       | Complete venue history contains a fill the engine missed.                       | Generates the missing `OrderFilled` event and applies its economics.                                     |
-| **Multiple fills**                     | A complete, coherent report set contains several fills for an order.            | Reconstructs the reported fill history in event order.                                                   |
-| **Incomplete bounded history**         | A required order, fill, or position source failed or could not be mapped.       | Recovers order state but projects historical fills without position or portfolio effects.                |
-| **Ambiguous bounded lifecycle**        | The bounded reports do not prove one coherent NETTING position transition.      | Preserves order state and leaves current position alignment to position reconciliation.                  |
-| **External orders**                    | Orders exist on venue but not in local cache.                                   | Creates unclaimed orders with strategy ID `EXTERNAL` and tag `VENUE`.                                    |
-| **Missing client origin**              | A cached order in the mass status has no recorded execution-client origin.      | Logs one aggregated warning with a count and sample IDs; reconciles against the reporting client.        |
-| **Conflicting client origin**          | A cached order's origin differs from the client that supplied the report.       | Logs one aggregated deprecation warning; reconciliation proceeds during the compatibility period.        |
-| **Partially filled then canceled**     | Order partially filled then canceled by venue.                                  | Updates state to `CANCELED`, preserves fill history.                                                     |
-| **Different fill data**                | Venue reports different fill price/commission than cached.                      | Preserves cached data, logs discrepancies.                                                               |
-| **Filtered orders**                    | Orders marked for filtering via config.                                         | Skips based on `filtered_client_order_ids` or instrument filters.                                        |
-| **Unresolved instrument**              | A report references an in-scope instrument the adapter has not loaded.          | Fails startup for open order and position reports; warns and marks bounded history incomplete otherwise. |
-| **Fill commission failure**            | An adapter cannot represent a required fill commission while building reports.  | Fails mass-status generation and stops startup before applying that client's reports.                    |
-| **Inferred-fill commission failure**   | The responsible execution client cannot calculate a required commission.        | Defers inferred work; an external order remains absent, while valid explicit fills can still apply.      |
-| **Duplicate order reports**            | Multiple orders share the same identifier.                                      | Deduplicates with warning logged.                                                                        |
-| **Position quantity mismatch (long)**  | Internal long position differs from venue (e.g., 100 vs 150).                   | Generates BUY LIMIT with calculated price when `generate_missing_orders=True`.                           |
-| **Position quantity mismatch (short)** | Internal short position differs from venue (e.g., -100 vs -150).                | Generates SELL LIMIT with calculated price when `generate_missing_orders=True`.                          |
-| **Position reduction**                 | Venue position smaller than internal (e.g., internal 150 long, venue 100 long). | Generates opposite-side LIMIT order with calculated price.                                               |
-| **Position side flip**                 | Internal position opposite of venue (e.g., internal 100 long, venue 50 short).  | Generates LIMIT order to close internal and open external position.                                      |
-| **Internal reconciliation orders**     | Orders generated to align position discrepancies.                               | Uses a claim when configured; otherwise `EXTERNAL` + `RECONCILIATION`.                                   |
-
-### Runtime checks
-
-Continuous reconciliation starts after startup reconciliation completes. It:
-
-- Monitors in-flight orders for delays exceeding a configured threshold.
-- Reconciles open orders with the venue at configured intervals.
-- Checks position status with the venue at configured intervals.
-- Audits internal *own* order books against the venue's public books.
-
-The loop waits for startup reconciliation to finish before starting periodic checks.
-The `reconciliation_startup_delay_secs` parameter adds a further delay *after* startup
-reconciliation completes, giving the system time to stabilize.
-
-| Scenario                            | Description                                               | System behavior                                 |
-| ----------------------------------- | --------------------------------------------------------- | ----------------------------------------------- |
-| **In-flight submit timeout**        | `SUBMITTED` remains unconfirmed beyond retry exhaustion.  | Resolves to `REJECTED` with `INFLIGHT_TIMEOUT`. |
-| **In-flight cancel/update timeout** | `PENDING_CANCEL` or `PENDING_UPDATE` exceeds the retries. | Resolves to `CANCELED` through reconciliation.  |
-| **Open orders check discrepancy**   | Periodic poll detects a venue state change.               | Confirms status and applies transitions.        |
-| **Position check discrepancy**      | Periodic poll detects a position mismatch.                | Generates reconciliation events when eligible.  |
-| **Commission construction failure** | A required fill commission cannot be represented.         | Defers the affected work to a later cycle.      |
-| **Own books audit mismatch**        | Own order books diverge from venue public books.          | Audits and logs inconsistencies.                |
-
-The in-flight checker produces the submit and cancel/update timeout results after exhausting the
-configured retries. [Terminal reconciliation provenance](policies.md#terminal-reconciliation-provenance)
-distinguishes these local policy resolutions from venue-reported outcomes.
-
-A missing open-order report does not by itself prove a pending modify or cancel outcome, so the
-consistency checks below leave those states unresolved until another check can determine the venue
-state.
-
-**Order consistency checks** (when cache state differs from venue state):
-
-:::info[Full-history checks]
-The *Not found* rows apply only in full-history mode (`open_check_open_only=False`);
-open-only mode is the default.
-:::
-
-| Cache status       | Venue status | Resolution   | Rationale                                                           |
-| ------------------ | ------------ | ------------ | ------------------------------------------------------------------- |
-| `SUBMITTED`        | *Not found*  | `REJECTED`   | Order never confirmed by venue (e.g., lost during network error).   |
-| `ACCEPTED`         | *Not found*  | `REJECTED`   | Order doesn't exist at venue, likely was never successfully placed. |
-| `ACCEPTED`         | `CANCELED`   | `CANCELED`   | Venue canceled the order (user action or venue-initiated).          |
-| `ACCEPTED`         | `EXPIRED`    | `EXPIRED`    | Order reached GTD expiration at venue.                              |
-| `ACCEPTED`         | `REJECTED`   | `REJECTED`   | Venue rejected after initial acceptance (rare but possible).        |
-| `PENDING_UPDATE`   | *Not found*  | *Unresolved* | Modification outcome remains unknown.                               |
-| `PENDING_CANCEL`   | *Not found*  | *Unresolved* | Cancellation outcome remains unknown.                               |
-| `PARTIALLY_FILLED` | `CANCELED`   | `CANCELED`   | Order canceled at venue with fills preserved.                       |
-| `PARTIALLY_FILLED` | *Not found*  | `CANCELED`   | Order doesn't exist but had fills (reconciles fill history).        |
-
-**Runtime reconciliation caveats:**
-
-- **Open-only mode**: venue "open orders" endpoints exclude closed orders by design, making
-  it impossible to distinguish missing orders from recently closed ones. Pending
-  cancel/update orders remain unresolved when a missing-order check cannot prove the final
-  venue state.
-- **Recent order protection**: the engine skips reconciliation for orders whose last event
-  falls within the `open_check_threshold_ms` window. This prevents false positives from race
-  conditions where the venue is still processing.
-- **Targeted query safeguard**: before applying a terminal "not found" resolution, the
-  engine issues a single-order query to the venue. This catches false negatives from bulk
-  query limitations or timing delays.
-- **Position report failures**: if a venue position query fails, the engine skips cached
-  positions for that venue during the cycle instead of treating missing reports as flat.
-- **Completed orders**: `FILLED` orders that are "not found" at the venue are silently ignored. Venues commonly
-  drop completed orders from their query results.
-
-**Retry coordination.** The in-flight loop increments its own per-order retry count against
-`inflight_check_retries` and mirrors that value into missing-order tracking. The open-order loop
-increments the missing-order count against `open_check_missing_retries`. Each loop applies its own
-limit; neither setting automatically overrides the other.
-
-When the open-order loop exhausts retries, the engine issues one targeted
-`GenerateOrderStatusReport` probe before applying a terminal state or leaving an ambiguous
-pending cancel/update unresolved. If the venue returns the order, reconciliation proceeds and
-missing-order tracking clears. If a pending state remains unresolved, the engine also resets the
-in-flight count before checking again after the configured threshold.
-
-Position checks use separate retry counters per instrument and account. A successful position
-match clears the counter, while repeated unresolved discrepancies stop active reconciliation for
-that pair until the discrepancy clears.
-
-**Single-order query throttling.** The engine caps single-order queries per cycle via
-`max_single_order_queries_per_cycle`. Remaining orders are deferred to the next cycle.
-`single_order_query_delay_ms` spaces out consecutive queries to avoid rate limits. This
-handles bulk query failures across hundreds of orders without overwhelming the venue API.
 
 ## Common reconciliation issues
 
-- **Missing trade reports**: Some venues filter out older trades. Increase
-  `reconciliation_lookback_mins` or persist all events locally. Explicitly bounded adapters mark
-  incomplete history so unsupported fills do not change positions or portfolio economics.
-- **Position mismatches**: External orders that predate the lookback window cause position drift.
-  Increase the window, restore retained state, or let an authoritative position report reconcile
-  the current quantity. Flatten the account only as a deliberate operational recovery step.
-- **Split NETTING ownership**: Multiple strategies can hold cached positions for the same account
-  and instrument, but venues report a single account-level net position. Prefer one claiming
-  strategy per NETTING account/instrument pair when resuming external state.
-- **Duplicate order IDs**: Deduplicated with warnings logged. Frequent duplicates may indicate
-  venue data integrity issues.
-- **Unresolved instruments**: A report references an instrument the adapter never loaded. Add it to
-  `load_ids` or set `load_all=True`. Reports outside an explicit `load_ids` scope are dropped by
-  design and need no action.
-- **Precision differences**: Small decimal differences are handled using instrument precision.
-  Large discrepancies may indicate missing orders.
-- **Out-of-order reports**: Fill reports arriving before order status reports are deferred until
-  order state is available.
-
 :::tip
-For persistent issues, inspect the venue reports and cached ownership before dropping state or
-flattening an account.
+For persistent issues, inspect the venue reports and cached ownership before dropping state or flattening an account.
 :::
+
+### Missing trade reports
+
+Some venues filter out older trades. Increase `reconciliation_lookback_mins` or persist all events
+locally. Explicitly bounded adapters mark incomplete history so unsupported fills do not change
+positions or portfolio economics.
+
+### Position mismatches
+
+External orders that predate the lookback window cause position drift. Increase the window, restore
+retained state, or let an authoritative position report reconcile the current quantity. Flatten the
+account only as a deliberate operational recovery step.
+
+:::warning[Missing opening fills can block startup]
+If startup reconstructs a net position in a linear instrument from fills that omit the opening and
+include both an increase and a partial reduction, reconciliation can match the reported quantity
+while leaving the average entry price outside tolerance. If the report requires an entry-price
+match, [startup validation](reconciliation_startup.md#startup-position-validation) stops the node before actors and strategies start.
+
+Restore retained execution state that includes the opening fills if available. If you are rebuilding
+without a cached position and the venue can return the missing fills, increase `reconciliation_lookback_mins`.
+:::
+
+### Split NETTING ownership
+
+Multiple strategies can hold cached positions for the same account and instrument, but venues
+report a single account-level net position. Prefer one claiming strategy per NETTING
+account/instrument pair when resuming external state.
+
+### Duplicate order IDs
+
+Reconciliation deduplicates them and logs warnings. Frequent duplicates may indicate venue data integrity issues.
+
+### Unresolved instruments
+
+A report references an instrument the adapter never loaded. Add it to `load_ids` or set
+`load_all=True`. Reports outside an explicit `load_ids` scope are dropped by design and need no action.
+
+### Precision differences
+
+Reconciliation tolerances absorb small quantity and entry-price differences. Large discrepancies
+may indicate missing orders.
+
+### Out-of-order reports
+
+Fill reports arriving before order status reports are deferred until order state is available.
+
+Startup reconciliation requests fresh position snapshots. Periodic checks discard results when
+local position activity makes an in-flight request stale. When a fresh snapshot completes a
+pending EXTERNAL NETTING correction, the fill keeps the original synthetic order ID. If the
+position later closes, replaying the snapshot used for the retry can generate another correction
+and reopen the position.
 
 ## Reconciliation invariants
 
 The reconciliation path preserves these invariants for the reports and positions it processes:
 
 1. **Order state**: authoritative reports recover the exact order status and filled quantity even
-   when bounded history cannot support economic replay.
-1. **Evidence-gated economics**: an explicitly bounded historical fill changes a NETTING position
-   and portfolio only when complete, coherent evidence proves the transition.
-1. **Position quantity**: reconciled positions match authoritative venue reports within instrument
-   precision.
-1. **Price and PnL integrity**: applied or generated economic fills use reported or calculated
-   prices that preserve the reconciled average entry price and unrealized PnL.
-1. **ID determinism**: synthetic `trade_id` and `venue_order_id` values are deterministic functions
-   of the logical event, so replay deduplicates them across restarts.
-
-Incomplete or ambiguous bounded history therefore does not claim to reconstruct historical average
-entry price or realized PnL. It recovers the order record and leaves unsupported historical
-economics unapplied.
-
-## Fill adjustment scenarios without an explicit bound
-
-These scenarios apply when the mass status does not declare a `lookback_start`:
-
-| Scenario                                  | Description                                             | System behavior                                         |
-| ----------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------- |
-| **Complete lifecycle**                    | All fills from opening to current state are captured.   | No adjustment.                                          |
-| **Incomplete single lifecycle**           | Reports miss opening fills, with no zero-crossings.     | Adds a synthetic opening fill with calculated price.    |
-| **Multiple lifecycles, current matches**  | Zero-crossings separate earlier and current lifecycles. | Filters out old lifecycles and retains the current one. |
-| **Multiple lifecycles, current mismatch** | The current lifecycle differs from the venue position.  | Replaces it with one synthetic fill.                    |
-| **Flat position**                         | The venue reports flat regardless of fill history.      | Makes no adjustment.                                    |
-| **No fills**                              | The report set contains no fills.                       | Returns the empty fill set.                             |
-
-Concepts:
-
-- **Zero-crossing**: position quantity crosses through zero (FLAT), marking a lifecycle boundary.
-- **Lifecycle**: a sequence of fills between zero-crossings representing one open-close cycle.
-- **Synthetic fill**: a calculated fill report representing missing activity, priced to achieve the correct average position.
-- **Tolerance**: position matching uses configurable price tolerance (default 0.0001 = 0.01%) to absorb minor calculation differences.
-
-## Bounded history scenarios
-
-| Scenario                                 | Evidence                                                          | Economic fill behavior                                           |
-| ---------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------- |
-| **Complete coherent sequence**           | Ordered fills replay to the one authoritative position report.    | Applies the fills normally.                                      |
-| **Isolated reduce-only close**           | No sufficient correlated predecessor exists.                      | Updates the order only.                                          |
-| **Correlated cached predecessor**        | Same account, instrument, and strategy with sufficient quantity.  | Applies the fill normally.                                       |
-| **Unrelated or undersized position**     | Cached state cannot fully support the transition.                 | Leaves the cached position unchanged and updates the order only. |
-| **Incomplete report source**             | A required order, fill, or position leg failed or did not map.    | Updates affected historical orders only.                         |
-| **Ambiguous fill ordering**              | Fill intervals overlap or share a boundary timestamp.             | Updates affected historical orders only.                         |
-| **Missing or ambiguous position report** | No single authoritative NETTING report proves the final quantity. | Updates affected historical orders only.                         |
-| **Explicit venue position identity**     | Reports carry a `venue_position_id`.                              | Uses the position-specific reconciliation path.                  |
+   when historical fills apply only to order state.
+1. **Explicit position report**: an explicit open or flat report is the quantity target. The engine
+   aligns to it, generating orders and fills when configured, or leaves it unresolved.
+1. **Missing position report at startup**: an omission leaves the venue quantity unknown.
+   Bounded fills update order state only unless they qualify for
+   [retained closing recovery](reconciliation_startup.md#retained-closing-recovery), which can
+   only reduce existing exposure.
+1. **Missing position report at runtime**: an omission means flat only after the responsible
+   clients provide [complete coverage](reconciliation_runtime.md#missing-position-reports).
+1. **Position quantity**: reconciled positions match authoritative venue reports within the applicable
+   quantity tolerance.
+1. **Entry price**: reported entry averages match within tolerance before startup proceeds, except averages a
+   report marks `OPENING_ONLY`. Synthetic fills use reported or calculated prices. They do not reconstruct
+   missing historical PnL.
+1. **ID determinism**: synthetic IDs are deterministic for the same inputs. A cached order
+   suppresses a replay that generates the same synthetic order ID. The inferred trade ID for a
+   position correction can change when reconciliation runs at a different time. See
+   [out-of-order reports](#out-of-order-reports) for the stale position snapshot case.
 
 ## Related guides
 
@@ -647,5 +510,58 @@ Concepts:
 - [Configure a live trading node](../../how_to/configure_live_trading.md) - Node and engine configuration.
 - [Adapters](../adapters.md) - Venue connectivity.
 - [Execution](index.md) - Command outcomes and execution flow.
-- [Execution policies](policies.md) - Command evidence, persistence, and recovery
-  boundaries.
+- [Execution policies](policies.md) - Command evidence, persistence, and recovery boundaries.
+
+## Section links
+
+### Mass-status history contract
+
+See [Mass-status history contract](reconciliation_startup.md#mass-status-history-contract) in the startup guide.
+
+### Fill reconciliation
+
+See [Fill reconciliation](reconciliation_startup.md#fill-reconciliation) in the startup guide.
+
+### Replayed fills
+
+See [Replayed fills](reconciliation_startup.md#replayed-fills) for replay safeguards during and after startup.
+
+### Startup position validation
+
+See [Startup position validation](reconciliation_startup.md#startup-position-validation) in the startup guide.
+
+### Reported entry averages
+
+See [Reported entry averages](reconciliation_startup.md#reported-entry-averages) in the startup guide.
+
+### Bounded history safety
+
+See [Bounded history safety](reconciliation_startup.md#bounded-history-safety) in the startup guide.
+
+### Retained closing recovery
+
+See [Retained closing recovery](reconciliation_startup.md#retained-closing-recovery) in the startup guide.
+
+### Failure handling
+
+See [Failure handling](reconciliation_startup.md#failure-handling) in the startup guide.
+
+### Runtime checks
+
+See [Runtime checks](reconciliation_runtime.md#runtime-checks) in the runtime guide.
+
+### In-flight checks
+
+See [In-flight checks](reconciliation_runtime.md#in-flight-checks) in the runtime guide.
+
+### Submission recovery
+
+See [Submission recovery](reconciliation_runtime.md#submission-recovery) in the runtime guide.
+
+### Order consistency checks
+
+See [Order consistency checks](reconciliation_runtime.md#order-consistency-checks) in the runtime guide.
+
+### Missing position reports
+
+See [Missing position reports](reconciliation_runtime.md#missing-position-reports) in the runtime guide.

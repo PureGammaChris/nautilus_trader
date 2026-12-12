@@ -15,32 +15,34 @@
 
 //! Arrow serialization for PerpetualContract instruments.
 
-use std::{collections::HashMap, str::FromStr, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, str::FromStr, sync::Arc};
 
 use arrow::{
-    array::{
-        Array, BinaryArray, BinaryBuilder, BooleanArray, BooleanBuilder, StringArray,
-        StringBuilder, UInt8Array, UInt64Array,
-    },
+    array::{BooleanArray, BooleanBuilder, StringArray, StringBuilder, UInt8Array, UInt64Array},
     datatypes::{DataType, Field, Schema},
     error::ArrowError,
     record_batch::RecordBatch,
 };
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::AssetClass,
     identifiers::{InstrumentId, Symbol},
     instruments::perpetual_contract::PerpetualContract,
-    types::{money::Money, price::Price, quantity::Quantity},
+    types::{price::Price, quantity::Quantity},
 };
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
-use super::KEY_CLASS;
+use super::{
+    decode_info, encode_info, optional_money_value, optional_parsed_value, optional_str_value,
+    validate_required_instrument_columns,
+};
 use crate::arrow::{
     ArrowSchemaProvider, EncodeToRecordBatch, EncodingError, KEY_INSTRUMENT_ID,
-    KEY_PRICE_PRECISION, extract_column, extract_column_by_name_or_index,
-    extract_optional_string_column_by_name, optional_ustr_value,
+    KEY_PRICE_PRECISION, extract_column, extract_column_by_name,
+    extract_optional_string_column_by_name, json_string_field, metadata_with_type_name,
+    optional_ustr_value, record_batch_with_timestamps, record_batch_with_u64_timestamps,
+    timestamp_data_type,
 };
 
 impl ArrowSchemaProvider for PerpetualContract {
@@ -68,30 +70,27 @@ impl ArrowSchemaProvider for PerpetualContract {
             Field::new("min_price", DataType::Utf8, true),    // nullable
             Field::new("margin_init", DataType::Utf8, false),
             Field::new("margin_maint", DataType::Utf8, false),
-            Field::new("maker_fee", DataType::Utf8, false),
-            Field::new("taker_fee", DataType::Utf8, false),
             Field::new("tick_scheme", DataType::Utf8, true),
-            Field::new("info", DataType::Binary, true), // nullable
-            Field::new("ts_event", DataType::UInt64, false),
-            Field::new("ts_init", DataType::UInt64, false),
+            json_string_field("info", true),
+            Field::new("ts_event", timestamp_data_type(), false),
+            Field::new("ts_init", timestamp_data_type(), false),
         ];
 
-        let mut final_metadata = HashMap::new();
-        final_metadata.insert(KEY_CLASS.to_string(), "PerpetualContract".to_string());
-
-        if let Some(meta) = metadata {
-            final_metadata.extend(meta);
-        }
-
-        Schema::new_with_metadata(fields, final_metadata)
+        Schema::new_with_metadata(
+            fields,
+            metadata_with_type_name("PerpetualContract", metadata),
+        )
     }
 }
 
 impl EncodeToRecordBatch for PerpetualContract {
-    fn encode_batch(
+    fn encode_batch<T>(
         #[allow(unused)] metadata: &HashMap<String, String>,
-        data: &[Self],
-    ) -> Result<RecordBatch, ArrowError> {
+        data: &[T],
+    ) -> Result<RecordBatch, ArrowError>
+    where
+        T: std::borrow::Borrow<Self>,
+    {
         let mut id_builder = StringBuilder::new();
         let mut raw_symbol_builder = StringBuilder::new();
         let mut underlying_builder = StringBuilder::new();
@@ -114,24 +113,19 @@ impl EncodeToRecordBatch for PerpetualContract {
         let mut min_price_builder = StringBuilder::new();
         let mut margin_init_builder = StringBuilder::new();
         let mut margin_maint_builder = StringBuilder::new();
-        let mut maker_fee_builder = StringBuilder::new();
-        let mut taker_fee_builder = StringBuilder::new();
         let mut tick_scheme_builder = StringBuilder::new();
-        let mut info_builder = BinaryBuilder::new();
+        let mut info_builder = StringBuilder::new();
         let mut ts_event_builder = UInt64Array::builder(data.len());
         let mut ts_init_builder = UInt64Array::builder(data.len());
 
-        for perp in data {
+        for perp in data.iter().map(Borrow::borrow) {
             id_builder.append_value(perp.id.to_string());
             raw_symbol_builder.append_value(perp.raw_symbol);
             underlying_builder.append_value(perp.underlying.as_str());
             asset_class_builder.append_value(perp.asset_class);
 
-            if let Some(base_cur) = perp.base_currency {
-                base_currency_builder.append_value(base_cur.to_string());
-            } else {
-                base_currency_builder.append_null();
-            }
+            base_currency_builder
+                .append_option(perp.base_currency.map(|base_cur| base_cur.to_string()));
 
             quote_currency_builder.append_value(perp.quote_currency.to_string());
             settlement_currency_builder.append_value(perp.settlement_currency.to_string());
@@ -143,78 +137,35 @@ impl EncodeToRecordBatch for PerpetualContract {
             multiplier_builder.append_value(perp.multiplier.to_string());
             lot_size_builder.append_value(perp.lot_size.to_string());
 
-            if let Some(max_qty) = perp.max_quantity {
-                max_quantity_builder.append_value(max_qty.to_string());
-            } else {
-                max_quantity_builder.append_null();
-            }
+            max_quantity_builder
+                .append_option(perp.max_quantity.map(|max_qty| max_qty.to_string()));
 
-            if let Some(min_qty) = perp.min_quantity {
-                min_quantity_builder.append_value(min_qty.to_string());
-            } else {
-                min_quantity_builder.append_null();
-            }
+            min_quantity_builder
+                .append_option(perp.min_quantity.map(|min_qty| min_qty.to_string()));
 
-            if let Some(max_not) = perp.max_notional {
-                max_notional_builder.append_value(max_not.to_string());
-            } else {
-                max_notional_builder.append_null();
-            }
+            max_notional_builder
+                .append_option(perp.max_notional.map(|max_not| max_not.to_string()));
 
-            if let Some(min_not) = perp.min_notional {
-                min_notional_builder.append_value(min_not.to_string());
-            } else {
-                min_notional_builder.append_null();
-            }
+            min_notional_builder
+                .append_option(perp.min_notional.map(|min_not| min_not.to_string()));
 
-            if let Some(max_p) = perp.max_price {
-                max_price_builder.append_value(max_p.to_string());
-            } else {
-                max_price_builder.append_null();
-            }
+            max_price_builder.append_option(perp.max_price.map(|max_p| max_p.to_string()));
 
-            if let Some(min_p) = perp.min_price {
-                min_price_builder.append_value(min_p.to_string());
-            } else {
-                min_price_builder.append_null();
-            }
+            min_price_builder.append_option(perp.min_price.map(|min_p| min_p.to_string()));
 
             margin_init_builder.append_value(perp.margin_init.to_string());
             margin_maint_builder.append_value(perp.margin_maint.to_string());
-            maker_fee_builder.append_value(perp.maker_fee.to_string());
-            taker_fee_builder.append_value(perp.taker_fee.to_string());
 
-            if let Some(tick_scheme) = perp.tick_scheme {
-                tick_scheme_builder.append_value(tick_scheme);
-            } else {
-                tick_scheme_builder.append_null();
-            }
+            tick_scheme_builder.append_option(perp.tick_scheme);
 
-            // Encode info dict as JSON bytes (matching Python's msgspec.json.encode)
-            if let Some(ref info) = perp.info {
-                match serde_json::to_vec(info) {
-                    Ok(json_bytes) => {
-                        info_builder.append_value(json_bytes);
-                    }
-                    Err(e) => {
-                        return Err(ArrowError::InvalidArgumentError(format!(
-                            "Failed to serialize info dict to JSON: {e}"
-                        )));
-                    }
-                }
-            } else {
-                info_builder.append_null();
-            }
+            info_builder.append_option(encode_info(perp.info.as_ref())?);
 
             ts_event_builder.append_value(perp.ts_event.as_u64());
             ts_init_builder.append_value(perp.ts_init.as_u64());
         }
 
-        let mut final_metadata = metadata.clone();
-        final_metadata.insert(KEY_CLASS.to_string(), "PerpetualContract".to_string());
-
-        RecordBatch::try_new(
-            Self::get_schema(Some(final_metadata)).into(),
+        record_batch_with_timestamps(
+            Self::get_schema(Some(metadata.clone())).into(),
             vec![
                 Arc::new(id_builder.finish()),
                 Arc::new(raw_symbol_builder.finish()),
@@ -238,8 +189,6 @@ impl EncodeToRecordBatch for PerpetualContract {
                 Arc::new(min_price_builder.finish()),
                 Arc::new(margin_init_builder.finish()),
                 Arc::new(margin_maint_builder.finish()),
-                Arc::new(maker_fee_builder.finish()),
-                Arc::new(taker_fee_builder.finish()),
                 Arc::new(tick_scheme_builder.finish()),
                 Arc::new(info_builder.finish()),
                 Arc::new(ts_event_builder.finish()),
@@ -265,13 +214,16 @@ impl EncodeToRecordBatch for PerpetualContract {
 ///
 /// # Errors
 ///
-/// Returns an `EncodingError` if the record batch cannot be decoded.
+/// Returns an error if the record batch cannot be decoded.
 ///
 /// [`DecodeFromRecordBatch`]: crate::arrow::DecodeFromRecordBatch
 pub fn decode_perpetual_contract_batch(
-    #[allow(unused)] metadata: &HashMap<String, String>,
+    metadata: &HashMap<String, String>,
     record_batch: &RecordBatch,
 ) -> Result<Vec<PerpetualContract>, EncodingError> {
+    validate_required_instrument_columns::<PerpetualContract>(metadata, record_batch)?;
+    let record_batch = record_batch_with_u64_timestamps(record_batch)?;
+    let record_batch = &record_batch;
     let cols = record_batch.columns();
     let num_rows = record_batch.num_rows();
 
@@ -320,23 +272,12 @@ pub fn decode_perpetual_contract_batch(
         extract_column::<StringArray>(cols, "margin_init", 20, DataType::Utf8)?;
     let margin_maint_values =
         extract_column::<StringArray>(cols, "margin_maint", 21, DataType::Utf8)?;
-    let maker_fee_values = extract_column::<StringArray>(cols, "maker_fee", 22, DataType::Utf8)?;
-    let taker_fee_values = extract_column::<StringArray>(cols, "taker_fee", 23, DataType::Utf8)?;
     let tick_scheme_values = extract_optional_string_column_by_name(record_batch, "tick_scheme")?;
-    let info_values =
-        extract_column_by_name_or_index::<BinaryArray>(record_batch, "info", 24, DataType::Binary)?;
-    let ts_event_values = extract_column_by_name_or_index::<UInt64Array>(
-        record_batch,
-        "ts_event",
-        25,
-        DataType::UInt64,
-    )?;
-    let ts_init_values = extract_column_by_name_or_index::<UInt64Array>(
-        record_batch,
-        "ts_init",
-        26,
-        DataType::UInt64,
-    )?;
+    let info_values = extract_column_by_name::<StringArray>(record_batch, "info", DataType::Utf8)?;
+    let ts_event_values =
+        extract_column_by_name::<UInt64Array>(record_batch, "ts_event", DataType::UInt64)?;
+    let ts_init_values =
+        extract_column_by_name::<UInt64Array>(record_batch, "ts_init", DataType::UInt64)?;
 
     let mut result = Vec::with_capacity(num_rows);
 
@@ -348,23 +289,16 @@ pub fn decode_perpetual_contract_batch(
         let asset_class = AssetClass::from_str(asset_class_values.value(i))
             .map_err(|e| EncodingError::ParseError("asset_class", format!("row {i}: {e}")))?;
 
-        let base_currency = if base_currency_values.is_null(i) {
-            None
-        } else {
-            let base_cur_str = base_currency_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("base_currency", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(super::decode_currency(
-                base_cur_str,
-                "base_currency",
-                "perpetual_contract.base_currency",
-                i,
-            )?)
-        };
+        let base_currency = optional_str_value(Some(base_currency_values), "base_currency", i)?
+            .map(|value| {
+                super::decode_currency(
+                    value,
+                    "base_currency",
+                    "perpetual_contract.base_currency",
+                    i,
+                )
+            })
+            .transpose()?;
 
         let quote_currency = super::decode_currency(
             quote_currency_values.value(i),
@@ -392,131 +326,24 @@ pub fn decode_perpetual_contract_batch(
         let lot_size = Quantity::from_str(lot_size_values.value(i))
             .map_err(|e| EncodingError::ParseError("lot_size", format!("row {i}: {e}")))?;
 
-        let max_quantity =
-            if max_quantity_values.is_null(i) {
-                None
-            } else {
-                let max_qty_str = max_quantity_values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        EncodingError::ParseError("max_quantity", format!("row {i}: invalid type"))
-                    })?
-                    .value(i);
-                Some(Quantity::from_str(max_qty_str).map_err(|e| {
-                    EncodingError::ParseError("max_quantity", format!("row {i}: {e}"))
-                })?)
-            };
+        let max_quantity = optional_parsed_value(Some(max_quantity_values), "max_quantity", i)?;
 
-        let min_quantity =
-            if min_quantity_values.is_null(i) {
-                None
-            } else {
-                let min_qty_str = min_quantity_values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        EncodingError::ParseError("min_quantity", format!("row {i}: invalid type"))
-                    })?
-                    .value(i);
-                Some(Quantity::from_str(min_qty_str).map_err(|e| {
-                    EncodingError::ParseError("min_quantity", format!("row {i}: {e}"))
-                })?)
-            };
+        let min_quantity = optional_parsed_value(Some(min_quantity_values), "min_quantity", i)?;
 
-        let max_notional =
-            if max_notional_values.is_null(i) {
-                None
-            } else {
-                let max_not_str = max_notional_values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        EncodingError::ParseError("max_notional", format!("row {i}: invalid type"))
-                    })?
-                    .value(i);
-                Some(Money::from_str(max_not_str).map_err(|e| {
-                    EncodingError::ParseError("max_notional", format!("row {i}: {e}"))
-                })?)
-            };
+        let max_notional = optional_money_value(Some(max_notional_values), "max_notional", i)?;
 
-        let min_notional =
-            if min_notional_values.is_null(i) {
-                None
-            } else {
-                let min_not_str = min_notional_values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        EncodingError::ParseError("min_notional", format!("row {i}: invalid type"))
-                    })?
-                    .value(i);
-                Some(Money::from_str(min_not_str).map_err(|e| {
-                    EncodingError::ParseError("min_notional", format!("row {i}: {e}"))
-                })?)
-            };
+        let min_notional = optional_money_value(Some(min_notional_values), "min_notional", i)?;
 
-        let max_price = if max_price_values.is_null(i) {
-            None
-        } else {
-            let max_p_str = max_price_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("max_price", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(
-                Price::from_str(max_p_str)
-                    .map_err(|e| EncodingError::ParseError("max_price", format!("row {i}: {e}")))?,
-            )
-        };
+        let max_price = optional_parsed_value(Some(max_price_values), "max_price", i)?;
 
-        let min_price = if min_price_values.is_null(i) {
-            None
-        } else {
-            let min_p_str = min_price_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("min_price", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(
-                Price::from_str(min_p_str)
-                    .map_err(|e| EncodingError::ParseError("min_price", format!("row {i}: {e}")))?,
-            )
-        };
+        let min_price = optional_parsed_value(Some(min_price_values), "min_price", i)?;
 
         let margin_init = Decimal::from_str(margin_init_values.value(i))
             .map_err(|e| EncodingError::ParseError("margin_init", format!("row {i}: {e}")))?;
         let margin_maint = Decimal::from_str(margin_maint_values.value(i))
             .map_err(|e| EncodingError::ParseError("margin_maint", format!("row {i}: {e}")))?;
-        let maker_fee = Decimal::from_str(maker_fee_values.value(i))
-            .map_err(|e| EncodingError::ParseError("maker_fee", format!("row {i}: {e}")))?;
-        let taker_fee = Decimal::from_str(taker_fee_values.value(i))
-            .map_err(|e| EncodingError::ParseError("taker_fee", format!("row {i}: {e}")))?;
 
-        // Decode info dict from JSON bytes (matching Python's msgspec.json.decode)
-        let info = if info_values.is_null(i) {
-            None
-        } else {
-            let info_bytes = info_values
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .ok_or_else(|| EncodingError::ParseError("info", format!("row {i}: invalid type")))?
-                .value(i);
-
-            match serde_json::from_slice::<Params>(info_bytes) {
-                Ok(info_dict) => Some(info_dict),
-                Err(e) => {
-                    return Err(EncodingError::ParseError(
-                        "info",
-                        format!("row {i}: failed to deserialize JSON: {e}"),
-                    ));
-                }
-            }
-        };
+        let info = decode_info(info_values, i)?;
 
         let ts_event = UnixNanos::from(ts_event_values.value(i));
         let ts_init = UnixNanos::from(ts_init_values.value(i));
@@ -546,8 +373,6 @@ pub fn decode_perpetual_contract_batch(
             .maybe_min_price(min_price)
             .margin_init(margin_init)
             .margin_maint(margin_maint)
-            .maker_fee(maker_fee)
-            .taker_fee(taker_fee)
             .maybe_tick_scheme(tick_scheme)
             .maybe_info(info)
             .ts_event(ts_event)

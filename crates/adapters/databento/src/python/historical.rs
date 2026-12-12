@@ -23,7 +23,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     enums::BarAggregation,
-    identifiers::{InstrumentId, Symbol},
+    identifiers::{InstrumentId, Symbol, futures::FuturesYearDigits},
     python::instruments::instrument_any_to_pyobject,
 };
 use pyo3::{
@@ -58,26 +58,41 @@ impl Debug for DatabentoHistoricalClient {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DatabentoHistoricalClient {
     /// Core Databento historical client for fetching historical market data.
     ///
     /// This client provides both synchronous and asynchronous interfaces for fetching
     /// various types of historical market data from Databento.
     #[new]
+    #[pyo3(signature = (key, publishers_filepath, use_exchange_as_venue, futures_year_digits=None, share_class_space=true))]
     fn py_new(
         key: String,
         publishers_filepath: PathBuf,
         use_exchange_as_venue: bool,
+        futures_year_digits: Option<u8>,
+        share_class_space: bool,
     ) -> PyResult<Self> {
+        let futures_year_digits = futures_year_digits
+            .map(FuturesYearDigits::try_from)
+            .transpose()
+            .map_err(to_pyvalue_err)?
+            .unwrap_or_default();
+
         let clock = get_atomic_clock_realtime();
+
         let inner = CoreDatabentoHistoricalClient::new(
             Credential::new(key),
             publishers_filepath,
             clock,
             use_exchange_as_venue,
         )
+        .map(|client| {
+            client
+                .with_futures_year_digits(futures_year_digits)
+                .with_share_class_space(share_class_space)
+        })
         .map_err(to_pyvalue_err)?;
 
         Ok(Self { inner })
@@ -296,10 +311,10 @@ impl DatabentoHistoricalClient {
         })
     }
 
-    #[pyo3(name = "get_order_book_depth10")]
+    #[pyo3(name = "get_order_book_depth")]
     #[pyo3(signature = (dataset, instrument_ids, start, end=None, depth=None))]
     #[expect(clippy::needless_pass_by_value)]
-    fn py_get_order_book_depth10<'py>(
+    fn py_get_order_book_depth<'py>(
         &self,
         py: Python<'py>,
         dataset: String,
@@ -322,7 +337,7 @@ impl DatabentoHistoricalClient {
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let depths = inner
-                .get_range_order_book_depth10(params, depth)
+                .get_range_order_book_depth(params, depth)
                 .await
                 .map_err(to_pyvalue_err)?;
             Python::attach(|py| depths.into_py_any(py))

@@ -26,13 +26,13 @@ use nautilus_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::HasTsInit;
+use super::{ARROW_TIMESTAMP_NANOSECOND, HasTsInit};
 use crate::{
     enums::PriceType,
     identifiers::InstrumentId,
     types::{
         Price, Quantity,
-        fixed::{FIXED_PRECISION, FIXED_SIZE_BINARY},
+        fixed::{FIXED_DECIMAL, FIXED_PRECISION},
     },
 };
 
@@ -113,7 +113,7 @@ impl QuoteTick {
     ///
     /// # Panics
     ///
-    /// This function panics if:
+    /// Panics if:
     /// - `bid_price.precision` does not equal `ask_price.precision`.
     /// - `bid_size.precision` does not equal `ask_size.precision`.
     #[must_use]
@@ -138,6 +138,21 @@ impl QuoteTick {
         .expect(FAILED)
     }
 
+    /// Returns whether both quotes have equal bid/ask prices and sizes.
+    ///
+    /// Ignores instrument IDs and timestamps.
+    #[must_use]
+    #[inline]
+    pub fn has_same_bid_ask(&self, other: &Self) -> bool {
+        (self.bid_price, self.ask_price, self.bid_size, self.ask_size)
+            == (
+                other.bid_price,
+                other.ask_price,
+                other.bid_size,
+                other.ask_size,
+            )
+    }
+
     /// Returns the metadata for the type, for use with serialization formats.
     #[must_use]
     pub fn get_metadata(
@@ -156,12 +171,18 @@ impl QuoteTick {
     #[must_use]
     pub fn get_fields() -> IndexMap<String, String> {
         let mut metadata = IndexMap::new();
-        metadata.insert("bid_price".to_string(), FIXED_SIZE_BINARY.to_string());
-        metadata.insert("ask_price".to_string(), FIXED_SIZE_BINARY.to_string());
-        metadata.insert("bid_size".to_string(), FIXED_SIZE_BINARY.to_string());
-        metadata.insert("ask_size".to_string(), FIXED_SIZE_BINARY.to_string());
-        metadata.insert("ts_event".to_string(), "UInt64".to_string());
-        metadata.insert("ts_init".to_string(), "UInt64".to_string());
+        metadata.insert("bid_price".to_string(), FIXED_DECIMAL.to_string());
+        metadata.insert("ask_price".to_string(), FIXED_DECIMAL.to_string());
+        metadata.insert("bid_size".to_string(), FIXED_DECIMAL.to_string());
+        metadata.insert("ask_size".to_string(), FIXED_DECIMAL.to_string());
+        metadata.insert(
+            "ts_event".to_string(),
+            ARROW_TIMESTAMP_NANOSECOND.to_string(),
+        );
+        metadata.insert(
+            "ts_init".to_string(),
+            ARROW_TIMESTAMP_NANOSECOND.to_string(),
+        );
         metadata
     }
 
@@ -186,6 +207,7 @@ impl QuoteTick {
             }
             _ => anyhow::bail!("Cannot extract price from quote with price type {price_type}"),
         };
+
         Ok(price)
     }
 
@@ -210,6 +232,7 @@ impl QuoteTick {
             }
             _ => anyhow::bail!("Cannot extract size from quote with price type {price_type}"),
         };
+
         Ok(size)
     }
 }
@@ -245,10 +268,15 @@ mod tests {
 
     use super::QuoteTickBuilder;
     use crate::{
-        data::{HasTsInit, QuoteTick, stubs::quote_ethusdt_binance},
+        data::{ARROW_TIMESTAMP_NANOSECOND, HasTsInit, QuoteTick, stubs::quote_ethusdt_binance},
         enums::PriceType,
         identifiers::InstrumentId,
-        types::{Price, Quantity, fixed::FIXED_PRECISION, price::PriceRaw, quantity::QuantityRaw},
+        types::{
+            Price, Quantity,
+            fixed::{FIXED_DECIMAL, FIXED_PRECISION},
+            price::PriceRaw,
+            quantity::QuantityRaw,
+        },
     };
 
     fn create_test_quote() -> QuoteTick {
@@ -274,6 +302,27 @@ mod tests {
         assert_eq!(quote.ask_size, Quantity::from("75000"));
         assert_eq!(quote.ts_event, UnixNanos::from(1_000_000_000));
         assert_eq!(quote.ts_init, UnixNanos::from(2_000_000_000));
+    }
+
+    #[rstest]
+    #[case::identical(create_test_quote(), true, true)]
+    #[case::bid_price(QuoteTick { bid_price: Price::from("1.0501"), ..create_test_quote() }, false, false)]
+    #[case::ask_price(QuoteTick { ask_price: Price::from("1.0506"), ..create_test_quote() }, false, false)]
+    #[case::bid_size(QuoteTick { bid_size: Quantity::from("100001"), ..create_test_quote() }, false, false)]
+    #[case::ask_size(QuoteTick { ask_size: Quantity::from("75001"), ..create_test_quote() }, false, false)]
+    #[case::instrument(QuoteTick { instrument_id: InstrumentId::from("GBPUSD.SIM"), ..create_test_quote() }, true, false)]
+    #[case::event_time(QuoteTick { ts_event: UnixNanos::from(3_000_000_000), ..create_test_quote() }, true, false)]
+    #[case::init_time(QuoteTick { ts_init: UnixNanos::from(4_000_000_000), ..create_test_quote() }, true, false)]
+    fn test_has_same_bid_ask(
+        #[case] other: QuoteTick,
+        #[case] equal_bid_ask: bool,
+        #[case] equal_quote: bool,
+    ) {
+        let quote = create_test_quote();
+
+        assert_eq!(quote.has_same_bid_ask(&other), equal_bid_ask);
+        assert_eq!(other.has_same_bid_ask(&quote), equal_bid_ask);
+        assert_eq!(quote == other, equal_quote);
     }
 
     #[rstest]
@@ -387,47 +436,20 @@ mod tests {
 
         assert_eq!(fields.len(), 6);
 
-        #[cfg(feature = "high-precision")]
-        {
-            assert_eq!(
-                fields.get("bid_price"),
-                Some(&"FixedSizeBinary(16)".to_string())
-            );
-            assert_eq!(
-                fields.get("ask_price"),
-                Some(&"FixedSizeBinary(16)".to_string())
-            );
-            assert_eq!(
-                fields.get("bid_size"),
-                Some(&"FixedSizeBinary(16)".to_string())
-            );
-            assert_eq!(
-                fields.get("ask_size"),
-                Some(&"FixedSizeBinary(16)".to_string())
-            );
-        }
-        #[cfg(not(feature = "high-precision"))]
-        {
-            assert_eq!(
-                fields.get("bid_price"),
-                Some(&"FixedSizeBinary(8)".to_string())
-            );
-            assert_eq!(
-                fields.get("ask_price"),
-                Some(&"FixedSizeBinary(8)".to_string())
-            );
-            assert_eq!(
-                fields.get("bid_size"),
-                Some(&"FixedSizeBinary(8)".to_string())
-            );
-            assert_eq!(
-                fields.get("ask_size"),
-                Some(&"FixedSizeBinary(8)".to_string())
-            );
-        }
+        assert_eq!(fields.get("bid_price"), Some(&FIXED_DECIMAL.to_string()));
+        assert_eq!(fields.get("ask_price"), Some(&FIXED_DECIMAL.to_string()));
+        assert_eq!(fields.get("bid_size"), Some(&FIXED_DECIMAL.to_string()));
+        assert_eq!(fields.get("ask_size"), Some(&FIXED_DECIMAL.to_string()));
 
-        assert_eq!(fields.get("ts_event"), Some(&"UInt64".to_string()));
-        assert_eq!(fields.get("ts_init"), Some(&"UInt64".to_string()));
+        assert_eq!(
+            fields.get("ts_event"),
+            Some(&ARROW_TIMESTAMP_NANOSECOND.to_string())
+        );
+        assert_eq!(
+            fields.get("ts_init"),
+            Some(&ARROW_TIMESTAMP_NANOSECOND.to_string())
+        );
+        assert_eq!(fields.get("identifier"), None);
     }
 
     #[rstest]

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::user_data::{
     BinanceSpotAccountPositionMsg, BinanceSpotBalanceUpdateMsg, BinanceSpotExecutionReport,
+    BinanceSpotListStatus,
 };
 use crate::spot::http::{
     models::{
@@ -85,7 +86,7 @@ pub enum BinanceSpotWsTradingCommand {
 ///
 /// These messages are emitted by the handler and consumed by the client
 /// for routing to callers or the execution engine.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum BinanceSpotWsTradingMessage {
     /// Connection established.
     Connected,
@@ -174,6 +175,8 @@ pub enum BinanceSpotWsTradingMessage {
     UserDataSubscriptionRejected(String),
     /// Order execution report from user data stream.
     ExecutionReport(Box<BinanceSpotExecutionReport>),
+    /// Order-list lifecycle update from user data stream.
+    ListStatus(BinanceSpotListStatus),
     /// Account position update from user data stream.
     AccountPosition(BinanceSpotAccountPositionMsg),
     /// Balance update from user data stream.
@@ -190,7 +193,7 @@ pub enum BinanceSpotWsTradingMessage {
 /// Metadata for a pending request.
 ///
 /// Stored in the handler to match responses to their originating requests.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum BinanceSpotWsTradingRequestMeta {
     /// Pending order placement.
     PlaceOrder,
@@ -209,7 +212,7 @@ pub enum BinanceSpotWsTradingRequestMeta {
 /// WebSocket API request wrapper.
 ///
 /// Requests are sent as JSON text frames, responses come back as SBE binary.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BinanceSpotWsTradingRequest {
     /// Unique request ID for correlation.
     pub id: String,
@@ -236,7 +239,7 @@ impl BinanceSpotWsTradingRequest {
 }
 
 /// WebSocket API error response (JSON).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BinanceSpotWsTradingResponseError {
     /// Error code from venue.
     pub code: i32,

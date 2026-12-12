@@ -39,7 +39,7 @@ use super::nanos::Nanos;
 ///
 /// In other words, the burst size is the maximum number of cells that the rate limiter will ever
 /// allow through without replenishing them.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quota {
     pub(crate) max_burst: NonZeroU32,
     pub(crate) replenish_1_per: Duration,
@@ -58,6 +58,7 @@ impl Quota {
         if replenish_interval_ns == 0 {
             return None;
         }
+
         Some(Self {
             max_burst,
             replenish_1_per: Duration::from_nanos(replenish_interval_ns as u64),
@@ -69,6 +70,7 @@ impl Quota {
     #[must_use]
     pub const fn per_minute(max_burst: NonZeroU32) -> Self {
         let replenish_interval_ns = Duration::from_mins(1).as_nanos() / (max_burst.get() as u128);
+
         Self {
             max_burst,
             replenish_1_per: Duration::from_nanos(replenish_interval_ns as u64),
@@ -80,6 +82,7 @@ impl Quota {
     #[must_use]
     pub const fn per_hour(max_burst: NonZeroU32) -> Self {
         let replenish_interval_ns = Duration::from_hours(1).as_nanos() / (max_burst.get() as u128);
+
         Self {
             max_burst,
             replenish_1_per: Duration::from_nanos(replenish_interval_ns as u64),
@@ -164,6 +167,7 @@ impl Quota {
         let max_burst = NonZeroU32::new(division_result as u32)
             .expect("Division result should be non-zero after validation");
         let replenish_1_per = t.into();
+
         Self {
             max_burst,
             replenish_1_per,

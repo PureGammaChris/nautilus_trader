@@ -17,10 +17,14 @@ use std::{collections::HashMap, fmt::Debug, net::Ipv4Addr, num::NonZeroU32, str:
 
 use alloy::primitives::{Address, B256, Bytes, U256};
 use bytes::Bytes as HttpBytes;
+use nautilus_common::config::check_valid_format;
 use nautilus_core::{hex, string::secret::REDACTED};
 use nautilus_model::defi::rpc::{RpcLog, RpcNodeHttpResponse};
 use nautilus_network::{
-    http::{HttpClient, HttpClientError, HttpRedirectPolicy, Method, Url},
+    http::{
+        HttpClient, HttpClientError, HttpRedirectPolicy, Method, Url,
+        create_standard_nautilus_headers,
+    },
     ratelimiter::quota::Quota,
 };
 use serde::de::DeserializeOwned;
@@ -60,30 +64,37 @@ impl BlockchainHttpRpcClient {
     ///
     /// If `rpc_request_per_second` is `Some(0)` or an invalid value, rate limiting is disabled.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the internal HTTP client cannot be created.
-    #[must_use]
+    /// Returns an error if the endpoint is invalid or the HTTP client cannot be created.
     pub fn new(
         http_rpc_url: String,
         rpc_request_per_second: Option<u32>,
         proxy_url: Option<String>,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
+        check_valid_format(
+            "http_rpc_url",
+            Url::parse(&http_rpc_url)
+                .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some()),
+            "an HTTP or HTTPS URL with a host",
+        )?;
+
         let default_quota =
             rpc_request_per_second.and_then(|rps| Quota::per_second(NonZeroU32::new(rps)?));
         let use_system_proxy = !is_canonical_loopback_endpoint(&http_rpc_url);
         let proxy_url = if use_system_proxy { proxy_url } else { None };
         let http_client = HttpClient::builder()
+            .headers(create_standard_nautilus_headers().into_iter().collect())
             .maybe_default_quota(default_quota)
             .maybe_proxy_url(proxy_url)
             .redirect_policy(HttpRedirectPolicy::Reject)
+            .redact_url(true)
             .use_system_proxy(use_system_proxy)
-            .build()
-            .expect("Failed to create HTTP client");
-        Self {
+            .build()?;
+        Ok(Self {
             http_rpc_url,
             http_client,
-        }
+        })
     }
 
     /// Generic method that sends a JSON-RPC request and returns the raw response in bytes.
@@ -111,7 +122,7 @@ impl BlockchainHttpRpcClient {
 
         let response = self
             .http_client
-            .request_with_url_redacted(
+            .request(
                 Method::POST,
                 self.http_rpc_url.clone(),
                 None,
@@ -829,6 +840,7 @@ impl BlockchainHttpRpcClient {
         let parsed =
             serde_json::from_slice::<RpcNodeHttpResponse<serde_json::Value>>(bytes.as_ref())
                 .map_err(|_| anyhow::anyhow!("Failed to parse debug_traceTransaction response"))?;
+
         if parsed.jsonrpc.is_none()
             && let (Some(code), Some(_)) = (parsed.code, parsed.message)
         {
@@ -854,8 +866,8 @@ impl BlockchainHttpRpcClient {
     ///
     /// # Errors
     ///
-    /// Returns a [`BroadcastError`] classifying the failure. Errors are sanitized: they carry
-    /// the numeric RPC code only, never the endpoint URL or the signed payload.
+    /// Returns an error if broadcasting fails. The error classifies the failure and is sanitized:
+    /// it carries the numeric RPC code only, never the endpoint URL or the signed payload.
     pub async fn send_raw_transaction(
         &self,
         raw_tx: &[u8],
@@ -950,9 +962,7 @@ fn is_canonical_loopback_endpoint(endpoint: &str) -> bool {
 
     let raw_host = if let Some(suffix) = authority.strip_prefix("[::1]") {
         if suffix.is_empty() || suffix.starts_with(':') {
-            return Url::parse(endpoint)
-                .ok()
-                .is_some_and(|url| url.host_str() == Some("[::1]"));
+            return Url::parse(endpoint).is_ok_and(|url| url.host_str() == Some("[::1]"));
         }
         return false;
     } else if authority.starts_with('[') {
@@ -966,9 +976,10 @@ fn is_canonical_loopback_endpoint(endpoint: &str) -> bool {
     let Ok(address) = raw_host.parse::<Ipv4Addr>() else {
         return false;
     };
+
     address.is_loopback()
         && raw_host == address.to_string()
-        && Url::parse(endpoint).ok().is_some_and(|url| {
+        && Url::parse(endpoint).is_ok_and(|url| {
             url.host_str()
                 .and_then(|host| host.parse::<Ipv4Addr>().ok())
                 == Some(address)
@@ -1034,9 +1045,44 @@ fn parse_hex_quantity_result(method: &str, result: Option<String>) -> anyhow::Re
 #[cfg(test)]
 pub(crate) mod tests {
     use alloy::primitives::{address, b256};
+    use nautilus_common::config::ConfigError;
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case("not a URL")]
+    #[case("file:///tmp/rpc")]
+    #[case("http://")]
+    fn test_constructor_rejects_invalid_endpoint(#[case] endpoint: &str) {
+        let error = BlockchainHttpRpcClient::new(endpoint.to_string(), None, None).unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<ConfigError>(),
+            Some(&ConfigError::invalid_format(
+                "http_rpc_url",
+                "an HTTP or HTTPS URL with a host"
+            )),
+        );
+    }
+
+    #[rstest]
+    fn test_constructor_propagates_invalid_proxy() {
+        let error = BlockchainHttpRpcClient::new(
+            "https://rpc.example.com".to_string(),
+            None,
+            Some("://invalid".to_string()),
+        )
+        .unwrap_err();
+
+        let source = error.downcast_ref::<HttpClientError>().unwrap();
+
+        let HttpClientError::InvalidProxy(reason) = source else {
+            panic!("unexpected HTTP client error: {source:?}");
+        };
+
+        assert_eq!(reason, "proxy URL is malformed");
+    }
 
     #[rstest]
     fn rpc_response_preview_truncates_on_utf8_boundary() {
@@ -1098,7 +1144,8 @@ pub(crate) mod tests {
             endpoint.to_string(),
             None,
             Some("not a valid proxy URL".to_string()),
-        );
+        )
+        .unwrap();
 
         assert_eq!(client.http_rpc_url, endpoint);
     }
@@ -1139,7 +1186,7 @@ pub(crate) mod tests {
 
         let chain_id = client.chain_id().await.unwrap();
 
-        assert_eq!(chain_id, 42_161);
+        assert_eq!(chain_id, 42161);
         assert_eq!(state.recorded_requests().len(), 1);
     }
 
@@ -1149,7 +1196,6 @@ pub(crate) mod tests {
             collections::{HashMap, VecDeque},
             net::SocketAddr,
             sync::Arc,
-            time::Duration,
         };
 
         use alloy::{consensus::TxEnvelope, eips::eip2718::Decodable2718, primitives::TxKind};
@@ -1169,7 +1215,6 @@ pub(crate) mod tests {
             call_responses: HashMap<String, String>,
             contract_call_responses: HashMap<(String, String), String>,
             call_response_sequences: ResponseSequences<String>,
-            sleep_methods: HashMap<String, Duration>,
             response_releases: HashMap<String, Arc<tokio::sync::Semaphore>>,
             requests: Arc<Mutex<Vec<Value>>>,
             sent_raw_transaction: Arc<Mutex<Option<String>>>,
@@ -1290,14 +1335,6 @@ pub(crate) mod tests {
                 self
             }
 
-            /// Delays responses to `method` by `duration`, simulating an unresponsive node.
-            #[cfg(feature = "hypersync")]
-            #[must_use]
-            pub(crate) fn with_sleep(mut self, method: &str, duration: Duration) -> Self {
-                self.sleep_methods.insert(method.to_string(), duration);
-                self
-            }
-
             /// Blocks each response until it consumes one semaphore permit
             #[cfg(feature = "hypersync")]
             #[must_use]
@@ -1327,10 +1364,6 @@ pub(crate) mod tests {
                 && let Some(raw) = request["params"][0].as_str()
             {
                 *state.sent_raw_transaction.lock() = Some(raw.to_string());
-            }
-
-            if let Some(duration) = state.sleep_methods.get(method) {
-                tokio::time::sleep(*duration).await;
             }
 
             if let Some(release) = state.response_releases.get(method) {
@@ -1572,7 +1605,7 @@ pub(crate) mod tests {
     async fn client_for(state: MockRpcState) -> (BlockchainHttpRpcClient, MockRpcState) {
         let addr = start_mock_rpc_server(state.clone()).await;
         (
-            BlockchainHttpRpcClient::new(format!("http://{addr}"), None, None),
+            BlockchainHttpRpcClient::new(format!("http://{addr}"), None, None).unwrap(),
             state,
         )
     }
@@ -1585,7 +1618,7 @@ pub(crate) mod tests {
         let http_rpc_url = format!(
             "https://rpc-user:{USERINFO_SECRET}@rpc.example.com/{PATH_SECRET}?api_key={QUERY_SECRET}"
         );
-        let client = BlockchainHttpRpcClient::new(http_rpc_url.clone(), None, None);
+        let client = BlockchainHttpRpcClient::new(http_rpc_url.clone(), None, None).unwrap();
 
         let debug = format!("{client:?}");
 
@@ -1594,6 +1627,40 @@ pub(crate) mod tests {
         assert!(!debug.contains(PATH_SECRET));
         assert!(!debug.contains(QUERY_SECRET));
         assert!(!debug.contains(&http_rpc_url));
+    }
+
+    #[tokio::test]
+    async fn transport_errors_omit_rpc_origin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        });
+
+        let client = BlockchainHttpRpcClient::new(
+            format!("http://{addr}/rpc-path-secret?api_key=rpc-query-secret"),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let error = client
+            .post_json_body(Vec::new(), Some(2))
+            .await
+            .unwrap_err();
+        peer.await.unwrap();
+
+        assert!(
+            matches!(error, HttpClientError::TransportError(_)),
+            "{error:?}"
+        );
+
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(!rendered.contains(&addr.to_string()), "{rendered}");
+            assert!(!rendered.contains("rpc-path-secret"), "{rendered}");
+            assert!(!rendered.contains("rpc-query-secret"), "{rendered}");
+        }
     }
 
     #[tokio::test]
@@ -1680,7 +1747,7 @@ pub(crate) mod tests {
             .estimate_gas(
                 &address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
                 &address!("82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
-                U256::from(1_000_000_000_000_000_000u64),
+                U256::from(1_000_000_000_000_000_000_u64),
                 &[0xd0, 0xe3, 0x0d, 0xb0],
             )
             .await

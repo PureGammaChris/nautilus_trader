@@ -23,7 +23,7 @@ use std::{
     any::Any,
     cell::{RefCell, UnsafeCell},
     collections::VecDeque,
-    fmt::Debug,
+    fmt::{Debug, Display},
     marker::PhantomData,
     num::{NonZeroU64, NonZeroUsize},
     rc::Rc,
@@ -44,56 +44,6 @@ use crate::{
 };
 
 const MAX_INITIAL_TIMESTAMPS_CAPACITY: usize = 1024;
-
-/// Represents a throttling limit per interval.
-///
-/// The non-zero field types make a degenerate rate limit unrepresentable: a zero `limit`
-/// underflows the throttler's `limit - 1` indexing, and a zero `interval_ns` disables
-/// throttling entirely.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RateLimit {
-    limit: NonZeroUsize,
-    interval_ns: NonZeroU64,
-}
-
-impl RateLimit {
-    /// Creates a new [`RateLimit`] instance with correctness checking.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `limit` or `interval_ns` is zero.
-    pub fn new_checked(limit: usize, interval_ns: DurationNanos) -> anyhow::Result<Self> {
-        let limit = NonZeroUsize::new(limit)
-            .ok_or_else(|| anyhow::anyhow!("Invalid limit: {limit} (must be non-zero)"))?;
-        let interval_ns = NonZeroU64::new(interval_ns.as_u64()).ok_or_else(|| {
-            anyhow::anyhow!("Invalid interval_ns: {interval_ns} (must be non-zero)")
-        })?;
-        Ok(Self { limit, interval_ns })
-    }
-
-    /// Creates a new [`RateLimit`] instance.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `limit` or `interval_ns` is zero.
-    #[must_use]
-    pub fn new(limit: usize, interval_ns: DurationNanos) -> Self {
-        Self::new_checked(limit, interval_ns).expect(FAILED)
-    }
-
-    /// Maximum number of messages that can be sent within the interval.
-    #[must_use]
-    pub const fn limit(&self) -> usize {
-        self.limit.get()
-    }
-
-    /// Interval between messages in nanoseconds.
-    #[must_use]
-    pub const fn interval_ns(&self) -> DurationNanos {
-        DurationNanos::new(self.interval_ns.get())
-    }
-}
 
 /// Throttler rate limits messages by dropping or buffering them.
 ///
@@ -222,17 +172,17 @@ where
     /// Panics if setting the time alert on the internal clock fails.
     #[inline]
     pub(crate) fn set_timer(&self, callback: Option<TimeEventCallback>) {
-        let delta = self.delta_next();
-        self.set_timer_after(delta, callback);
-    }
-
-    #[inline]
-    fn set_timer_after(&self, delta: DurationNanos, callback: Option<TimeEventCallback>) {
         let mut clock = self.clock.borrow_mut();
         if clock.timer_exists(&self.timer_name) {
             clock.cancel_timer(&self.timer_name);
         }
-        let alert_ts = clock.timestamp_ns() + delta;
+
+        let now = clock.timestamp_ns();
+
+        let Some(alert_ts) = now.checked_add(self.delta_next_at(now)) else {
+            // No future deadline is representable, so leave the throttler limiting without a timer
+            return;
+        };
 
         clock
             .set_time_alert_ns(self.timer_name.as_str(), alert_ts, callback, Some(true))
@@ -353,6 +303,7 @@ impl<T, F> Throttler<T, F> {
         if self.timestamps.is_empty() {
             return 0.0;
         }
+
         let messages_in_current_interval = self.count_in_window(self.clock.borrow().timestamp_ns());
         (messages_in_current_interval as f64) / (self.limit.get() as f64)
     }
@@ -418,6 +369,7 @@ where
         if self.timestamps.len() >= self.limit.get() {
             self.timestamps.pop_back();
         }
+
         self.timestamps.push_front(now);
 
         self.sent_count += 1;
@@ -434,7 +386,6 @@ where
     #[inline]
     pub fn try_reserve(&mut self, count: usize) -> bool {
         self.recv_count += count;
-
         if count == 0 {
             return true;
         }
@@ -450,13 +401,13 @@ where
         }
 
         let used = self.count_in_window(now);
-
         if self.limit.get().saturating_sub(used) < count {
             self.is_limiting = true;
 
             if !delta.is_zero() {
-                self.set_timer_after(delta, Some(throttler_resume::<T, F>(self.actor_id)));
+                self.set_timer(Some(throttler_resume::<T, F>(self.actor_id)));
             }
+
             return false;
         }
 
@@ -464,8 +415,10 @@ where
             if self.timestamps.len() >= self.limit.get() {
                 self.timestamps.pop_back();
             }
+
             self.timestamps.push_front(now);
         }
+
         self.sent_count += count;
         true
     }
@@ -479,8 +432,7 @@ where
             if !self.is_limiting {
                 log::debug!("Limiting");
                 let cb = Some(ThrottlerProcess::<T, F>::new(self.actor_id).get_timer_callback());
-                let delta = self.delta_next();
-                self.set_timer_after(delta, cb);
+                self.set_timer(cb);
                 self.is_limiting = true;
             }
         } else {
@@ -492,8 +444,7 @@ where
 
             if !self.is_limiting {
                 log::debug!("Limiting");
-                let delta = self.delta_next();
-                self.set_timer_after(delta, Some(throttler_resume::<T, F>(self.actor_id)));
+                self.set_timer(Some(throttler_resume::<T, F>(self.actor_id)));
                 self.is_limiting = true;
             }
         }
@@ -640,6 +591,83 @@ where
     })
 }
 
+/// Represents a throttling limit per interval.
+///
+/// Displays as `limit/HH:MM:SS`, with hours unrestricted. Intervals with a subsecond
+/// component append six fractional digits, truncating any precision below microseconds.
+///
+/// The non-zero field types make a degenerate rate limit unrepresentable: a zero `limit`
+/// underflows the throttler's `limit - 1` indexing, and a zero `interval_ns` disables
+/// throttling entirely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimit {
+    limit: NonZeroUsize,
+    interval_ns: NonZeroU64,
+}
+
+impl RateLimit {
+    /// Creates a new [`RateLimit`] instance with correctness checking.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` or `interval_ns` is zero.
+    pub fn new_checked(limit: usize, interval_ns: DurationNanos) -> anyhow::Result<Self> {
+        let limit = NonZeroUsize::new(limit)
+            .ok_or_else(|| anyhow::anyhow!("Invalid limit: {limit} (must be non-zero)"))?;
+
+        let interval_ns = NonZeroU64::new(interval_ns.as_u64()).ok_or_else(|| {
+            anyhow::anyhow!("Invalid interval_ns: {interval_ns} (must be non-zero)")
+        })?;
+
+        Ok(Self { limit, interval_ns })
+    }
+
+    /// Creates a new [`RateLimit`] instance.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` or `interval_ns` is zero.
+    #[must_use]
+    pub fn new(limit: usize, interval_ns: DurationNanos) -> Self {
+        Self::new_checked(limit, interval_ns).expect(FAILED)
+    }
+
+    /// Maximum number of messages that can be sent within the interval.
+    #[must_use]
+    pub const fn limit(&self) -> usize {
+        self.limit.get()
+    }
+
+    /// Interval between messages in nanoseconds.
+    #[must_use]
+    pub const fn interval_ns(&self) -> DurationNanos {
+        DurationNanos::new(self.interval_ns.get())
+    }
+}
+
+impl Display for RateLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let interval = self.interval_ns();
+        let limit = self.limit();
+        let total_secs = interval.as_secs();
+        let remainder_ns = interval.subsec_nanos();
+        let hours = total_secs / 3600;
+        let minutes = (total_secs % 3600) / 60;
+        let seconds = total_secs % 60;
+
+        if remainder_ns == 0 {
+            write!(f, "{limit}/{hours:02}:{minutes:02}:{seconds:02}")
+        } else {
+            let micros = remainder_ns / 1_000;
+            write!(
+                f,
+                "{limit}/{hours:02}:{minutes:02}:{seconds:02}.{micros:06}"
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -653,7 +681,7 @@ mod tests {
 
     use super::{MAX_INITIAL_TIMESTAMPS_CAPACITY, RateLimit, Throttler, ThrottlerProcess};
     use crate::{
-        clock::{Clock, TestClock},
+        clock::{Clock, VirtualClock},
         msgbus::{self, Handler},
     };
     type SharedThrottler = Rc<UnsafeCell<Throttler<u64, Box<dyn Fn(u64)>>>>;
@@ -665,7 +693,7 @@ mod tests {
     #[derive(Clone)]
     struct TestThrottler {
         throttler: SharedThrottler,
-        clock: Rc<RefCell<TestClock>>,
+        clock: Rc<RefCell<VirtualClock>>,
         interval: DurationNanos,
     }
 
@@ -722,12 +750,30 @@ mod tests {
         assert_eq!(rate.interval_ns(), DurationNanos::new(10));
     }
 
+    #[rstest]
+    #[case::whole_seconds(100, 1_000_000_000, "100/00:00:01")]
+    #[case::hours_minutes_seconds(17, 3_723_000_000_000, "17/01:02:03")]
+    #[case::large_hours(23, 360_000_000_000_000, "23/100:00:00")]
+    #[case::fractional_seconds(31, 1_234_567_000, "31/00:00:01.234567")]
+    #[case::truncated_nanoseconds(41, 1_234_567_890, "41/00:00:01.234567")]
+    #[case::below_microsecond(53, 999, "53/00:00:00.000000")]
+    fn test_rate_limit_display(
+        #[case] limit: usize,
+        #[case] interval_ns: u64,
+        #[case] expected: &str,
+    ) {
+        let rate = RateLimit::new(limit, DurationNanos::new(interval_ns));
+
+        assert_eq!(rate.to_string(), expected);
+    }
+
     #[fixture]
     pub fn test_throttler_buffered() -> TestThrottler {
         let output_send: Box<dyn Fn(u64)> = Box::new(|msg: u64| {
             log::debug!("Sent: {msg}");
         });
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let inner_clock = Rc::clone(&clock);
         let rate_limit = RateLimit::new(5, DurationNanos::new(10));
         let interval = rate_limit.interval_ns();
@@ -753,10 +799,12 @@ mod tests {
         let output_send: Box<dyn Fn(u64)> = Box::new(|msg: u64| {
             log::debug!("Sent: {msg}");
         });
+
         let output_drop: Box<dyn Fn(u64)> = Box::new(|msg: u64| {
             log::debug!("Dropped: {msg}");
         });
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let inner_clock = Rc::clone(&clock);
         let rate_limit = RateLimit::new(5, DurationNanos::new(10));
         let interval = rate_limit.interval_ns();
@@ -783,6 +831,7 @@ mod tests {
         for _ in 0..6 {
             throttler.send(42);
         }
+
         assert_eq!(throttler.qsize(), 1);
 
         assert!(throttler.is_limiting);
@@ -794,7 +843,6 @@ mod tests {
     #[rstest]
     fn test_buffering_used_when_sent_to_limit_returns_one(test_throttler_buffered: TestThrottler) {
         let throttler = test_throttler_buffered.get_throttler();
-
         for _ in 0..5 {
             throttler.send(42);
         }
@@ -809,12 +857,12 @@ mod tests {
         test_throttler_buffered: TestThrottler,
     ) {
         let throttler = test_throttler_buffered.get_throttler();
-
         for _ in 0..5 {
             throttler.send(42);
         }
 
         let half_interval = test_throttler_buffered.interval / 2;
+
         // Advance the clock by half the interval
         {
             let mut clock = test_throttler_buffered.clock.borrow_mut();
@@ -831,7 +879,6 @@ mod tests {
         test_throttler_buffered: TestThrottler,
     ) {
         let throttler = test_throttler_buffered.get_throttler();
-
         for _ in 0..3 {
             throttler.send(42);
         }
@@ -883,7 +930,8 @@ mod tests {
 
     #[rstest]
     fn test_try_reserve_rejects_batch_larger_than_limit() {
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+
         let mut throttler = Throttler::<u64, Box<dyn Fn(u64)>>::new(
             RateLimit::new(5, DurationNanos::new(10)),
             clock,
@@ -905,7 +953,8 @@ mod tests {
 
     #[rstest]
     fn test_try_reserve_zero_count_is_noop() {
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+
         let mut throttler = Throttler::<u64, Box<dyn Fn(u64)>>::new(
             RateLimit::new(5, DurationNanos::new(10)),
             clock,
@@ -930,7 +979,6 @@ mod tests {
         test_throttler_buffered: TestThrottler,
     ) {
         let throttler = test_throttler_buffered.get_throttler();
-
         for _ in 0..6 {
             throttler.send(42);
         }
@@ -963,7 +1011,6 @@ mod tests {
     #[rstest]
     fn test_buffering_send_message_after_buffering_message(test_throttler_buffered: TestThrottler) {
         let throttler = test_throttler_buffered.get_throttler();
-
         for _ in 0..6 {
             throttler.send(43);
         }
@@ -1002,7 +1049,6 @@ mod tests {
         test_throttler_buffered: TestThrottler,
     ) {
         let throttler = test_throttler_buffered.get_throttler();
-
         for _ in 0..6 {
             throttler.send(42);
         }
@@ -1052,6 +1098,7 @@ mod tests {
         for _ in 0..6 {
             throttler.send(42);
         }
+
         assert_eq!(throttler.qsize(), 0);
 
         assert!(throttler.is_limiting);
@@ -1132,7 +1179,7 @@ mod tests {
 
     #[rstest]
     fn test_embedded_dropping_auto_resets_after_window_without_actor_callback() {
-        let clock: Rc<RefCell<TestClock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock: Rc<RefCell<VirtualClock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let sent = Rc::new(RefCell::new(0));
         let dropped = Rc::new(RefCell::new(0));
 
@@ -1140,6 +1187,7 @@ mod tests {
             let sent = Rc::clone(&sent);
             Box::new(move |_| *sent.borrow_mut() += 1) as Box<dyn Fn(u64)>
         };
+
         let drop_cb = {
             let dropped = Rc::clone(&dropped);
             Box::new(move |_| *dropped.borrow_mut() += 1) as Box<dyn Fn(u64)>
@@ -1157,6 +1205,7 @@ mod tests {
         for _ in 0..6 {
             throttler.send(42);
         }
+
         let events = clock.borrow_mut().advance_time(10.into(), true);
         throttler.send(42);
 
@@ -1171,8 +1220,9 @@ mod tests {
 
     #[rstest]
     fn test_large_limit_fast_path_admits_until_limit_then_limits() {
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let limit = MAX_INITIAL_TIMESTAMPS_CAPACITY + 1;
+
         let mut throttler = Throttler::<u64, Box<dyn Fn(u64)>>::new(
             RateLimit::new(limit, DurationNanos::new(10)),
             clock,
@@ -1185,6 +1235,7 @@ mod tests {
         for _ in 0..limit {
             throttler.send(42);
         }
+
         throttler.send(42);
 
         assert_eq!(throttler.used(), 1.0);
@@ -1197,7 +1248,7 @@ mod tests {
 
     #[rstest]
     fn test_new_preserves_rate_limit() {
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let rate_limit = RateLimit::new(5, DurationNanos::new(10));
 
         let throttler = Throttler::<u64, Box<dyn Fn(u64)>>::new(
@@ -1216,8 +1267,9 @@ mod tests {
 
     #[rstest]
     fn test_debug_output_includes_identity_and_state() {
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let actor_id = Ustr::from("debug-actor");
+
         let mut throttler = Throttler::<u64, Box<dyn Fn(u64)>>::new(
             RateLimit::new(5, DurationNanos::new(10)),
             clock,
@@ -1244,10 +1296,10 @@ mod tests {
     #[rstest]
     fn test_reset_clears_state_and_cancels_timer(test_throttler_buffered: TestThrottler) {
         let throttler = test_throttler_buffered.get_throttler();
-
         for _ in 0..6 {
             throttler.send(42);
         }
+
         assert_eq!(timer_count_with_prefix(throttler, "buffer_timer"), 1);
         assert_eq!(throttler.qsize(), 1);
 
@@ -1264,8 +1316,8 @@ mod tests {
 
     #[rstest]
     fn test_two_throttlers_share_clock_without_timer_collision() {
-        let clock: Rc<RefCell<TestClock>> = Rc::new(RefCell::new(TestClock::new()));
-        let interval = 10u64;
+        let clock: Rc<RefCell<VirtualClock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let interval = 10_u64;
 
         let mk = |base: &str| -> SharedThrottler {
             let clock: Rc<RefCell<dyn Clock>> = Rc::clone(&clock) as Rc<RefCell<dyn Clock>>;
@@ -1287,14 +1339,13 @@ mod tests {
         // namespaced names must keep both timers distinct.
         {
             let t1 = access_shared(&t1);
-
             for _ in 0..6 {
                 t1.send(42);
             }
         }
+
         {
             let t2 = access_shared(&t2);
-
             for _ in 0..6 {
                 t2.send(42);
             }
@@ -1328,12 +1379,143 @@ mod tests {
     }
 
     #[rstest]
+    #[case::buffered(false)]
+    #[case::drop(true)]
+    fn test_send_at_unrepresentable_deadline_stays_limited(#[case] drop_mode: bool) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::new(u64::MAX - 5), true);
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let dropped = Rc::new(RefCell::new(Vec::new()));
+
+        let output_send = {
+            let sent = Rc::clone(&sent);
+            Box::new(move |msg| sent.borrow_mut().push(msg)) as Box<dyn Fn(u64)>
+        };
+
+        let output_drop = drop_mode.then(|| {
+            let dropped = Rc::clone(&dropped);
+            Box::new(move |msg| dropped.borrow_mut().push(msg)) as Box<dyn Fn(u64)>
+        });
+
+        let mut throttler = Throttler::new(
+            RateLimit::new(1, DurationNanos::new(10)),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            "overflow_send_timer",
+            output_send,
+            output_drop,
+            Ustr::from("overflow-send-actor"),
+        );
+
+        throttler.send(1);
+        throttler.send(2);
+        let events = clock.borrow_mut().advance_time(UnixNanos::max(), true);
+        throttler.send(3);
+
+        assert!(events.is_empty());
+        assert_eq!(*sent.borrow(), vec![1_u64]);
+        assert_eq!(
+            *dropped.borrow(),
+            if drop_mode { vec![2_u64, 3] } else { vec![] }
+        );
+        assert_eq!(throttler.qsize(), if drop_mode { 0 } else { 2 });
+        assert_eq!(throttler.recv_count(), 3);
+        assert_eq!(throttler.sent_count(), 1);
+        assert!(throttler.is_limiting());
+        assert_eq!(clock.borrow().timer_count(), 0);
+    }
+
+    #[rstest]
+    fn test_try_reserve_at_unrepresentable_deadline_stays_limited() {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::new(u64::MAX - 5), true);
+
+        let mut throttler = Throttler::new(
+            RateLimit::new(1, DurationNanos::new(10)),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            "overflow_reserve_timer",
+            Box::new(|_| ()) as Box<dyn Fn(u64)>,
+            None,
+            Ustr::from("overflow-reserve-actor"),
+        );
+
+        assert!(throttler.try_reserve(1));
+        assert!(!throttler.try_reserve(1));
+        let events = clock.borrow_mut().advance_time(UnixNanos::max(), true);
+        assert!(!throttler.try_reserve(1));
+
+        assert!(events.is_empty());
+        assert_eq!(throttler.qsize(), 0);
+        assert_eq!(throttler.recv_count(), 3);
+        assert_eq!(throttler.sent_count(), 1);
+        assert!(throttler.is_limiting());
+        assert_eq!(clock.borrow().timer_count(), 0);
+    }
+
+    #[rstest]
+    #[case::drains(2, 0, false)]
+    #[case::rearm_overflow(3, 1, true)]
+    fn test_buffered_send_at_maximum_representable_deadline(
+        #[case] received: u64,
+        #[case] expected_qsize: usize,
+        #[case] expected_limiting: bool,
+    ) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::new(u64::MAX - 10), true);
+        let sent = Rc::new(RefCell::new(Vec::new()));
+
+        let output_send = {
+            let sent = Rc::clone(&sent);
+            Box::new(move |msg| sent.borrow_mut().push(msg)) as Box<dyn Fn(u64)>
+        };
+
+        let throttler = Throttler::new(
+            RateLimit::new(1, DurationNanos::new(10)),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            "maximum_deadline_timer",
+            output_send,
+            None,
+            Ustr::from("maximum-deadline-actor"),
+        )
+        .to_actor();
+        let throttler = access_shared(&throttler);
+        for msg in 1..=received {
+            throttler.send(msg);
+        }
+
+        let early_events = clock
+            .borrow_mut()
+            .advance_time(UnixNanos::new(u64::MAX - 1), true);
+        let due_events = clock.borrow_mut().advance_time(UnixNanos::max(), true);
+        assert!(early_events.is_empty());
+        assert_eq!(due_events.len(), 1);
+        assert_eq!(due_events[0].ts_event, UnixNanos::max());
+
+        let handlers = clock.borrow().match_handlers(due_events);
+        for handler in handlers {
+            handler.callback.call(handler.event);
+        }
+
+        assert_eq!(*sent.borrow(), vec![1_u64, 2]);
+        assert_eq!(throttler.qsize(), expected_qsize);
+        assert_eq!(throttler.recv_count(), received as usize);
+        assert_eq!(throttler.sent_count(), 2);
+        assert_eq!(throttler.is_limiting(), expected_limiting);
+        assert_eq!(clock.borrow().timer_count(), 0);
+    }
+
+    #[rstest]
     fn test_dispose_cancels_timer_and_deregisters_endpoint(test_throttler_buffered: TestThrottler) {
         let throttler = test_throttler_buffered.get_throttler();
-
         for _ in 0..6 {
             throttler.send(42);
         }
+
         let actor_id = throttler.actor_id;
         let endpoint_name = format!("{actor_id}_process");
         assert_eq!(timer_count_with_prefix(throttler, "buffer_timer"), 1);
@@ -1350,12 +1532,14 @@ mod tests {
 
     #[rstest]
     fn test_try_reserve_then_buffered_sends_drain_in_order_after_window() {
-        let clock: Rc<RefCell<TestClock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock: Rc<RefCell<VirtualClock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let sent: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+
         let sent_cb = {
             let sent = Rc::clone(&sent);
             Box::new(move |msg| sent.borrow_mut().push(msg)) as Box<dyn Fn(u64)>
         };
+
         let throttler = Throttler::new(
             RateLimit::new(5, DurationNanos::new(10)),
             Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
@@ -1387,6 +1571,7 @@ mod tests {
                 clock_ref = clock.borrow_mut();
             }
         }
+
         assert!(throttler.is_limiting);
         assert_eq!(throttler.qsize(), 2);
         assert!(sent.borrow().is_empty());
@@ -1400,6 +1585,7 @@ mod tests {
             if throttler.qsize() == 0 && !throttler.is_limiting {
                 break;
             }
+
             let mut clock_ref = clock.borrow_mut();
             let current_time = clock_ref.get_time_ns();
             let time_events = clock_ref.advance_time(current_time + DurationNanos::new(10), true);
@@ -1488,10 +1674,11 @@ mod tests {
         // Drain all buffered messages by repeatedly advancing the clock.
         // Each timer callback may send up to `limit` messages and schedule
         // a new timer for the next batch, so we must keep advancing.
-        for i in 1..=100u64 {
+        for i in 1..=100_u64 {
             if throttler.qsize() == 0 {
                 break;
             }
+
             let advance_to = UnixNanos::default() + interval * 100 * i;
             let time_events = test_clock.borrow_mut().advance_time(advance_to, true);
             let mut clock_ref = test_clock.borrow_mut();
@@ -1501,6 +1688,7 @@ mod tests {
                 clock_ref = test_clock.borrow_mut();
             }
         }
+
         assert_eq!(throttler.qsize(), 0);
     }
 
@@ -1520,7 +1708,7 @@ mod tests {
         // and sent_count tracks the send callback exactly. Catches conservation
         // violations and panics under random send/advance sequences.
         proptest!(|(inputs in throttler_test_strategy())| {
-            let clock = Rc::new(RefCell::new(TestClock::new()));
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
             let sent: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
             let dropped: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
 
@@ -1533,7 +1721,7 @@ mod tests {
                 Box::new(move |_| *dropped.borrow_mut() += 1) as Box<dyn Fn(u64)>
             };
 
-            let interval = 10u64;
+            let interval = 10_u64;
             let throttler = Throttler::new(
                 RateLimit::new(5, DurationNanos::new(interval)),
                 Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
@@ -1602,8 +1790,8 @@ mod tests {
             let test_clock = test_throttler.clock.clone();
             let interval = test_throttler.interval;
             let throttler = test_throttler.get_throttler();
-            let mut attempted = 0usize;
-            let mut reserved = 0usize;
+            let mut attempted = 0_usize;
+            let mut reserved = 0_usize;
 
             for input in inputs {
                 match input {
@@ -1635,7 +1823,7 @@ mod tests {
                 assert_eq!(throttler.sent_count + throttler.qsize(), attempted + reserved);
             }
 
-            for i in 1..=100u64 {
+            for i in 1..=100_u64 {
                 if throttler.qsize() == 0 {
                     break;
                 }

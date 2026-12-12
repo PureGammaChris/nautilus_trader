@@ -20,7 +20,9 @@
 //! without delay. A rolling-window throttle enforces a minimum attempt spacing once reconnects flap,
 //! bounding the attempt rate when the stability reset would otherwise restore an immediate reconnect.
 
-use std::{collections::VecDeque, pin::pin, sync::atomic::AtomicU8, time::Duration};
+use std::{
+    collections::VecDeque, ops::RangeInclusive, pin::pin, sync::atomic::AtomicU8, time::Duration,
+};
 
 #[cfg(all(feature = "simulation", madsim))]
 use madsim::rand::Rng;
@@ -37,6 +39,9 @@ pub(crate) const RECONNECT_STABILITY_THRESHOLD: Duration = Duration::from_secs(1
 /// One second keeps a single client under the strictest new-connection rate among supported
 /// venues (Binance permits 300 connections per 5 minutes per IP; OKX permits 3 per second).
 pub(crate) const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(1);
+
+// Config validation checks this range so a factor it accepts also passes `ExponentialBackoff::new`
+pub(crate) const BACKOFF_FACTOR_RANGE: RangeInclusive<f64> = 1.0..=100.0;
 
 /// The number of reconnect attempts inside [`RECONNECT_MIN_DELAY_WINDOW`] that trips the minimum
 /// delay.
@@ -134,7 +139,12 @@ impl ExponentialBackoff {
             delay_max.as_nanos() <= u128::from(u64::MAX),
             "delay_max exceeds maximum representable duration (≈584 years)",
         )?;
-        check_in_range_inclusive_f64(factor, 1.0, 100.0, "factor")?;
+        check_in_range_inclusive_f64(
+            factor,
+            *BACKOFF_FACTOR_RANGE.start(),
+            *BACKOFF_FACTOR_RANGE.end(),
+            "factor",
+        )?;
 
         Ok(Self {
             delay_initial,
@@ -165,6 +175,7 @@ impl ExponentialBackoff {
         // Generate random jitter
         #[cfg(not(all(feature = "simulation", madsim)))]
         let jitter = rand::rng().random_range(0..=self.jitter_ms);
+
         #[cfg(all(feature = "simulation", madsim))]
         let jitter = if madsim::runtime::Handle::try_current().is_ok() {
             madsim::rand::thread_rng().gen_range(0..=self.jitter_ms)
@@ -297,6 +308,7 @@ mod tests {
         let max = Duration::from_secs(1);
         let factor = 2.0;
         let jitter = 50;
+
         // Run several iterations to ensure that jitter stays within bounds
         for _ in 0..10 {
             let mut backoff = ExponentialBackoff::new(initial, max, factor, jitter, false).unwrap();
@@ -546,7 +558,6 @@ mod tests {
         let initial = Duration::from_millis(100);
         let max = Duration::from_secs(1);
         let mut backoff = ExponentialBackoff::new(initial, max, 2.0, 500, false).unwrap();
-
         while backoff.current_delay() < max {
             backoff.next_duration();
         }
@@ -612,6 +623,7 @@ mod tests {
         } else {
             terminal.as_u8()
         });
+
         let notify = tokio::sync::Notify::new();
         let mut wait = pin!(wait_reconnect_delay(Duration::from_secs(5), &mode, &notify));
 
@@ -649,7 +661,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_throttle_floors_delay_once_threshold_trips() {
         let mut throttle = ReconnectThrottle::default();
-
         for _ in 0..RECONNECT_MIN_DELAY_ATTEMPTS {
             throttle.record_attempt();
         }
@@ -675,7 +686,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_throttle_lifts_floor_after_window_expires() {
         let mut throttle = ReconnectThrottle::default();
-
         for _ in 0..RECONNECT_MIN_DELAY_ATTEMPTS {
             throttle.record_attempt();
         }
@@ -695,7 +705,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_throttle_window_is_purely_time_based() {
         let mut throttle = ReconnectThrottle::default();
-
         for _ in 0..RECONNECT_MIN_DELAY_ATTEMPTS {
             throttle.record_attempt();
         }
@@ -742,8 +751,8 @@ mod tests {
         fn throttle_op_strategy() -> impl Strategy<Value = ThrottleOp> {
             prop_oneof![
                 3 => Just(ThrottleOp::Attempt),
-                2 => (0u64..=180_000).prop_map(ThrottleOp::AdvanceMs),
-                3 => (0u64..=10_000).prop_map(ThrottleOp::Gate),
+                2 => (0_u64..=180_000).prop_map(ThrottleOp::AdvanceMs),
+                3 => (0_u64..=10_000).prop_map(ThrottleOp::Gate),
             ]
         }
 
@@ -760,8 +769,8 @@ mod tests {
 
             #[rstest]
             fn test_throttle_threshold_boundary(
-                attempt_count in 0usize..=8,
-                input_ms in 0u64..=5_000,
+                attempt_count in 0_usize..=8,
+                input_ms in 0_u64..=5_000,
             ) {
                 let runtime = build_paused_runtime();
                 runtime.block_on(async move {
@@ -793,7 +802,7 @@ mod tests {
                 runtime.block_on(async move {
                     let mut throttle = ReconnectThrottle::default();
                     let mut attempt_times_ms: Vec<u64> = Vec::new();
-                    let mut now_ms = 0u64;
+                    let mut now_ms = 0_u64;
                     let window_ms = RECONNECT_MIN_DELAY_WINDOW.as_millis() as u64;
 
                     for op in ops {

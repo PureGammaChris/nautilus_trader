@@ -25,7 +25,7 @@ build-info-event-store = []
 extension-module = [
   "nautilus-core/extension-module",
   "nautilus-model/extension-module",
-  "nautilus-indicators/extension-module",
+  "nautilus-indicators?/extension-module",
   "python",
   "pyo3/extension-module",
 ]
@@ -45,18 +45,12 @@ high-precision = [
   "nautilus-model/high-precision",
   "nautilus-serialization?/high-precision",
 ]
-capnp = [
-  "dep:capnp",
-  "dep:nautilus-serialization",
-  "nautilus-serialization/capnp",
-]
 sbe = ["dep:nautilus-serialization", "nautilus-serialization/sbe"]
 tracing-bridge = ["tracing", "tracing-subscriber"]
 
 [package.metadata.docs.rs]
 # Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
 features = [
-  "capnp",
   "defi",
   "high-precision",
   "indicators",
@@ -96,8 +90,6 @@ thiserror = { workspace = true }
 ustr = { workspace = true }
 
 alloy-primitives = { workspace = true, optional = true }
-capnp = { workspace = true, optional = true }
-madsim = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
@@ -108,6 +100,9 @@ tracing-subscriber = { workspace = true, optional = true }
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = { workspace = true }
 
+[target.'cfg(madsim)'.dependencies]
+madsim = { workspace = true, optional = true }
+
 [dev-dependencies]
 nautilus-model = { workspace = true, features = ["test-support"] }
 
@@ -116,9 +111,7 @@ futures = { workspace = true, features = ["executor"] }
 iai = { workspace = true }
 proptest = { workspace = true }
 rand = { workspace = true }
-regex = { workspace = true }
 rstest = { workspace = true }
-rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
@@ -187,6 +180,11 @@ path = "benches/throttler.rs"
 harness = false
 
 [[bench]]
+name = "timer"
+path = "benches/timer.rs"
+harness = false
+
+[[bench]]
 name = "trading_commands"
 path = "benches/trading_commands.rs"
 harness = false
@@ -196,4 +194,20 @@ harness = false
 name = "greeks_actor_example"
 path = "examples/greeks_actor_example.rs"
 required-features = ["live"]
+doc = false
+
+# Run with `cargo run -p nautilus-common --example cache_xrate_profile -- mixed 20 25 4 100`
+[[example]]
+name = "cache_xrate_profile"
+path = "examples/cache_xrate_profile.rs"
+doc = false
+
+[[example]]
+name = "signal_reentrancy"
+path = "examples/signal_reentrancy.rs"
+doc = false
+
+[[example]]
+name = "cache_reentrancy"
+path = "examples/cache_reentrancy.rs"
 doc = false

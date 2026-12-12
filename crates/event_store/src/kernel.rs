@@ -347,6 +347,9 @@ impl EventStoreSession {
     /// The execution engine installs this callback while the run is open. The callback
     /// records the cache-owned snapshot reference against the writer's durable
     /// high-watermark after flushing earlier captured entries.
+    ///
+    /// This records the anchor, not its snapshot blob. Recovery also requires the referenced blob
+    /// to be available; a successful cache write does not confirm durable blob storage.
     #[must_use]
     pub fn snapshot_anchorer(&self) -> Option<SnapshotAnchorer> {
         let writer = Arc::clone(self.writer.as_ref()?);
@@ -375,9 +378,9 @@ impl EventStoreSession {
     ///
     /// # Errors
     ///
-    /// Returns [`EventStoreError`] if the writer fails to commit the final batch, the
-    /// seal step fails, or the writer Arc has outstanding clones (the bus tap must be
-    /// cleared before close to release the adapter's writer reference).
+    /// Returns an error if the writer fails to commit the final batch, the seal step fails, or the
+    /// writer Arc has outstanding clones (the bus tap must be cleared before close to release the
+    /// adapter's writer reference).
     pub fn close(&mut self, ts_init: UnixNanos) -> Result<(), EventStoreError> {
         // Drop the adapter first so the writer Arc has no other strong owners on
         // try_unwrap. The kernel clears the bus tap before this site, so dropping the
@@ -471,8 +474,8 @@ impl EventStoreLifecycle {
     ///
     /// # Errors
     ///
-    /// Returns the underlying [`EventStoreError`] when the recovery sweep fails for a
-    /// reason other than the expected `CrashedPredecessor` handshake.
+    /// Returns an error if the recovery sweep fails for a reason other than the expected handshake
+    /// with a crashed predecessor.
     pub fn boot(
         config: Option<EventStoreConfig>,
         instance_id: UUID4,
@@ -493,8 +496,8 @@ impl EventStoreLifecycle {
     ///
     /// # Errors
     ///
-    /// Returns the underlying [`EventStoreError`] when the recovery sweep fails for a
-    /// reason other than the expected `CrashedPredecessor` handshake.
+    /// Returns an error if the recovery sweep fails for a reason other than the expected handshake
+    /// with a crashed predecessor.
     pub fn boot_with_options(
         config: Option<EventStoreConfig>,
         instance_id: UUID4,
@@ -537,8 +540,8 @@ impl EventStoreLifecycle {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::EventStoreBoot`] when opening the new run, spawning the
-    /// writer, or blocking on the `RunStarted` ack fails.
+    /// Returns an error if opening the new run, spawning the writer, or blocking on the
+    /// `RunStarted` ack fails.
     pub fn open(
         &mut self,
         instance_id: UUID4,
@@ -606,8 +609,7 @@ impl EventStoreLifecycle {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::CacheReplay`] when the source reader, snapshot restore, decode,
-    /// or cache apply step fails.
+    /// Returns an error if the source reader, snapshot restore, decode, or cache apply step fails.
     pub fn restore_parent_cache(
         &self,
         instance_id: UUID4,
@@ -752,11 +754,8 @@ impl Drop for EventStoreLifecycle {
         if self.session.is_none() {
             return;
         }
-        let ts = self
-            .clock
-            .try_borrow()
-            .map(|c| c.timestamp_ns())
-            .unwrap_or_default();
+
+        let ts = self.clock.try_borrow().map_or_default(|c| c.timestamp_ns());
         self.seal(ts);
     }
 }
@@ -780,10 +779,8 @@ impl Drop for EventStoreLifecycle {
 ///
 /// # Errors
 ///
-/// Returns [`EventStoreError`] when the directory enumeration fails, or when a
-/// predecessor unexpectedly reopens without the
-/// [`EventStoreError::CrashedPredecessor`] handshake the backend uses to surface
-/// unsealed runs.
+/// Returns an error if directory enumeration fails or a predecessor unexpectedly reopens without
+/// the handshake the backend uses to report an unsealed run.
 pub fn recover_predecessors(
     base_dir: &Path,
     instance_id: &str,
@@ -892,10 +889,9 @@ pub fn build_run_id(start_ts_init: UnixNanos) -> RunId {
 ///
 /// # Errors
 ///
-/// Returns [`BootError::EventStore`] when the backend rejects open, [`BootError::RunStartedSubmit`]
-/// when the writer rejects the submit, [`BootError::RunStartedTimeout`] when the
-/// commit does not happen inside the configured ceiling, and [`BootError::HaltedDuringBoot`]
-/// when the writer fail-stops while waiting for the commit.
+/// Returns an error if the backend rejects open, if the writer rejects the submit, if the commit
+/// does not happen inside the configured ceiling, or if the writer fail-stops while waiting for the
+/// commit.
 #[expect(
     clippy::too_many_arguments,
     reason = "run opening requires the boot context and event-store handles"
@@ -930,10 +926,9 @@ pub fn open_run(
 ///
 /// # Errors
 ///
-/// Returns [`BootError::EventStore`] when the backend rejects open, [`BootError::RunStartedSubmit`]
-/// when the writer rejects the submit, [`BootError::RunStartedTimeout`] when the
-/// commit does not happen inside the configured ceiling, and [`BootError::HaltedDuringBoot`]
-/// when the writer fail-stops while waiting for the commit.
+/// Returns an error if the backend rejects open, if the writer rejects the submit, if the commit
+/// does not happen inside the configured ceiling, or if the writer fail-stops while waiting for the
+/// commit.
 #[expect(
     clippy::too_many_arguments,
     reason = "run opening with options requires the boot context and lifecycle handles"
@@ -1091,7 +1086,7 @@ fn marker_manifest_for(
 const fn data_marker_class_to_data_class(class: DataMarkerClass) -> DataClass {
     match class {
         DataMarkerClass::BookDeltas => DataClass::BookDeltas,
-        DataMarkerClass::BookDepth10 => DataClass::BookDepth10,
+        DataMarkerClass::BookDepth => DataClass::BookDepth,
         DataMarkerClass::Quote => DataClass::Quote,
         DataMarkerClass::Trade => DataClass::Trade,
         DataMarkerClass::Bar => DataClass::Bar,
@@ -1153,9 +1148,8 @@ fn writer_config_from(config: &EventStoreConfig) -> WriterConfig {
 ///
 /// # Errors
 ///
-/// Returns [`BootError::RunStartedSubmit`] when the writer rejects the submit,
-/// [`BootError::HaltedDuringBoot`] when the writer fail-stops during the wait, and
-/// [`BootError::RunStartedTimeout`] when the writer does not commit within `timeout`.
+/// Returns an error if the writer rejects the submit, if the writer fail-stops during the wait, or
+/// if the writer does not commit within `timeout`.
 pub(crate) fn submit_run_started_blocking(
     writer: &EventStoreWriter,
     components: &RegisteredComponents,
@@ -1387,14 +1381,15 @@ mod tests {
 
     use indexmap::IndexMap;
     use nautilus_common::{
-        clock::TestClock,
+        clock::VirtualClock,
         messages::{
             data::{
-                DataCommand, DataResponse, QuotesResponse, RequestCommand, RequestQuotes,
-                SubscribeCommand, SubscribeQuotes,
+                DataCommand, DataResponse, DataResponseEnvelope, QuotesResponse, RequestCommand,
+                RequestQuotes, SubscribeCommand, SubscribeQuotes,
             },
             execution::{SubmitOrder, TradingCommand},
         },
+        msgbus::TypedHandler,
         timer::{TimeEvent, TimeEventCallback, TimeEventHandler},
     };
     use nautilus_core::time::get_atomic_clock_static;
@@ -1522,7 +1517,7 @@ mod tests {
         registry
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     struct SharedMemoryBackend(Arc<Mutex<MemoryBackend>>);
 
     impl EventStore for SharedMemoryBackend {
@@ -1696,9 +1691,7 @@ mod tests {
         assert_eq!(manifest.start_ts_init, UnixNanos::from(1_000));
         assert_eq!(manifest.end_ts_init, None);
         assert!(
-            manifest
-                .feature_flags
-                .contains(&"retention=full".to_string()),
+            manifest.feature_flags.iter().any(|i| i == "retention=full"),
             "feature_flags must record the retention mode, was {:?}",
             manifest.feature_flags,
         );
@@ -1716,7 +1709,7 @@ mod tests {
     #[rstest]
     fn lifecycle_options_custom_registry_captures_registered_message() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
         let options = EventStoreLifecycleOptions::new().with_encoder_registry(test_registry());
 
@@ -1757,7 +1750,7 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let memory = Arc::new(Mutex::new(MemoryBackend::new()));
         let opener_memory = Arc::clone(&memory);
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
         let options = EventStoreLifecycleOptions::new()
             .with_encoder_registry(test_registry())
@@ -1923,7 +1916,7 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let memory = Arc::new(Mutex::new(MemoryBackend::new()));
         let opener_memory = Arc::clone(&memory);
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
         let mut config = make_config(tmp.path().to_path_buf());
         config.identity.seed = Some(seed);
@@ -2428,9 +2421,9 @@ mod tests {
         // BacktestEngine::run -> reset -> run reuses the kernel. EventStoreLifecycle::open
         // must seal any leftover session before opening a fresh one so RunStarted is
         // the first entry of every run. The UUID suffix in build_run_id keeps the
-        // two ids distinct even though TestClock holds start_ts_init at zero.
+        // two ids distinct even though VirtualClock holds start_ts_init at zero.
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
 
         let mut store = EventStoreLifecycle::boot(
@@ -2483,7 +2476,7 @@ mod tests {
         // rerun (reset -> run) opens with a fresh signal, reports no stale halt, and
         // its graceful stop still seals Ended.
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
 
         let mut store = EventStoreLifecycle::boot(
@@ -2687,7 +2680,7 @@ mod tests {
     /// hold the writer's high-watermark at zero so the boot path's wait loop can
     /// exercise its timeout and halt branches deterministically.
     #[cfg(not(madsim))]
-    #[derive(Debug, Default, Clone)]
+    #[derive(Clone, Debug, Default)]
     struct StallBackend {
         inner: Arc<Mutex<StallInner>>,
         gate: Arc<(Mutex<bool>, parking_lot::Condvar)>,
@@ -2773,7 +2766,7 @@ mod tests {
     #[rstest]
     fn bus_tap_captures_submit_order_sent_through_msgbus() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
 
         let mut store = EventStoreLifecycle::boot(
@@ -2842,7 +2835,7 @@ mod tests {
     #[rstest]
     fn kernel_with_markers_captures_snapshots_over_synthetic_bus() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
         let mut config = make_config(tmp.path().to_path_buf());
         config.data_markers = Some(DataMarkerConfig {
@@ -2908,7 +2901,7 @@ mod tests {
     #[rstest]
     fn boot_recovery_ignores_marker_sidecar_files() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
         let mut config = make_config(tmp.path().to_path_buf());
         config.data_markers = Some(DataMarkerConfig {
@@ -3008,7 +3001,7 @@ mod tests {
     #[rstest]
     fn marker_registry_factory_receives_enabled_classes() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
         let seen_classes: Arc<Mutex<Vec<Vec<DataClass>>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_for_factory = Arc::clone(&seen_classes);
@@ -3044,7 +3037,7 @@ mod tests {
     #[rstest]
     fn markers_disabled_installs_no_file_and_no_cost() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
 
         let mut store = EventStoreLifecycle::boot(
@@ -3088,7 +3081,7 @@ mod tests {
     #[rstest]
     fn bus_tap_captures_time_event_handler_run() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
 
         let mut store = EventStoreLifecycle::boot(
@@ -3135,7 +3128,7 @@ mod tests {
     #[rstest]
     fn seal_clears_bus_tap_so_post_seal_dispatches_do_not_capture() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
 
         let mut store = EventStoreLifecycle::boot(
@@ -3180,7 +3173,7 @@ mod tests {
     #[rstest]
     fn bus_tap_captures_trading_command_envelope_with_inner_payload_type() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
 
         let mut store = EventStoreLifecycle::boot(
@@ -3262,7 +3255,7 @@ mod tests {
     #[rstest]
     fn bus_tap_captures_order_event_any_envelope_with_inner_payload_type() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
 
         let mut store = EventStoreLifecycle::boot(
@@ -3342,7 +3335,7 @@ mod tests {
     #[rstest]
     fn bus_tap_captures_data_command_envelopes_with_category_payload_types() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
 
         let mut store = EventStoreLifecycle::boot(
@@ -3402,10 +3395,11 @@ mod tests {
 
         let decoded_request: RequestCommand =
             rmp_serde::from_slice(&captured_request.payload).expect("decode RequestCommand");
+
         match (decoded_request, request) {
             (RequestCommand::Quotes(decoded), RequestCommand::Quotes(expected)) => {
                 assert_eq!(decoded.request_id, expected.request_id);
-                assert_eq!(decoded.instrument_id, expected.instrument_id);
+                assert_eq!(decoded.instrument_ids, expected.instrument_ids);
                 assert_eq!(decoded.client_id, expected.client_id);
                 assert_eq!(decoded.ts_init, expected.ts_init);
             }
@@ -3424,10 +3418,11 @@ mod tests {
 
         let decoded_subscribe: SubscribeCommand =
             rmp_serde::from_slice(&captured_subscribe.payload).expect("decode SubscribeCommand");
+
         match (decoded_subscribe, subscribe) {
             (SubscribeCommand::Quotes(decoded), SubscribeCommand::Quotes(expected)) => {
                 assert_eq!(decoded.command_id, expected.command_id);
-                assert_eq!(decoded.instrument_id, expected.instrument_id);
+                assert_eq!(decoded.instrument_ids, expected.instrument_ids);
                 assert_eq!(decoded.client_id, expected.client_id);
                 assert_eq!(decoded.venue, expected.venue);
                 assert_eq!(decoded.ts_init, expected.ts_init);
@@ -3438,12 +3433,11 @@ mod tests {
     }
 
     // `send_response` dispatches through a correlation handler rather than an endpoint
-    // or pub/sub topic. The bus tap must still capture the `DataResponse` envelope and
-    // stamp the inner response category as the payload type.
+    // or pub/sub topic. Capture retains the completion envelope and its typed payload.
     #[rstest]
     fn bus_tap_captures_data_response_sent_through_correlation_handler() {
         let tmp = TempDir::new().expect("tempdir");
-        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock_rc: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let instance_id = UUID4::new();
 
         let mut store = EventStoreLifecycle::boot(
@@ -3463,10 +3457,10 @@ mod tests {
 
         let correlation_id = UUID4::new();
         let handler_called = Rc::new(RefCell::new(false));
-        let handler_called_clone = handler_called.clone();
+        let handler_called_clone = Rc::clone(&handler_called);
         msgbus::register_response_handler(
             &correlation_id,
-            msgbus::ShareableMessageHandler::from_typed(move |_resp: &QuotesResponse| {
+            TypedHandler::from(move |_resp: &DataResponseEnvelope| {
                 *handler_called_clone.borrow_mut() = true;
             }),
         );
@@ -3492,14 +3486,24 @@ mod tests {
             .scan_seq(2)
             .expect("scan")
             .expect("captured response present");
-        assert_eq!(captured.payload_type.as_str(), "QuotesResponse");
+        assert_eq!(captured.payload_type.as_str(), "DataResponseEnvelope");
         assert_eq!(captured.topic, MessagingSwitchboard::data_response_topic());
 
-        let decoded: QuotesResponse =
-            rmp_serde::from_slice(&captured.payload).expect("decode QuotesResponse");
+        let envelope: crate::capture::builtins::ResponseEnvelopeCapture =
+            rmp_serde::from_slice(&captured.payload).expect("decode response envelope");
+        assert_eq!(envelope.correlation_id, correlation_id);
+        assert!(envelope.completed);
+        assert_eq!(envelope.sub_correlation_id, None);
+        assert_eq!(envelope.failure_reason, None);
+        assert_eq!(
+            envelope.payload_type.as_ref().map(Ustr::as_str),
+            Some("QuotesResponse")
+        );
+        let decoded: QuotesResponse = rmp_serde::from_slice(envelope.payload.as_ref().unwrap())
+            .expect("decode quotes payload");
         assert_eq!(decoded.correlation_id, response.correlation_id);
         assert_eq!(decoded.client_id, response.client_id);
-        assert_eq!(decoded.instrument_id, response.instrument_id);
+        assert_eq!(decoded.instrument_ids, response.instrument_ids);
         assert_eq!(decoded.ts_init, response.ts_init);
         assert!(decoded.data.is_empty());
     }

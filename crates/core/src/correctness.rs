@@ -38,7 +38,7 @@ use crate::collections::{MapLike, SetLike};
 pub const FAILED: &str = "Condition failed";
 
 /// Error type for correctness checks.
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CorrectnessError {
     /// A predicate or invariant check failed.
     #[error("{message}")]
@@ -245,6 +245,7 @@ pub fn check_predicate_true(predicate: bool, fail_msg: &str) -> Result<()> {
             message: fail_msg.to_string(),
         });
     }
+
     Ok(())
 }
 
@@ -273,6 +274,7 @@ pub fn check_nonempty_string<T: AsRef<str>>(s: T, param: &str) -> Result<()> {
             param: param.to_string(),
         });
     }
+
     Ok(())
 }
 
@@ -287,7 +289,6 @@ pub fn check_nonempty_string<T: AsRef<str>>(s: T, param: &str) -> Result<()> {
 #[inline(always)]
 pub fn check_valid_string_ascii<T: AsRef<str>>(s: T, param: &str) -> Result<()> {
     let s = s.as_ref();
-
     if s.is_empty() {
         return Err(CorrectnessError::EmptyString {
             param: param.to_string(),
@@ -332,7 +333,6 @@ pub fn check_valid_string_ascii<T: AsRef<str>>(s: T, param: &str) -> Result<()> 
 #[inline(always)]
 pub fn check_valid_string_utf8<T: AsRef<str>>(s: T, param: &str) -> Result<()> {
     let s = s.as_ref();
-
     if s.is_empty() {
         return Err(CorrectnessError::EmptyString {
             param: param.to_string(),
@@ -340,7 +340,6 @@ pub fn check_valid_string_utf8<T: AsRef<str>>(s: T, param: &str) -> Result<()> {
     }
 
     let has_non_whitespace = s.chars().any(|c| !c.is_whitespace());
-
     if !has_non_whitespace {
         return Err(CorrectnessError::WhitespaceString {
             param: param.to_string(),
@@ -363,6 +362,7 @@ pub fn check_valid_string_ascii_optional<T: AsRef<str>>(s: Option<T>, param: &st
     if let Some(s) = s {
         check_valid_string_ascii(s, param)?;
     }
+
     Ok(())
 }
 
@@ -381,6 +381,7 @@ pub fn check_string_contains<T: AsRef<str>>(s: T, pat: &str, param: &str) -> Res
             value: s.to_string(),
         });
     }
+
     Ok(())
 }
 
@@ -405,6 +406,7 @@ pub fn check_equal<T: PartialEq + Debug + Display>(
             type_name: "value",
         });
     }
+
     Ok(())
 }
 
@@ -424,6 +426,7 @@ pub fn check_equal_u8(lhs: u8, rhs: u8, lhs_param: &str, rhs_param: &str) -> Res
             type_name: "u8",
         });
     }
+
     Ok(())
 }
 
@@ -443,6 +446,7 @@ pub fn check_equal_usize(lhs: usize, rhs: usize, lhs_param: &str, rhs_param: &st
             type_name: "usize",
         });
     }
+
     Ok(())
 }
 
@@ -460,6 +464,7 @@ pub fn check_positive_usize(value: usize, param: &str) -> Result<()> {
             type_name: "usize",
         });
     }
+
     Ok(())
 }
 
@@ -477,6 +482,7 @@ pub fn check_positive_u64(value: u64, param: &str) -> Result<()> {
             type_name: "u64",
         });
     }
+
     Ok(())
 }
 
@@ -494,6 +500,7 @@ pub fn check_positive_u128(value: u128, param: &str) -> Result<()> {
             type_name: "u128",
         });
     }
+
     Ok(())
 }
 
@@ -511,6 +518,7 @@ pub fn check_positive_i64(value: i64, param: &str) -> Result<()> {
             type_name: "i64",
         });
     }
+
     Ok(())
 }
 
@@ -528,6 +536,7 @@ pub fn check_positive_i128(value: i128, param: &str) -> Result<()> {
             type_name: "i128",
         });
     }
+
     Ok(())
 }
 
@@ -538,7 +547,7 @@ pub fn check_positive_i128(value: i128, param: &str) -> Result<()> {
 /// Returns an error if the validation check fails.
 #[inline(always)]
 pub fn check_non_negative_f64(value: f64, param: &str) -> Result<()> {
-    if value.is_nan() || value.is_infinite() {
+    if !value.is_finite() {
         return Err(CorrectnessError::InvalidValue {
             param: param.to_string(),
             value: value.to_string(),
@@ -553,6 +562,7 @@ pub fn check_non_negative_f64(value: f64, param: &str) -> Result<()> {
             type_name: "f64",
         });
     }
+
     Ok(())
 }
 
@@ -572,6 +582,7 @@ pub fn check_in_range_inclusive_u8(value: u8, l: u8, r: u8, param: &str) -> Resu
             type_name: "u8",
         });
     }
+
     Ok(())
 }
 
@@ -591,6 +602,7 @@ pub fn check_in_range_inclusive_u64(value: u64, l: u64, r: u64, param: &str) -> 
             type_name: "u64",
         });
     }
+
     Ok(())
 }
 
@@ -610,6 +622,7 @@ pub fn check_in_range_inclusive_i64(value: i64, l: i64, r: i64, param: &str) -> 
             type_name: "i64",
         });
     }
+
     Ok(())
 }
 
@@ -627,7 +640,7 @@ pub fn check_in_range_inclusive_f64(value: f64, l: f64, r: f64, param: &str) -> 
     // - Making it configurable would complicate the API for minimal benefit
     const EPSILON: f64 = 1e-15;
 
-    if value.is_nan() || value.is_infinite() {
+    if !value.is_finite() {
         return Err(CorrectnessError::InvalidValue {
             param: param.to_string(),
             value: value.to_string(),
@@ -644,6 +657,7 @@ pub fn check_in_range_inclusive_f64(value: f64, l: f64, r: f64, param: &str) -> 
             type_name: "f64",
         });
     }
+
     Ok(())
 }
 
@@ -663,6 +677,7 @@ pub fn check_in_range_inclusive_usize(value: usize, l: usize, r: usize, param: &
             type_name: "usize",
         });
     }
+
     Ok(())
 }
 
@@ -680,6 +695,7 @@ pub fn check_slice_empty<T>(slice: &[T], param: &str) -> Result<()> {
             type_repr: slice_type_repr::<T>(),
         });
     }
+
     Ok(())
 }
 
@@ -697,6 +713,7 @@ pub fn check_slice_not_empty<T>(slice: &[T], param: &str) -> Result<()> {
             type_repr: slice_type_repr::<T>(),
         });
     }
+
     Ok(())
 }
 
@@ -717,6 +734,7 @@ where
             type_repr: map_type_repr::<M>(),
         });
     }
+
     Ok(())
 }
 
@@ -737,6 +755,7 @@ where
             type_repr: map_type_repr::<M>(),
         });
     }
+
     Ok(())
 }
 
@@ -758,6 +777,7 @@ where
             map_type_repr: map_type_repr::<M>(),
         });
     }
+
     Ok(())
 }
 
@@ -779,6 +799,7 @@ where
             map_type_repr: map_type_repr::<M>(),
         });
     }
+
     Ok(())
 }
 
@@ -804,6 +825,7 @@ where
             set_type_repr: set_type_repr::<S>(),
         });
     }
+
     Ok(())
 }
 
@@ -829,6 +851,7 @@ where
             set_type_repr: set_type_repr::<S>(),
         });
     }
+
     Ok(())
 }
 
@@ -846,6 +869,7 @@ pub fn check_positive_decimal(value: Decimal, param: &str) -> Result<()> {
             type_name: "Decimal",
         });
     }
+
     Ok(())
 }
 
@@ -909,6 +933,7 @@ mod tests {
         let result: CorrectnessResult<()> = Err(CorrectnessError::EmptyString {
             param: "value".to_string(),
         });
+
         result.expect_display(FAILED);
     }
 
@@ -918,6 +943,7 @@ mod tests {
         let result: CorrectnessResult<()> = Err(CorrectnessError::PredicateViolation {
             message: "the predicate was false".to_string(),
         });
+
         result.expect_display("custom prefix");
     }
 
@@ -1025,6 +1051,7 @@ mod tests {
     #[case("a ")]
     #[case("abc")]
     #[case("ETHUSDT")]
+    #[case("\u{9f99}\u{867e}USDT-PERP")] // <-- non-ASCII exchange symbol
     fn test_check_valid_string_utf8_with_valid_values(#[case] s: &str) {
         assert!(check_valid_string_utf8(s, "value").is_ok());
     }
@@ -1061,12 +1088,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case(0u8, 0u8, "left", "right", true)]
-    #[case(1u8, 1u8, "left", "right", true)]
-    #[case(0u8, 1u8, "left", "right", false)]
-    #[case(1u8, 0u8, "left", "right", false)]
-    #[case(10i32, 10i32, "left", "right", true)]
-    #[case(10i32, 20i32, "left", "right", false)]
+    #[case(0_u8, 0_u8, "left", "right", true)]
+    #[case(1_u8, 1_u8, "left", "right", true)]
+    #[case(0_u8, 1_u8, "left", "right", false)]
+    #[case(1_u8, 0_u8, "left", "right", false)]
+    #[case(10_i32, 10_i32, "left", "right", true)]
+    #[case(10_i32, 20_i32, "left", "right", false)]
     #[case("hello", "hello", "left", "right", true)]
     #[case("hello", "world", "left", "right", false)]
     fn test_check_equal<T: PartialEq + Debug + Display>(
@@ -1225,6 +1252,26 @@ mod tests {
     }
 
     #[rstest]
+    fn test_check_in_range_inclusive_u8_returns_out_of_range_error_with_stable_display() {
+        let error = check_in_range_inclusive_u8(3, 1, 2, "value").unwrap_err();
+
+        assert_eq!(
+            error,
+            CorrectnessError::OutOfRange {
+                param: "value".to_string(),
+                min: "1".to_string(),
+                max: "2".to_string(),
+                value: "3".to_string(),
+                type_name: "u8",
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "invalid u8 for 'value' not in range [1, 2], was 3"
+        );
+    }
+
+    #[rstest]
     #[case(0, 0, 0, "value")]
     #[case(0, 0, 1, "value")]
     #[case(1, 0, 1, "value")]
@@ -1247,6 +1294,26 @@ mod tests {
         #[case] param: &str,
     ) {
         assert!(check_in_range_inclusive_u64(value, l, r, param).is_err());
+    }
+
+    #[rstest]
+    fn test_check_in_range_inclusive_u64_returns_out_of_range_error_with_stable_display() {
+        let error = check_in_range_inclusive_u64(3, 1, 2, "value").unwrap_err();
+
+        assert_eq!(
+            error,
+            CorrectnessError::OutOfRange {
+                param: "value".to_string(),
+                min: "1".to_string(),
+                max: "2".to_string(),
+                value: "3".to_string(),
+                type_name: "u64",
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "invalid u64 for 'value' not in range [1, 2], was 3"
+        );
     }
 
     #[rstest]
@@ -1288,6 +1355,64 @@ mod tests {
     }
 
     #[rstest]
+    #[case(f64::NAN, "invalid f64 for 'value', was NaN")]
+    #[case(f64::INFINITY, "invalid f64 for 'value', was inf")]
+    #[case(f64::NEG_INFINITY, "invalid f64 for 'value', was -inf")]
+    fn test_check_in_range_inclusive_f64_rejects_non_finite(
+        #[case] value: f64,
+        #[case] expected: &str,
+    ) {
+        let error = check_in_range_inclusive_f64(value, 0.0, 1.0, "value").unwrap_err();
+
+        assert_eq!(
+            error,
+            CorrectnessError::InvalidValue {
+                param: "value".to_string(),
+                value: value.to_string(),
+                type_name: "f64",
+            }
+        );
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case(5e-16, true)]
+    #[case(-5e-16, true)]
+    #[case(1e-15, true)]
+    #[case(-1e-15, true)]
+    #[case(2e-15, false)]
+    #[case(-2e-15, false)]
+    fn test_check_in_range_inclusive_f64_epsilon_boundary(
+        #[case] value: f64,
+        #[case] expected_ok: bool,
+    ) {
+        assert_eq!(
+            check_in_range_inclusive_f64(value, 0.0, 0.0, "value").is_ok(),
+            expected_ok
+        );
+    }
+
+    #[rstest]
+    fn test_check_in_range_inclusive_f64_returns_out_of_range_error_with_stable_display() {
+        let error = check_in_range_inclusive_f64(-1e16, 0.0, 0.0, "value").unwrap_err();
+
+        assert_eq!(
+            error,
+            CorrectnessError::OutOfRange {
+                param: "value".to_string(),
+                min: "0".to_string(),
+                max: "0".to_string(),
+                value: "-10000000000000000".to_string(),
+                type_name: "f64",
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "invalid f64 for 'value' not in range [0, 0], was -10000000000000000"
+        );
+    }
+
+    #[rstest]
     #[case(0, 1, 2, "value")]
     #[case(3, 1, 2, "value")]
     fn test_check_in_range_inclusive_i64_when_out_of_range(
@@ -1297,6 +1422,26 @@ mod tests {
         #[case] param: &str,
     ) {
         assert!(check_in_range_inclusive_i64(value, l, r, param).is_err());
+    }
+
+    #[rstest]
+    fn test_check_in_range_inclusive_i64_returns_out_of_range_error_with_stable_display() {
+        let error = check_in_range_inclusive_i64(3, 1, 2, "value").unwrap_err();
+
+        assert_eq!(
+            error,
+            CorrectnessError::OutOfRange {
+                param: "value".to_string(),
+                min: "1".to_string(),
+                max: "2".to_string(),
+                value: "3".to_string(),
+                type_name: "i64",
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "invalid i64 for 'value' not in range [1, 2], was 3"
+        );
     }
 
     #[rstest]
@@ -1469,6 +1614,25 @@ mod tests {
     ) {
         let result = check_member_in_set(&member, set, member_name, set_name).is_ok();
         assert_eq!(result, expected);
+    }
+
+    #[rstest]
+    fn test_check_member_in_set_returns_member_missing_error_with_stable_display() {
+        let set = HashSet::from([1_u32]);
+        let error = check_member_in_set(&2_u32, &set, "member", "test_set").unwrap_err();
+
+        assert_eq!(
+            error,
+            CorrectnessError::MemberMissing {
+                member_name: "member".to_string(),
+                set_name: "test_set".to_string(),
+                set_type_repr: "&<u32>".to_string(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "the 'member' member was not in the 'test_set' set `&<u32>`"
+        );
     }
 
     #[rstest]

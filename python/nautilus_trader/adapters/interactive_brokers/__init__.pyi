@@ -12,42 +12,72 @@ __all__ = [
     "DockerizedIBGateway",
     "DockerizedIBGatewayConfig",
     "HistoricalInteractiveBrokersClient",
+    "IbAction",
+    "IbArticleType",
+    "IbAuctionStrategy",
+    "IbAuctionType",
+    "IbBondIdentifierKind",
+    "IbBuilderTimeInForce",
+    "IbComboLegOpenClose",
+    "IbConditionConjunction",
+    "IbConditionKind",
+    "IbExerciseAction",
+    "IbFundAssetType",
+    "IbFundDistributionPolicyIndicator",
+    "IbHistoricalBarSize",
+    "IbHistoricalTickType",
+    "IbHistoricalWhatToShow",
+    "IbLegAction",
+    "IbLiquidity",
+    "IbOcaType",
+    "IbOptionRight",
+    "IbOrderOpenClose",
+    "IbOrderOrigin",
+    "IbOrderStatus",
+    "IbOrderType",
+    "IbRealtimeBarSize",
+    "IbRealtimeWhatToShow",
+    "IbReferencePriceType",
+    "IbRiskAversion",
+    "IbRule80A",
+    "IbSecurityType",
+    "IbShortSaleSlot",
+    "IbTickType",
+    "IbTimeInForce",
+    "IbTradingHours",
+    "IbTriggerMethod",
+    "IbTwapStrategyType",
+    "IbVolatilityType",
     "InteractiveBrokersDataClientConfig",
     "InteractiveBrokersDataClientFactory",
     "InteractiveBrokersExecutionClientConfig",
     "InteractiveBrokersExecutionClientFactory",
     "InteractiveBrokersInstrumentProvider",
     "InteractiveBrokersInstrumentProviderConfig",
+    "InteractiveBrokersSubscriptionIdle",
+    "MarketDataType",
+    "SymbologyMethod",
+    "TradingMode",
 ]
 
 @typing.final
 class DockerizedIBGateway:
-    def __init__(self, config: DockerizedIBGatewayConfig) -> None: ...
     @property
     def container_name(self) -> str: ...
     @property
     def host(self) -> str: ...
     @property
     def port(self) -> int: ...
-    def start(self, wait: int | None = ...) -> typing.Any: ...
-    def start_blocking(self, wait: int | None = ...) -> None: ...
-    def safe_start(self, wait: int | None = ...) -> typing.Any: ...
-    def safe_start_blocking(self, wait: int | None = ...) -> None: ...
+    def __new__(cls, config: DockerizedIBGatewayConfig) -> DockerizedIBGateway: ...
+    def start(self, wait: int | None) -> typing.Any: ...
+    def start_blocking(self, wait: int | None) -> None: ...
+    def safe_start(self, wait: int | None) -> typing.Any: ...
+    def safe_start_blocking(self, wait: int | None) -> None: ...
     def stop(self) -> typing.Any: ...
     def stop_blocking(self) -> None: ...
     def container_status(self) -> typing.Any: ...
 
 class DockerizedIBGatewayConfig:
-    def __init__(
-        self,
-        username: str | None = None,
-        password: str | None = None,
-        trading_mode: TradingMode | None = None,
-        read_only_api: bool | None = None,
-        timeout: int | None = None,
-        container_image: str | None = None,
-        vnc_port: int | None = None,
-    ) -> None: ...
     @property
     def username(self) -> str | None: ...
     @property
@@ -62,13 +92,23 @@ class DockerizedIBGatewayConfig:
     def container_image(self) -> str: ...
     @property
     def vnc_port(self) -> int | None: ...
+    def __new__(
+        cls,
+        username: str | None = None,
+        password: str | None = None,
+        trading_mode: TradingMode | None = None,
+        read_only_api: bool | None = None,
+        timeout: int | None = None,
+        container_image: str | None = None,
+        vnc_port: int | None = None,
+    ) -> typing.Self: ...
 
 class HistoricalInteractiveBrokersClient:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         instrument_provider: InteractiveBrokersInstrumentProvider,
         config: InteractiveBrokersDataClientConfig,
-    ) -> None: ...
+    ) -> typing.Self: ...
     def request_bars(
         self,
         bar_specifications: typing.Sequence[str],
@@ -98,21 +138,6 @@ class HistoricalInteractiveBrokersClient:
     ) -> typing.Any: ...
 
 class InteractiveBrokersDataClientConfig:
-    def __init__(
-        self,
-        host: str | None = None,
-        port: int | None = None,
-        client_id: int | None = None,
-        use_regular_trading_hours: bool | None = None,
-        market_data_type: MarketDataType | None = None,
-        ignore_quote_tick_size_updates: bool | None = None,
-        connection_timeout: int | None = None,
-        request_timeout: int | None = None,
-        handle_revised_bars: bool | None = None,
-        batch_quotes: bool | None = None,
-        instrument_provider: InteractiveBrokersInstrumentProviderConfig | None = None,
-        dockerized_gateway: DockerizedIBGatewayConfig | None = None,
-    ) -> None: ...
     @property
     def host(self) -> str: ...
     @property
@@ -134,20 +159,66 @@ class InteractiveBrokersDataClientConfig:
     @property
     def batch_quotes(self) -> bool: ...
     @property
+    def all_last_trades(self) -> bool: ...
+    @property
+    def subscription_idle_timeout_secs(self) -> int | None: ...
+    @property
+    def max_reconnect_attempts(self) -> int | None: ...
+    @property
     def instrument_provider(self) -> InteractiveBrokersInstrumentProviderConfig: ...
     @instrument_provider.setter
-    def instrument_provider(
-        self, instrument_provider: InteractiveBrokersInstrumentProviderConfig
-    ) -> None: ...
+    def instrument_provider(self, value: InteractiveBrokersInstrumentProviderConfig) -> None: ...
+    def __new__(
+        cls,
+        host: str | None = None,
+        port: int | None = None,
+        client_id: int | None = None,
+        use_regular_trading_hours: bool | None = None,
+        market_data_type: MarketDataType | None = None,
+        ignore_quote_tick_size_updates: bool | None = None,
+        connection_timeout: int | None = None,
+        request_timeout: int | None = None,
+        handle_revised_bars: bool | None = None,
+        batch_quotes: bool | None = None,
+        instrument_provider: InteractiveBrokersInstrumentProviderConfig | None = None,
+        dockerized_gateway: DockerizedIBGatewayConfig | None = None,
+        all_last_trades: bool | None = None,
+        subscription_idle_timeout_secs: int | None = None,
+        max_reconnect_attempts: int | None = None,
+    ) -> typing.Self: ...
 
 @typing.final
 class InteractiveBrokersDataClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> InteractiveBrokersDataClientFactory: ...
     def name(self) -> str: ...
 
 class InteractiveBrokersExecutionClientConfig:
-    def __init__(
-        self,
+    @property
+    def host(self) -> str: ...
+    @property
+    def port(self) -> int: ...
+    @property
+    def client_id(self) -> int: ...
+    @property
+    def account_id(self) -> str | None: ...
+    @property
+    def base_currency(self) -> model.Currency | None: ...
+    @property
+    def connection_timeout(self) -> int: ...
+    @property
+    def request_timeout(self) -> int: ...
+    @property
+    def fetch_all_open_orders(self) -> bool: ...
+    @property
+    def track_option_exercise_from_position_update(self) -> bool: ...
+    @property
+    def max_reconnect_attempts(self) -> int | None: ...
+    @property
+    def instrument_provider(self) -> InteractiveBrokersInstrumentProviderConfig: ...
+    @instrument_provider.setter
+    def instrument_provider(self, value: InteractiveBrokersInstrumentProviderConfig) -> None: ...
+    def __new__(
+        cls,
         host: str | None = None,
         port: int | None = None,
         client_id: int | None = None,
@@ -158,38 +229,20 @@ class InteractiveBrokersExecutionClientConfig:
         track_option_exercise_from_position_update: bool | None = None,
         instrument_provider: InteractiveBrokersInstrumentProviderConfig | None = None,
         dockerized_gateway: DockerizedIBGatewayConfig | None = None,
-    ) -> None: ...
-    @property
-    def host(self) -> str: ...
-    @property
-    def port(self) -> int: ...
-    @property
-    def client_id(self) -> int: ...
-    @property
-    def account_id(self) -> str | None: ...
-    @property
-    def connection_timeout(self) -> int: ...
-    @property
-    def request_timeout(self) -> int: ...
-    @property
-    def fetch_all_open_orders(self) -> bool: ...
-    @property
-    def track_option_exercise_from_position_update(self) -> bool: ...
-    @property
-    def instrument_provider(self) -> InteractiveBrokersInstrumentProviderConfig: ...
-    @instrument_provider.setter
-    def instrument_provider(
-        self, instrument_provider: InteractiveBrokersInstrumentProviderConfig
-    ) -> None: ...
+        base_currency: model.Currency | None = None,
+        max_reconnect_attempts: int | None = None,
+    ) -> typing.Self: ...
 
 @typing.final
 class InteractiveBrokersExecutionClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> InteractiveBrokersExecutionClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final
 class InteractiveBrokersInstrumentProvider:
-    def __init__(self, config: InteractiveBrokersInstrumentProviderConfig) -> None: ...
+    def __new__(
+        cls, config: InteractiveBrokersInstrumentProviderConfig
+    ) -> InteractiveBrokersInstrumentProvider: ...
     def find(self, instrument_id: model.InstrumentId) -> typing.Any | None: ...
     def find_by_contract_id(self, contract_id: int) -> typing.Any | None: ...
     def get_all(self) -> list: ...
@@ -204,22 +257,10 @@ class InteractiveBrokersInstrumentProvider:
     def load_cache(self, cache_path: str) -> typing.Any: ...
 
 class InteractiveBrokersInstrumentProviderConfig:
-    def __init__(
-        self,
-        symbology_method: SymbologyMethod | None = None,
-        load_ids: set[model.InstrumentId] | None = None,
-        load_contracts: list | None = None,
-        min_expiry_days: int | None = None,
-        max_expiry_days: int | None = None,
-        build_options_chain: bool | None = None,
-        build_futures_chain: bool | None = None,
-        cache_validity_days: int | None = None,
-        convert_exchange_to_mic_venue: bool | None = None,
-        symbol_to_mic_venue: typing.Mapping[str, str] | None = None,
-        filter_sec_types: set[str] | None = None,
-        filter_callable: str | None = None,
-        cache_path: str | None = None,
-    ) -> None: ...
+    @property
+    def futures_year_digits(self) -> int: ...
+    @property
+    def share_class_space(self) -> bool: ...
     @property
     def symbology_method(self) -> SymbologyMethod: ...
     @property
@@ -247,7 +288,55 @@ class InteractiveBrokersInstrumentProviderConfig:
     @property
     def cache_path(self) -> str | None: ...
     @cache_path.setter
-    def cache_path(self, cache_path: str | None) -> None: ...
+    def cache_path(self, value: str | None) -> None: ...
+    def __new__(
+        cls,
+        symbology_method: SymbologyMethod | None = None,
+        load_ids: set[model.InstrumentId] | None = None,
+        load_contracts: list | None = None,
+        min_expiry_days: int | None = None,
+        max_expiry_days: int | None = None,
+        build_options_chain: bool | None = None,
+        build_futures_chain: bool | None = None,
+        cache_validity_days: int | None = None,
+        convert_exchange_to_mic_venue: bool | None = None,
+        symbol_to_mic_venue: typing.Mapping[str, str] | None = None,
+        filter_sec_types: set[str] | None = None,
+        filter_callable: str | None = None,
+        cache_path: str | None = None,
+        futures_year_digits: int | None = None,
+        share_class_space: bool | None = None,
+    ) -> typing.Self: ...
+
+@typing.final
+class InteractiveBrokersSubscriptionIdle:
+    @property
+    def client_id(self) -> model.ClientId: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId: ...
+    @property
+    def subscription(self) -> str: ...
+    @property
+    def idle_timeout_secs(self) -> int: ...
+    @property
+    def last_data_received_ns(self) -> typing.Any: ...
+    @property
+    def ts_event(self) -> int: ...
+    @property
+    def ts_init(self) -> int: ...
+    def __new__(
+        cls,
+        client_id: model.ClientId,
+        instrument_id: model.InstrumentId,
+        subscription: str,
+        idle_timeout_secs: int,
+        last_data_received_ns: typing.Any,
+        ts_event: int,
+        ts_init: int,
+    ) -> InteractiveBrokersSubscriptionIdle: ...
+    def to_json(self) -> str: ...
+    @classmethod
+    def from_json(cls, data: typing.Any) -> typing.Any: ...
 
 @typing.final
 class ContainerStatus(enum.Enum):
@@ -258,17 +347,6 @@ class ContainerStatus(enum.Enum):
     NOT_LOGGED_IN = ...
     READY = ...
     UNKNOWN = ...
-
-@typing.final
-class ErrorCategory(enum.Enum):
-    CLIENT_ERROR = ...
-    CONNECTIVITY_ERROR = ...
-    SUBSCRIPTION_ERROR = ...
-    ORDER_ERROR = ...
-    MARKET_DATA_ERROR = ...
-    UNKNOWN = ...
-
-    def as_str(self) -> str: ...
 
 @typing.final
 class IbAction(enum.Enum):
@@ -443,6 +521,7 @@ class IbLiquidity(enum.Enum):
     ADDED_LIQUIDITY = ...
     REMOVED_LIQUIDITY = ...
     LIQUIDITY_ROUTED_OUT = ...
+    UNKNOWN = ...
 
     def as_i32(self) -> int: ...
 
@@ -751,21 +830,6 @@ class IbVolatilityType(enum.Enum):
     ANNUAL = ...
 
     def as_i32(self) -> int: ...
-
-@typing.final
-class InteractiveBrokersErrorKind(enum.Enum):
-    CONNECTION = ...
-    AUTHENTICATION = ...
-    CONFIGURATION = ...
-    REQUEST = ...
-    PARSE = ...
-    INSTRUMENT = ...
-    ORDER = ...
-    MARKET_DATA = ...
-    IB_API = ...
-    INTERNAL = ...
-
-    def as_str(self) -> str: ...
 
 @typing.final
 class MarketDataType(enum.Enum):

@@ -25,7 +25,9 @@ use ustr::Ustr;
 
 use super::{Instrument, any::InstrumentAny, tick_scheme::check_tick_scheme};
 use crate::{
-    enums::{AssetClass, InstrumentClass, OptionKind},
+    enums::{
+        AssetClass, ExerciseStyle, InstrumentClass, OptionKind, OptionPremiumStyle, SettlementType,
+    },
     identifiers::{InstrumentId, Symbol},
     types::{
         currency::Currency,
@@ -53,21 +55,35 @@ pub struct CryptoOption {
     pub raw_symbol: Symbol,
     /// The underlying asset.
     pub underlying: Currency,
+    /// The actual underlying instrument, which may trade on another venue; absent when unknown.
+    #[serde(default)]
+    pub underlying_instrument_id: Option<InstrumentId>,
+    /// The kind of option (PUT | CALL).
+    pub option_kind: OptionKind,
+    /// The option strike price.
+    pub strike_price: Price,
+    /// The currency in which the strike price is denominated.
+    pub strike_currency: Currency,
     /// The contract quote currency.
     pub quote_currency: Currency,
     /// The settlement currency.
     pub settlement_currency: Currency,
     /// If the instrument costing is inverse (quantity expressed in quote currency units).
     pub is_inverse: bool,
-    /// The kind of option (PUT | CALL).
-    pub option_kind: OptionKind,
-    /// The option strike price.
-    pub strike_price: Price,
+    /// The premium cash flow style; absent when unspecified.
+    #[serde(default)]
+    pub premium_style: Option<OptionPremiumStyle>,
+    /// The exercise style; absent when unknown.
+    #[serde(default)]
+    pub exercise_style: Option<ExerciseStyle>,
+    /// The contractual settlement type; absent when unknown or not represented by a single type.
+    #[serde(default)]
+    pub settlement_type: Option<SettlementType>,
     /// UNIX timestamp (nanoseconds) for contract activation.
     pub activation_ns: UnixNanos,
     /// UNIX timestamp (nanoseconds) for contract expiration.
     pub expiration_ns: UnixNanos,
-    /// The option contract currency.
+    /// The price decimal precision.
     pub price_precision: u8,
     /// The trading size decimal precision.
     pub size_precision: u8,
@@ -79,14 +95,6 @@ pub struct CryptoOption {
     pub multiplier: Quantity,
     /// The rounded lot unit size (standard/board).
     pub lot_size: Quantity,
-    /// The initial (order) margin requirement in percentage of order value.
-    pub margin_init: Decimal,
-    /// The maintenance (position) margin in percentage of position value.
-    pub margin_maint: Decimal,
-    /// The fee rate for liquidity makers as a percentage of order value.
-    pub maker_fee: Decimal,
-    /// The fee rate for liquidity takers as a percentage of order value.
-    pub taker_fee: Decimal,
     /// The maximum allowable order quantity.
     pub max_quantity: Option<Quantity>,
     /// The minimum allowable order quantity.
@@ -99,6 +107,10 @@ pub struct CryptoOption {
     pub max_price: Option<Price>,
     /// The minimum allowable quoted price.
     pub min_price: Option<Price>,
+    /// The initial (order) margin requirement in percentage of order value.
+    pub margin_init: Decimal,
+    /// The maintenance (position) margin in percentage of position value.
+    pub margin_maint: Decimal,
     /// The registered variable tick scheme name.
     pub tick_scheme: Option<Ustr>,
     /// Additional instrument metadata as a JSON-serializable dictionary.
@@ -116,11 +128,16 @@ impl CryptoOption {
         instrument_id: InstrumentId,
         raw_symbol: Symbol,
         underlying: Currency,
+        underlying_instrument_id: Option<InstrumentId>,
+        option_kind: OptionKind,
+        strike_price: Price,
+        strike_currency: Currency,
         quote_currency: Currency,
         settlement_currency: Currency,
         is_inverse: bool,
-        option_kind: OptionKind,
-        strike_price: Price,
+        premium_style: Option<OptionPremiumStyle>,
+        exercise_style: Option<ExerciseStyle>,
+        settlement_type: Option<SettlementType>,
         activation_ns: UnixNanos,
         expiration_ns: UnixNanos,
         price_precision: u8,
@@ -137,8 +154,6 @@ impl CryptoOption {
         min_price: Option<Price>,
         margin_init: Option<Decimal>,
         margin_maint: Option<Decimal>,
-        maker_fee: Option<Decimal>,
-        taker_fee: Option<Decimal>,
         tick_scheme: Option<Ustr>,
         info: Option<Params>,
         ts_event: UnixNanos,
@@ -173,11 +188,16 @@ impl CryptoOption {
             id: instrument_id,
             raw_symbol,
             underlying,
+            underlying_instrument_id,
+            option_kind,
+            strike_price,
+            strike_currency,
             quote_currency,
             settlement_currency,
             is_inverse,
-            option_kind,
-            strike_price,
+            premium_style,
+            exercise_style,
+            settlement_type,
             activation_ns,
             expiration_ns,
             price_precision,
@@ -186,16 +206,14 @@ impl CryptoOption {
             size_increment,
             multiplier: multiplier.unwrap_or(Quantity::from(1)),
             lot_size: lot_size.unwrap_or(Quantity::from(1)),
-            margin_init: margin_init.unwrap_or_default(),
-            margin_maint: margin_maint.unwrap_or_default(),
-            maker_fee: maker_fee.unwrap_or_default(),
-            taker_fee: taker_fee.unwrap_or_default(),
+            max_quantity,
+            min_quantity,
             max_notional,
             min_notional,
-            max_quantity,
-            min_quantity: Some(min_quantity.unwrap_or(1.into())),
             max_price,
             min_price,
+            margin_init: margin_init.unwrap_or_default(),
+            margin_maint: margin_maint.unwrap_or_default(),
             tick_scheme,
             info,
             ts_event,
@@ -216,11 +234,16 @@ impl CryptoOption {
         instrument_id: InstrumentId,
         raw_symbol: Symbol,
         underlying: Currency,
+        underlying_instrument_id: Option<InstrumentId>,
+        option_kind: OptionKind,
+        strike_price: Price,
+        strike_currency: Currency,
         quote_currency: Currency,
         settlement_currency: Currency,
         is_inverse: bool,
-        option_kind: OptionKind,
-        strike_price: Price,
+        premium_style: Option<OptionPremiumStyle>,
+        exercise_style: Option<ExerciseStyle>,
+        settlement_type: Option<SettlementType>,
         activation_ns: UnixNanos,
         expiration_ns: UnixNanos,
         price_precision: u8,
@@ -237,8 +260,6 @@ impl CryptoOption {
         min_price: Option<Price>,
         margin_init: Option<Decimal>,
         margin_maint: Option<Decimal>,
-        maker_fee: Option<Decimal>,
-        taker_fee: Option<Decimal>,
         tick_scheme: Option<Ustr>,
         info: Option<Params>,
         ts_event: UnixNanos,
@@ -248,11 +269,16 @@ impl CryptoOption {
             instrument_id,
             raw_symbol,
             underlying,
+            underlying_instrument_id,
+            option_kind,
+            strike_price,
+            strike_currency,
             quote_currency,
             settlement_currency,
             is_inverse,
-            option_kind,
-            strike_price,
+            premium_style,
+            exercise_style,
+            settlement_type,
             activation_ns,
             expiration_ns,
             price_precision,
@@ -269,8 +295,6 @@ impl CryptoOption {
             min_price,
             margin_init,
             margin_maint,
-            maker_fee,
-            taker_fee,
             tick_scheme,
             info,
             ts_event,
@@ -340,6 +364,10 @@ impl Instrument for CryptoOption {
 
     fn option_kind(&self) -> Option<OptionKind> {
         Some(self.option_kind)
+    }
+
+    fn strike_currency(&self) -> Option<Currency> {
+        Some(self.strike_currency)
     }
 
     fn strike_price(&self) -> Option<Price> {
@@ -429,14 +457,6 @@ impl Instrument for CryptoOption {
     fn margin_maint(&self) -> Decimal {
         self.margin_maint
     }
-
-    fn maker_fee(&self) -> Decimal {
-        self.maker_fee
-    }
-
-    fn taker_fee(&self) -> Decimal {
-        self.taker_fee
-    }
 }
 
 #[cfg(test)]
@@ -445,7 +465,10 @@ mod tests {
     use rust_decimal_macros::dec;
 
     use crate::{
-        enums::{AssetClass, InstrumentClass, OptionKind},
+        enums::{
+            AssetClass, ExerciseStyle, InstrumentClass, OptionKind, OptionPremiumStyle,
+            SettlementType,
+        },
         identifiers::{InstrumentId, Symbol},
         instruments::{CryptoOption, Instrument, stubs::*},
         types::{Currency, Money, Price, Quantity},
@@ -485,24 +508,57 @@ mod tests {
     }
 
     #[rstest]
+    #[case::unspecified(None)]
+    #[case::fractional(Some(Quantity::from("0.01")))]
+    #[case::whole(Some(Quantity::from("2")))]
+    fn test_builder_preserves_minimum_quantity(#[case] min_quantity: Option<Quantity>) {
+        let instrument = CryptoOption::builder()
+            .instrument_id(InstrumentId::from("BTC-13JAN23-16000-P.DERIBIT"))
+            .raw_symbol(Symbol::from("BTC-13JAN23-16000-P"))
+            .underlying(Currency::BTC())
+            .option_kind(OptionKind::Put)
+            .strike_price(Price::from("16000"))
+            .strike_currency(Currency::USD())
+            .quote_currency(Currency::USD())
+            .settlement_currency(Currency::BTC())
+            .is_inverse(false)
+            .activation_ns(1.into())
+            .expiration_ns(2.into())
+            .price_precision(1)
+            .size_precision(2)
+            .price_increment(Price::from("0.1"))
+            .size_increment(Quantity::from("0.01"))
+            .maybe_min_quantity(min_quantity)
+            .ts_event(3.into())
+            .ts_init(4.into())
+            .build()
+            .unwrap();
+
+        assert_eq!(instrument.min_quantity(), min_quantity);
+    }
+
+    #[rstest]
     fn test_new_checked_price_precision_mismatch() {
         let result = CryptoOption::new_checked(
             InstrumentId::from("TEST.DERIBIT"),
             Symbol::from("TEST"),
             Currency::BTC(),
+            None,
+            OptionKind::Call,
+            Price::from("50000.0"),
+            Currency::USD(),
             Currency::USD(),
             Currency::BTC(),
             false,
-            OptionKind::Call,
-            Price::from("50000.0"),
+            None,
+            None,
+            None,
             0.into(),
             0.into(),
             4, // mismatch
             1,
             Price::from("0.001"),
             Quantity::from("0.1"),
-            None,
-            None,
             None,
             None,
             None,
@@ -527,11 +583,16 @@ mod tests {
             InstrumentId::from("TEST.DERIBIT"),
             Symbol::from("TEST"),
             Currency::BTC(),
+            None,
+            OptionKind::Call,
+            Price::from("50000.0"),
+            Currency::USD(),
             Currency::USD(),
             Currency::BTC(),
             false,
-            OptionKind::Call,
-            Price::from("50000.0"),
+            None,
+            None,
+            None,
             0.into(),
             0.into(),
             1,
@@ -540,8 +601,6 @@ mod tests {
             Quantity::from("0.1"),
             None,
             Some(Quantity::from("0")),
-            None,
-            None,
             None,
             None,
             None,
@@ -566,19 +625,22 @@ mod tests {
             InstrumentId::from("TEST.DERIBIT"),
             Symbol::from("TEST"),
             Currency::BTC(),
+            None,
+            OptionKind::Call,
+            strike_price,
+            Currency::USD(),
             Currency::USD(),
             Currency::BTC(),
             false,
-            OptionKind::Call,
-            strike_price,
+            None,
+            None,
+            None,
             0.into(),
             0.into(),
             1,
             1,
             Price::from("0.1"),
             Quantity::from("0.1"),
-            None,
-            None,
             None,
             None,
             None,
@@ -618,11 +680,16 @@ mod tests {
             InstrumentId::from("BTC-13JAN23-16000-P.DERIBIT"),
             Symbol::from("BTC-13JAN23-16000-P"),
             Currency::BTC(),
+            Some(InstrumentId::from("BTCUSDT.BINANCE")),
+            OptionKind::Put,
+            Price::from("16000.000"),
+            Currency::USD(),
             Currency::USDC(),
             Currency::USDT(),
             false,
-            OptionKind::Put,
-            Price::from("16000.000"),
+            Some(OptionPremiumStyle::FuturesStyle),
+            Some(ExerciseStyle::European),
+            Some(SettlementType::Cash),
             1.into(),
             2.into(),
             3,
@@ -639,8 +706,6 @@ mod tests {
             Some(Price::from("0.001")),
             Some(dec!(0.01)),
             Some(dec!(0.02)),
-            Some(dec!(0.0002)),
-            Some(dec!(0.0004)),
             None,
             None,
             1.into(),
@@ -652,11 +717,16 @@ mod tests {
             .instrument_id(InstrumentId::from("BTC-13JAN23-16000-P.DERIBIT"))
             .raw_symbol(Symbol::from("BTC-13JAN23-16000-P"))
             .underlying(Currency::BTC())
+            .underlying_instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .option_kind(OptionKind::Put)
+            .strike_price(Price::from("16000.000"))
+            .strike_currency(Currency::USD())
             .quote_currency(Currency::USDC())
             .settlement_currency(Currency::USDT())
             .is_inverse(false)
-            .option_kind(OptionKind::Put)
-            .strike_price(Price::from("16000.000"))
+            .premium_style(OptionPremiumStyle::FuturesStyle)
+            .exercise_style(ExerciseStyle::European)
+            .settlement_type(SettlementType::Cash)
             .activation_ns(1.into())
             .expiration_ns(2.into())
             .price_precision(3)
@@ -673,16 +743,56 @@ mod tests {
             .min_price(Price::from("0.001"))
             .margin_init(dec!(0.01))
             .margin_maint(dec!(0.02))
-            .maker_fee(dec!(0.0002))
-            .taker_fee(dec!(0.0004))
             .ts_event(1.into())
             .ts_init(2.into())
             .build()
             .unwrap();
 
         assert_eq!(
+            built.underlying_instrument_id,
+            Some(InstrumentId::from("BTCUSDT.BINANCE"))
+        );
+        assert_eq!(built.premium_style, Some(OptionPremiumStyle::FuturesStyle));
+        assert_eq!(built.exercise_style, Some(ExerciseStyle::European));
+        assert_eq!(built.settlement_type, Some(SettlementType::Cash));
+        assert_eq!(
             serde_json::to_value(&positional).unwrap(),
             serde_json::to_value(&built).unwrap(),
         );
+    }
+
+    #[rstest]
+    #[case(OptionKind::Call, ExerciseStyle::American, SettlementType::Cash)]
+    #[case(OptionKind::Put, ExerciseStyle::European, SettlementType::Physical)]
+    #[case(OptionKind::Call, ExerciseStyle::European, SettlementType::Physical)]
+    #[case(OptionKind::Put, ExerciseStyle::Bermudan, SettlementType::Cash)]
+    fn test_explicit_option_terms_round_trip(
+        #[from(crypto_option_btc_deribit)] mut option: CryptoOption,
+        #[case] kind: OptionKind,
+        #[case] style: ExerciseStyle,
+        #[case] settlement: SettlementType,
+    ) {
+        let legacy = option.clone();
+        let underlying_id = InstrumentId::from("BTCUSDT.BINANCE");
+        option.option_kind = kind;
+        option.underlying_instrument_id = Some(underlying_id);
+        option.exercise_style = Some(style);
+        option.settlement_type = Some(settlement);
+        let mut encoded = serde_json::to_value(&option).unwrap();
+        let restored: CryptoOption = serde_json::from_value(encoded.clone()).unwrap();
+        let mut old = encoded.clone();
+        old.as_object_mut()
+            .unwrap()
+            .remove("underlying_instrument_id");
+        old.as_object_mut().unwrap().remove("exercise_style");
+        old.as_object_mut().unwrap().remove("settlement_type");
+        let restored_legacy: CryptoOption = serde_json::from_value(old).unwrap();
+
+        assert_eq!(serde_json::to_value(&restored).unwrap(), encoded);
+        encoded["underlying_instrument_id"] = serde_json::Value::Null;
+        encoded["exercise_style"] = serde_json::Value::Null;
+        encoded["settlement_type"] = serde_json::Value::Null;
+        assert_eq!(serde_json::to_value(&restored_legacy).unwrap(), encoded);
+        assert_eq!(option, legacy);
     }
 }

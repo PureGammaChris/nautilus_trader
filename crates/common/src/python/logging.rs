@@ -71,6 +71,7 @@ impl LoggerConfig {
         buffered_stdout: Option<bool>,
     ) -> PyResult<Self> {
         let component_levels = parse_component_levels(component_levels).map_err(to_pyvalue_err)?;
+
         let mut config = Self::new(
             stdout_level.map_or(LevelFilter::Info, map_log_level_to_filter),
             fileout_level.map_or(LevelFilter::Off, map_log_level_to_filter),
@@ -84,6 +85,7 @@ impl LoggerConfig {
             file_config,
             clear_log_file.unwrap_or(false),
         );
+
         config.fileout_sync_on_flush = fileout_sync_on_flush.unwrap_or(true);
         config.buffered_stdout = buffered_stdout.unwrap_or(false);
         config.validate().map_err(config_error_to_pyvalue_err)?;
@@ -234,8 +236,8 @@ impl FileWriterConfig {
 /// # Errors
 ///
 /// Returns an error if the logging subsystem fails to initialize.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "init_logging")]
 #[expect(clippy::too_many_arguments)]
 #[pyo3(signature = (trader_id, instance_id, level_stdout, level_file=None, component_levels=None, directory=None, file_name=None, file_format=None, file_rotate=None, is_colored=None, is_bypassed=None, print_config=None, log_components_only=None, fileout_sync_on_flush=None, buffered_stdout=None))]
@@ -278,18 +280,24 @@ pub fn py_init_logging(
         None,                         // file_config - passed separately to init_logging
         false,                        // clear_log_file
     );
+
     config.fileout_sync_on_flush = fileout_sync_on_flush.unwrap_or(true);
     config.buffered_stdout = buffered_stdout.unwrap_or(false);
 
-    if config.bypass_logging {
+    let is_bypassed = config.bypass_logging;
+    let guard = logging::init_logging(trader_id, instance_id, config, file_config)
+        .map_err(to_pyvalue_err)?;
+
+    // Set after init succeeds so a failed attempt leaves no global bypass behind
+    if is_bypassed {
         logging_set_bypass();
     }
 
-    logging::init_logging(trader_id, instance_id, config, file_config).map_err(to_pyvalue_err)
+    Ok(guard)
 }
 
-#[pyfunction()]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction()]
 #[pyo3(name = "logger_flush")]
 pub fn py_logger_flush() {
     log::logger().flush();
@@ -297,13 +305,14 @@ pub fn py_logger_flush() {
 
 /// Flushes and syncs file logs to disk.
 ///
-/// This is a no-op when logging is not initialized or file logging is disabled.
+/// This is a no-op before initialization, after shutdown, or when logging starts without a thread.
 ///
 /// # Errors
 ///
-/// Returns an error if the sync request cannot be delivered or acknowledged.
-#[pyfunction()]
+/// Returns an error if the logging thread belongs to another process or the sync request cannot be
+/// delivered or acknowledged.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction()]
 #[pyo3(name = "logging_sync_to_disk")]
 pub fn py_logging_sync_to_disk() -> PyResult<bool> {
     logging::logging_sync_to_disk()
@@ -323,6 +332,7 @@ fn parse_component_levels(
                 let level = parse_level_filter_str(&value)?;
                 new_map.insert(ustr_key, level);
             }
+
             Ok(new_map)
         }
         None => Ok(AHashMap::new()),
@@ -341,48 +351,48 @@ const fn level_filter_to_log_level(level: LevelFilter) -> LogLevel {
 }
 
 /// Create a new log event.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "logger_log")]
 pub fn py_logger_log(level: LogLevel, color: LogColor, component: &str, message: &str) {
     logger::log(level, color, Ustr::from(component), message);
 }
 
 /// Logs the Nautilus startup header with system, identifier, and version details.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "log_header")]
 pub fn py_log_header(trader_id: TraderId, machine_id: &str, instance_id: UUID4, component: &str) {
     headers::log_header(trader_id, machine_id, instance_id, Ustr::from(component));
 }
 
 /// Logs current memory and swap usage.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "log_sysinfo")]
 pub fn py_log_sysinfo(component: &str) {
     headers::log_sysinfo(Ustr::from(component));
 }
 
 /// Sets the global logging clock to static mode.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "logging_clock_set_static_mode")]
 pub fn py_logging_clock_set_static_mode() {
     logging_clock_set_static_mode();
 }
 
 /// Sets the global logging clock to real-time mode.
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "logging_clock_set_realtime_mode")]
 pub fn py_logging_clock_set_realtime_mode() {
     logging_clock_set_realtime_mode();
 }
 
 /// Sets the global logging clock static time with the given UNIX timestamp (nanoseconds).
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "logging_clock_set_static_time")]
 pub fn py_logging_clock_set_static_time(time_ns: u64) {
     logging_clock_set_static_time(time_ns);
@@ -390,8 +400,8 @@ pub fn py_logging_clock_set_static_time(time_ns: u64) {
 
 /// Returns whether the tracing subscriber has been initialized.
 #[cfg(feature = "tracing-bridge")]
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "tracing_is_initialized")]
 #[must_use]
 pub fn py_tracing_is_initialized() -> bool {
@@ -414,8 +424,8 @@ pub fn py_tracing_is_initialized() -> bool {
 ///
 /// Returns an error if the tracing subscriber has already been initialized.
 #[cfg(feature = "tracing-bridge")]
-#[pyfunction]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
 #[pyo3(name = "init_tracing")]
 pub fn py_init_tracing() -> PyResult<()> {
     crate::logging::bridge::init_tracing().map_err(to_pyvalue_err)
@@ -426,14 +436,14 @@ pub fn py_init_tracing() -> PyResult<()> {
 /// It mirrors the familiar Python `logging` interface while forwarding
 /// all records through the Nautilus logging infrastructure so that log levels
 /// and formatting remain consistent across Rust and Python.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyclass(
     module = "nautilus_trader.common",
     name = "Logger",
     unsendable,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyLogger {
     name: Ustr,
 }
@@ -445,14 +455,26 @@ impl PyLogger {
         }
     }
 
+    /// Logs a failed Python callback with its traceback and component identity.
+    pub fn log_callback_error(&self, method: &str, result: PyResult<()>) {
+        if let Err(e) = result {
+            let exception = format_exception(&e);
+            self.log_message(
+                LogLevel::Error,
+                Some(LogColor::Red),
+                &format!("Python {method} failed:\n{exception}"),
+            );
+        }
+    }
+
     fn log_message(&self, level: LogLevel, color: Option<LogColor>, message: &str) {
         let color = color.unwrap_or(LogColor::Normal);
         logger::log(level, color, self.name, message);
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyLogger {
     /// Create a new `Logger` instance.
     #[new]
@@ -511,7 +533,6 @@ impl PyLogger {
         if pyo3::PyErr::occurred(py) {
             let err = PyErr::fetch(py);
             let err_str = err.to_string();
-
             if full_msg.is_empty() {
                 full_msg = err_str;
             } else {
@@ -533,5 +554,140 @@ impl PyLogger {
     #[pyo3(signature = (level, color=None, message=""))]
     fn py_log(&self, level: LogLevel, color: Option<LogColor>, message: &str) {
         self.log_message(level, color, message);
+    }
+}
+
+/// Formats a Python exception, including its traceback and chained exceptions.
+///
+/// Falls back to the exception type and message if traceback formatting fails.
+#[must_use]
+pub fn format_exception(e: &PyErr) -> String {
+    Python::attach(|py| {
+        py.import("traceback")
+            .and_then(|module| {
+                module.call_method1(
+                    "format_exception",
+                    (e.get_type(py), e.value(py), e.traceback(py)),
+                )
+            })
+            .and_then(|lines| lines.extract::<Vec<String>>())
+            .map_or_else(|_| e.to_string(), |lines| lines.concat())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_core::python::to_pyruntime_err;
+    use pyo3::ffi::c_str;
+    use rstest::rstest;
+
+    use super::*;
+
+    // Uses the process-global logger, so it relies on nextest running each test in its own process
+    #[rstest]
+    fn test_init_logging_guard_limit_leaves_no_bypass_for_retry() {
+        Python::initialize();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let init = |is_bypassed: bool| {
+            py_init_logging(
+                TraderId::from("TRADER-001"),
+                UUID4::new(),
+                LogLevel::Off,
+                Some(LogLevel::Info),
+                None,
+                Some(temp_dir.path().to_str().unwrap().to_string()),
+                None,
+                None,
+                None,
+                None,
+                Some(is_bypassed),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        let first_guard = init(false).unwrap();
+        let other_guards: Vec<_> = (1..u8::MAX).map(|_| LogGuard::new().unwrap()).collect();
+        let failed = init(true);
+        drop(other_guards);
+
+        let guard = init(false).unwrap();
+        log::info!(component = "BypassTest"; "logged after retry");
+        crate::logging::logging_sync_to_disk().unwrap();
+
+        assert_eq!(
+            failed.unwrap_err().to_string(),
+            "ValueError: Logging already initialized but new guard could not be created",
+        );
+        let log_path = std::fs::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "log"))
+            .unwrap();
+        let contents = std::fs::read_to_string(log_path).unwrap();
+        assert!(
+            contents.contains("logged after retry"),
+            "log file: {contents:?}"
+        );
+        drop((first_guard, guard));
+    }
+
+    #[rstest]
+    fn test_format_exception_traceback_and_cause() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::from_code(
+                py,
+                c_str!(
+                    r#"
+def callback():
+    try:
+        fail()
+    except ValueError as e:
+        raise RuntimeError("callback failure") from e
+
+def fail():
+    raise ValueError("original failure")
+"#
+                ),
+                c_str!("strategy_callback.py"),
+                c_str!("strategy_callback"),
+            )
+            .unwrap();
+            let e = module.call_method0("callback").unwrap_err();
+            let formatted = format_exception(&e);
+
+            assert!(formatted.contains("File \"strategy_callback.py\", line 9, in fail"));
+            assert!(formatted.contains("File \"strategy_callback.py\", line 6, in callback"));
+            assert!(formatted.contains("ValueError: original failure"));
+            assert!(formatted.contains("The above exception was the direct cause"));
+            assert!(formatted.ends_with("RuntimeError: callback failure\n"));
+        });
+    }
+
+    #[rstest]
+    fn test_format_exception_without_traceback() {
+        Python::initialize();
+        let e = to_pyruntime_err("callback failure");
+        assert_eq!(format_exception(&e), "RuntimeError: callback failure\n");
+    }
+
+    #[rstest]
+    fn test_format_exception_fallback() {
+        Python::initialize();
+        Python::attach(|py| {
+            let traceback = py.import("traceback").unwrap();
+            let original = traceback.getattr("format_exception").unwrap();
+            traceback.setattr("format_exception", py.None()).unwrap();
+            let e = to_pyruntime_err("callback failure");
+            let formatted = format_exception(&e);
+            traceback.setattr("format_exception", original).unwrap();
+
+            assert_eq!(formatted, "RuntimeError: callback failure");
+        });
     }
 }

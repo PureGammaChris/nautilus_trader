@@ -38,7 +38,7 @@
 //!   `OrderMatchingCore` maintains passive order state while quote and trade ticks iterate.
 //! - `gtd_limit_expiry`: quote-driven strategy submitting passive GTD limit orders which expire
 //!   on following trade ticks.
-//! - `data_routes`: bar, L2 delta, depth10, mark/index price, funding, status, and close event
+//! - `data_routes`: bar, L2 delta, depth, mark/index price, funding, status, and close event
 //!   routing through the engine and simulated exchange.
 //! - `order_type_sweep`: one strategy submits market, limit, stop, touched, and trailing orders
 //!   while quote and trade ticks drive matching and trigger evaluation.
@@ -61,11 +61,12 @@ use nautilus_backtest::{
 };
 use nautilus_common::{actor::DataActor, logging::logger::LoggerConfig, throttler::RateLimit};
 use nautilus_core::{DurationNanos, UnixNanos};
+use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{
         Bar, BarSpecification, BarType, BookOrder, Data, FundingRateUpdate, IndexPriceUpdate,
         InstrumentClose, InstrumentStatus, MarkPriceUpdate, OrderBookDelta, OrderBookDeltas,
-        OrderBookDepth10, QuoteTick, TradeTick, depth::DEPTH10_LEN,
+        OrderBookDepth, QuoteTick, TradeTick, depth::DEPTH10_LEN,
     },
     enums::{
         AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, BookType,
@@ -87,6 +88,8 @@ const DATA_STREAM_COUNT: usize = 4;
 const DATA_ROUTE_COUNT: usize = 1_000;
 const ORDER_SWEEP_QUOTE_COUNT: usize = 1_000;
 const ORDER_TYPE_SWEEP_ORDERS: usize = 9;
+// Clear the fixture's minimum notional at the lowest passive limit price
+const LIMIT_ORDER_SIZE: &str = "0.012";
 const BASE_TS_NS: u64 = 1_735_689_600_000_000_000;
 const QUOTE_INTERVAL_NS: u64 = 1_000_000;
 const TRADE_OFFSET_NS: u64 = 500_000;
@@ -188,6 +191,11 @@ fn bench_run(c: &mut Criterion) {
             },
         );
 
+        record_position_workload(
+            &format!("alternating_market_orders_{data_count}"),
+            build_alternating_market_orders(data.clone(), quote_count),
+        );
+
         group.bench_with_input(
             BenchmarkId::new("alternating_market_orders", data_count),
             &data,
@@ -257,6 +265,11 @@ fn bench_position_history(c: &mut Criterion) {
         let data = generate_market_data(instrument_id, order_count);
         let data_count = data.len();
         group.throughput(Throughput::Elements(order_count as u64));
+        record_position_workload(
+            &format!("accumulating_market_orders_{order_count}"),
+            build_accumulating_market_orders(data.clone(), order_count),
+        );
+
         group.bench_with_input(
             BenchmarkId::new("accumulating_market_orders", order_count),
             &data,
@@ -296,8 +309,8 @@ fn bench_data_routes(c: &mut Criterion) {
             },
         ),
         (
-            "depth10",
-            generate_depth10_data(instrument_id, DATA_ROUTE_COUNT),
+            "depth",
+            generate_depth_data(instrument_id, DATA_ROUTE_COUNT),
             EngineBuildConfig {
                 book_type: BookType::L2_MBP,
                 ..Default::default()
@@ -365,7 +378,7 @@ fn bench_order_types(c: &mut Criterion) {
     group.finish();
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct OrderCounts {
     open: usize,
     filled: usize,
@@ -408,6 +421,17 @@ where
     }
 
     elapsed
+}
+
+fn record_position_workload(case: &str, mut engine: BacktestEngine) {
+    engine
+        .run(None, None, None, false)
+        .expect("position workload should run");
+    let result = engine
+        .get_canonical_result()
+        .expect("position workload result should project");
+    canonical::write_result(case, &result).expect("position workload result should export");
+    engine.dispose();
 }
 
 fn run_position_history_iterations<F>(
@@ -663,6 +687,7 @@ fn build_engine_with_data_streams(
                 .starting_balances(vec![Money::from("1_000_000 USDT")])
                 .reject_stop_orders(build_config.reject_stop_orders)
                 .queue_position(true)
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
                 .build()
                 .expect("venue config should be valid"),
         )
@@ -878,7 +903,7 @@ fn order_book_delta(
     )
 }
 
-fn generate_depth10_data(instrument_id: InstrumentId, depth_count: usize) -> Vec<Data> {
+fn generate_depth_data(instrument_id: InstrumentId, depth_count: usize) -> Vec<Data> {
     (0..depth_count)
         .map(|i| {
             let sequence = u64::try_from(i + 1).expect("sequence should fit in u64");
@@ -904,7 +929,7 @@ fn generate_depth10_data(instrument_id: InstrumentId, depth_count: usize) -> Vec
                 );
             }
 
-            Data::BookDepth10(Box::new(OrderBookDepth10::new(
+            Data::BookDepth(Box::new(OrderBookDepth::new(
                 instrument_id,
                 bids,
                 asks,
@@ -1149,7 +1174,7 @@ impl PassiveLimitOrders {
         Self {
             core: StrategyCore::new(config),
             instrument_id,
-            trade_size: Quantity::from("0.010"),
+            trade_size: Quantity::from(LIMIT_ORDER_SIZE),
             max_orders,
             quote_count: 0,
             orders_submitted: 0,
@@ -1234,7 +1259,7 @@ impl GtdLimitExpiry {
         Self {
             core: StrategyCore::new(config),
             instrument_id,
-            trade_size: Quantity::from("0.010"),
+            trade_size: Quantity::from(LIMIT_ORDER_SIZE),
             max_orders,
             quote_count: 0,
             orders_submitted: 0,
@@ -1313,7 +1338,7 @@ impl OrderTypeSweep {
         Self {
             core: StrategyCore::new(config),
             instrument_id,
-            trade_size: Quantity::from("0.010"),
+            trade_size: Quantity::from(LIMIT_ORDER_SIZE),
             submitted: false,
         }
     }

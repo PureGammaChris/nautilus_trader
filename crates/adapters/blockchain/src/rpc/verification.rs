@@ -41,7 +41,7 @@ pub(crate) const VERIFICATION_HEADER_WINDOW_MAX: u64 = 4_096;
 pub(crate) const VERIFICATION_SCHEMA_VERSION: i16 = 2;
 
 /// A security-critical read class retained with verification evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VerificationRead {
     ChainId,
     LatestBlock,
@@ -64,7 +64,7 @@ pub(crate) enum VerificationRead {
 }
 
 /// A value authorized by all three configured sources and local anchors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Verified<T> {
     pub value: T,
     pub read: VerificationRead,
@@ -73,14 +73,14 @@ pub(crate) struct Verified<T> {
 }
 
 /// Sanitized detail for a non-verified read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerificationFailure {
     pub read: VerificationRead,
     pub provider_ids: [String; VERIFICATION_SOURCE_COUNT],
 }
 
 /// Exhaustive result of a security-critical verification operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub(crate) enum VerificationOutcome<T> {
     Verified(Verified<T>),
@@ -91,14 +91,14 @@ pub(crate) enum VerificationOutcome<T> {
 }
 
 /// Contract-specific result of a verified EVM simulation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VerifiedSimulation<T> {
     Succeeded(T),
     Denied,
 }
 
 /// Block fields which must agree independently of provider-specific extensions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedBlockHeader {
     pub number: u64,
     pub hash: B256,
@@ -108,7 +108,7 @@ pub(crate) struct VerifiedBlockHeader {
 }
 
 /// Stable semantic projection of one call-trace frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedCallTrace {
     pub call_type: RpcCallType,
     pub from: Address,
@@ -121,7 +121,7 @@ pub(crate) struct VerifiedCallTrace {
 }
 
 /// Stable normalized receipt log used for exact agreement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedReceiptLog {
     pub removed: bool,
     pub log_index: Option<u64>,
@@ -135,7 +135,7 @@ pub(crate) struct VerifiedReceiptLog {
 }
 
 /// Receipt fields which must agree across all three sources.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedReceipt {
     pub transaction_hash: B256,
     pub block_hash: B256,
@@ -267,15 +267,12 @@ impl VerificationRpcClient {
         identity: BlockchainProviderIdentity,
         http_rpc_url: String,
         rpc_requests_per_second: Option<u32>,
-    ) -> Self {
-        Self {
+    ) -> anyhow::Result<Self> {
+        let rpc = BlockchainHttpRpcClient::new(http_rpc_url, rpc_requests_per_second, None)?;
+        Ok(Self {
             identity,
-            rpc: Arc::new(BlockchainHttpRpcClient::new(
-                http_rpc_url,
-                rpc_requests_per_second,
-                None,
-            )),
-        }
+            rpc: Arc::new(rpc),
+        })
     }
 
     pub(crate) fn from_authoritative(
@@ -380,7 +377,7 @@ impl VerificationRpcClient {
 }
 
 /// Coordinates class-specific reads across one authoritative source and two verifiers.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct VerificationCoordinator {
     sources: [VerificationRpcClient; VERIFICATION_SOURCE_COUNT],
     anchor: BlockchainChainAnchorConfig,
@@ -412,8 +409,9 @@ impl VerificationCoordinator {
                 )
             },
         );
-        let verifier_a = verifiers.next().expect("validated verifier count");
-        let verifier_b = verifiers.next().expect("validated verifier count");
+
+        let verifier_a = verifiers.next().expect("validated verifier count")?;
+        let verifier_b = verifiers.next().expect("validated verifier count")?;
 
         Ok(Self {
             sources: [authoritative, verifier_a, verifier_b],
@@ -655,6 +653,7 @@ impl VerificationCoordinator {
                 let slot = B256::from_str(&proxy.storage_slot).expect("validated proxy slot");
                 let expected =
                     B256::from_str(&proxy.storage_value).expect("validated proxy storage value");
+
                 match self.verify_storage(&address, &slot, block).await {
                     VerificationOutcome::Verified(verified) if verified.value == expected => {}
                     VerificationOutcome::Verified(_) => {
@@ -679,6 +678,7 @@ impl VerificationCoordinator {
                     Address::from_str(&proxy.target_address).expect("validated proxy target");
                 let target_hash =
                     B256::from_str(&proxy.target_code_hash).expect("validated proxy target hash");
+
                 match self.verify_code(&target, block).await {
                     VerificationOutcome::Verified(verified)
                         if !verified.value.is_empty()
@@ -1040,7 +1040,7 @@ impl VerificationCoordinator {
             self.sources[1].receipt(tx_hash),
             self.sources[2].receipt(tx_hash),
         );
-        classify_receipt_absence([a, b, c], &self.sources)
+        classify_receipt_absence(&[a, b, c], &self.sources)
     }
 
     pub(crate) async fn verify_transaction(
@@ -1052,7 +1052,7 @@ impl VerificationCoordinator {
             self.sources[1].transaction(tx_hash),
             self.sources[2].transaction(tx_hash),
         );
-        classify_propagating(VerificationRead::Transaction, [a, b, c], &self.sources)
+        classify_propagating(VerificationRead::Transaction, &[a, b, c], &self.sources)
     }
 
     pub(crate) async fn verify_replacement_block(
@@ -1547,7 +1547,7 @@ fn classify_all<T, U: NormalizedValue>(
 
 fn classify_propagating<T: Clone + Eq + NormalizedValue>(
     read: VerificationRead,
-    results: [anyhow::Result<Option<T>>; VERIFICATION_SOURCE_COUNT],
+    results: &[anyhow::Result<Option<T>>; VERIFICATION_SOURCE_COUNT],
     sources: &[VerificationRpcClient; VERIFICATION_SOURCE_COUNT],
 ) -> VerificationOutcome<T> {
     let provider_ids = source_provider_ids(sources);
@@ -1625,7 +1625,7 @@ fn classify_receipts(
 }
 
 fn classify_receipt_absence(
-    results: [anyhow::Result<Option<RpcTransactionReceipt>>; VERIFICATION_SOURCE_COUNT],
+    results: &[anyhow::Result<Option<RpcTransactionReceipt>>; VERIFICATION_SOURCE_COUNT],
     sources: &[VerificationRpcClient; VERIFICATION_SOURCE_COUNT],
 ) -> VerificationOutcome<bool> {
     let read = VerificationRead::Receipt;
@@ -1634,7 +1634,8 @@ fn classify_receipt_absence(
         read,
         provider_ids: provider_ids.clone(),
     };
-    let normalized = normalize_receipts(&results);
+
+    let normalized = normalize_receipts(results);
     let present = normalized
         .iter()
         .filter_map(|result| result.as_ref().ok().and_then(Option::as_ref))
@@ -1998,9 +1999,9 @@ mod tests {
     fn quote_response(amount: u64) -> String {
         let encoded = (
             U256::from(amount),
-            U160::from(1u128 << 96),
-            0u32,
-            U256::from(50_000u64),
+            U160::from(1_u128 << 96),
+            0_u32,
+            U256::from(50_000_u64),
         )
             .abi_encode();
         serde_json::json!({
@@ -2025,9 +2026,10 @@ mod tests {
                 expected_output: "0x".to_string(),
             }],
         };
+
         let deployment_manifest = crate::config::BlockchainDeploymentManifest {
             version: "arbitrum-v1".to_string(),
-            chain_id: 42_161,
+            chain_id: 42161,
             chain_name: "Arbitrum One".to_string(),
             contracts: vec![
                 contract(
@@ -2094,7 +2096,7 @@ mod tests {
                 },
             ],
             chain_anchor: BlockchainChainAnchorConfig {
-                chain_id: 42_161,
+                chain_id: 42161,
                 chain_name: "Arbitrum One".to_string(),
                 checkpoint_height: 1,
                 checkpoint_hash: b256!(
@@ -2124,11 +2126,8 @@ mod tests {
         let mut config = config();
         config.verifiers[0].http_rpc_url = format!("http://{verifier_a_addr}").into();
         config.verifiers[1].http_rpc_url = format!("http://{verifier_b_addr}").into();
-        let authoritative_rpc = Arc::new(BlockchainHttpRpcClient::new(
-            authoritative_url.clone(),
-            None,
-            None,
-        ));
+        let authoritative_rpc =
+            Arc::new(BlockchainHttpRpcClient::new(authoritative_url.clone(), None, None).unwrap());
         VerificationCoordinator::new(authoritative_rpc, &authoritative_url, &config, None).unwrap()
     }
 
@@ -2136,8 +2135,8 @@ mod tests {
     fn normalized_digest_uses_canonical_binary_encoding() {
         let expected = keccak256([3, 0, 0, 0, 0, 0, 0, 0, 42]);
 
-        assert_eq!(normalized_digest(&42u64), expected);
-        assert_ne!(normalized_digest(&42u64), normalized_digest(&43u64));
+        assert_eq!(normalized_digest(&42_u64), expected);
+        assert_ne!(normalized_digest(&42_u64), normalized_digest(&43_u64));
     }
 
     #[rstest]
@@ -2342,8 +2341,8 @@ mod tests {
                 &address!("0000000000000000000000000000000000000004"),
                 address!("0000000000000000000000000000000000000003"),
                 address!("0000000000000000000000000000000000000005"),
-                U256::from(1u64),
-                U24::try_from(500u32).unwrap(),
+                U256::from(1_u64),
+                U24::try_from(500_u32).unwrap(),
                 1,
             )
             .await;
@@ -2371,8 +2370,8 @@ mod tests {
                 &address!("0000000000000000000000000000000000000004"),
                 address!("0000000000000000000000000000000000000003"),
                 address!("0000000000000000000000000000000000000005"),
-                U256::from(1u64),
-                U24::try_from(500u32).unwrap(),
+                U256::from(1_u64),
+                U24::try_from(500_u32).unwrap(),
                 1,
             )
             .await;
@@ -2480,8 +2479,8 @@ mod tests {
                 &address!("0000000000000000000000000000000000000004"),
                 address!("0000000000000000000000000000000000000003"),
                 address!("0000000000000000000000000000000000000005"),
-                U256::from(1u64),
-                U24::try_from(500u32).unwrap(),
+                U256::from(1_u64),
+                U24::try_from(500_u32).unwrap(),
                 1,
             )
             .await;

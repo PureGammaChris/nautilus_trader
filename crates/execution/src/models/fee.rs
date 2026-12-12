@@ -17,7 +17,8 @@ use std::{fmt::Debug, rc::Rc};
 
 use nautilus_model::{
     enums::LiquiditySide,
-    identifiers::GENERIC_SPREAD_ID_SEPARATOR,
+    fees::{MakerTakerFeeRates, MakerTakerFeeSchedule, calculate_maker_taker_commission},
+    identifiers::{GENERIC_SPREAD_ID_SEPARATOR, InstrumentId, parse_generic_spread_id_legs},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     types::{Currency, Money, Price, Quantity},
@@ -56,6 +57,19 @@ pub trait FeeModel {
         _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         self.get_commission(order, fill_quantity, fill_px, instrument)
+    }
+
+    /// Checks the underlying price requirements before matching an option order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model requires an underlying price and the supplied context is invalid.
+    fn validate_commission_context(
+        &self,
+        _instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -111,11 +125,14 @@ impl FeeModel for FeeModelHandle {
         self.0
             .get_commission_with_context(order, fill_quantity, fill_px, instrument, underlying_px)
     }
-}
 
-impl Default for FeeModelHandle {
-    fn default() -> Self {
-        FeeModelAny::default().into()
+    fn validate_commission_context(
+        &self,
+        instrument: &InstrumentAny,
+        underlying_px: Option<Price>,
+    ) -> anyhow::Result<()> {
+        self.0
+            .validate_commission_context(instrument, underlying_px)
     }
 }
 
@@ -178,15 +195,22 @@ impl FeeModel for FeeModelAny {
             Self::Python(model) => model.get_commission_with_context(order, fill_quantity, fill_px, instrument, underlying_px),
         }
     }
-}
 
-impl Default for FeeModelAny {
-    fn default() -> Self {
-        Self::MakerTaker(MakerTakerFeeModel)
+    fn validate_commission_context(
+        &self,
+        instrument: &InstrumentAny,
+        underlying_px: Option<Price>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::CappedOption(model) => {
+                model.validate_commission_context(instrument, underlying_px)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -196,7 +220,6 @@ impl Default for FeeModelAny {
     pyo3::pyclass(
         module = "nautilus_trader.execution",
         extends = PyFeeModel,
-        skip_from_py_object
     )
 )]
 pub struct FixedFeeModel {
@@ -240,7 +263,7 @@ impl FeeModel for FixedFeeModel {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -250,7 +273,6 @@ impl FeeModel for FixedFeeModel {
     pyo3::pyclass(
         module = "nautilus_trader.execution",
         extends = PyFeeModel,
-        skip_from_py_object
     )
 )]
 pub struct PerContractFeeModel {
@@ -300,10 +322,8 @@ fn spread_contract_count(instrument: &InstrumentAny) -> anyhow::Result<Decimal> 
 
     let mut total = 0_i64;
 
-    for component in symbol.split(GENERIC_SPREAD_ID_SEPARATOR) {
-        let ratio = spread_leg_ratio(component)
-            .ok_or_else(|| anyhow::anyhow!("Invalid generic spread leg component: {component}"))?;
-        total = total.checked_add(ratio).ok_or_else(|| {
+    for (_, ratio) in parse_generic_spread_id_legs(&instrument_id)? {
+        total = total.checked_add(ratio.abs()).ok_or_else(|| {
             anyhow::anyhow!("Generic spread contract count overflowed for {symbol}")
         })?;
     }
@@ -311,26 +331,7 @@ fn spread_contract_count(instrument: &InstrumentAny) -> anyhow::Result<Decimal> 
     Ok(total.into())
 }
 
-fn spread_leg_ratio(component: &str) -> Option<i64> {
-    if let Some(rest) = component.strip_prefix("((") {
-        let (ratio, symbol) = rest.split_once("))")?;
-        return spread_leg_ratio_parts(ratio, symbol);
-    }
-
-    let rest = component.strip_prefix('(')?;
-    let (ratio, symbol) = rest.split_once(')')?;
-    spread_leg_ratio_parts(ratio, symbol)
-}
-
-fn spread_leg_ratio_parts(ratio: &str, symbol: &str) -> Option<i64> {
-    if symbol.is_empty() {
-        return None;
-    }
-
-    ratio.parse::<i64>().ok().filter(|ratio| *ratio > 0)
-}
-
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -340,10 +341,43 @@ fn spread_leg_ratio_parts(ratio: &str, symbol: &str) -> Option<i64> {
     pyo3::pyclass(
         module = "nautilus_trader.execution",
         extends = PyFeeModel,
-        skip_from_py_object
     )
 )]
-pub struct MakerTakerFeeModel;
+pub struct MakerTakerFeeModel {
+    schedule: MakerTakerFeeSchedule,
+}
+
+impl MakerTakerFeeModel {
+    /// Creates a new [`MakerTakerFeeModel`] with explicit default rates.
+    ///
+    /// Negative maker rates represent rebates where the venue supports them.
+    /// Use [`Self::set_override`] for exact per-instrument rates.
+    #[must_use]
+    pub fn new(maker_rate: Decimal, taker_rate: Decimal) -> Self {
+        Self {
+            schedule: MakerTakerFeeSchedule::new(maker_rate, taker_rate),
+        }
+    }
+
+    /// Creates a new explicit zero-fee [`MakerTakerFeeModel`].
+    #[must_use]
+    pub fn zero() -> Self {
+        Self {
+            schedule: MakerTakerFeeSchedule::zero(),
+        }
+    }
+
+    /// Adds or replaces an exact instrument override.
+    pub fn set_override(&mut self, instrument_id: InstrumentId, rates: MakerTakerFeeRates) {
+        self.schedule.set_override(instrument_id, rates);
+    }
+
+    /// Returns the owned fee schedule.
+    #[must_use]
+    pub fn schedule(&self) -> &MakerTakerFeeSchedule {
+        &self.schedule
+    }
+}
 
 impl FeeModel for MakerTakerFeeModel {
     fn get_commission(
@@ -353,22 +387,21 @@ impl FeeModel for MakerTakerFeeModel {
         fill_px: Price,
         instrument: &InstrumentAny,
     ) -> anyhow::Result<Money> {
-        let notional =
-            instrument.try_calculate_notional_value(fill_quantity, fill_px, Some(false))?;
-        let rate = match order.liquidity_side() {
-            Some(LiquiditySide::Maker) => instrument.maker_fee(),
-            Some(LiquiditySide::Taker) => instrument.taker_fee(),
-            Some(LiquiditySide::NoLiquiditySide) | None => anyhow::bail!("Liquidity side not set"),
-        };
-        let commission = mul_checked(notional.as_decimal(), rate)?;
+        let liquidity_side = order
+            .liquidity_side()
+            .ok_or_else(|| anyhow::anyhow!("Liquidity side not set"))?;
+        if liquidity_side == LiquiditySide::NoLiquiditySide {
+            anyhow::bail!("Liquidity side not set");
+        }
 
-        Money::from_decimal(commission, notional.currency).map_err(Into::into)
+        let rate = self.schedule.rate_for(instrument.id(), liquidity_side)?;
+        calculate_maker_taker_commission(instrument, fill_quantity, fill_px, rate, Some(false))
     }
 }
 
 /// Fee model for probability-priced outcome shares.
 ///
-/// Applies `qty * fee_rate * p * (1 - p)` using the instrument's maker or
+/// Applies `qty * fee_rate * p * (1 - p)` using the account-owned maker or
 /// taker fee rate. This matches venues that represent outcome shares as
 /// [`InstrumentAny::BinaryOption`] instruments quoted on a `[0, 1]`
 /// probability scale.
@@ -376,7 +409,7 @@ impl FeeModel for MakerTakerFeeModel {
 /// This model covers quote-currency match-time exchange fees only.
 /// Venue-specific rebate programs or non-quote fee assets remain outside the
 /// core execution layer.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -386,10 +419,32 @@ impl FeeModel for MakerTakerFeeModel {
     pyo3::pyclass(
         module = "nautilus_trader.execution",
         extends = PyFeeModel,
-        skip_from_py_object
     )
 )]
-pub struct ProbabilityPriceFeeModel;
+pub struct ProbabilityPriceFeeModel {
+    schedule: MakerTakerFeeSchedule,
+}
+
+impl ProbabilityPriceFeeModel {
+    /// Creates a new [`ProbabilityPriceFeeModel`] with explicit default rates.
+    #[must_use]
+    pub fn new(maker_rate: Decimal, taker_rate: Decimal) -> Self {
+        Self {
+            schedule: MakerTakerFeeSchedule::new(maker_rate, taker_rate),
+        }
+    }
+
+    /// Adds or replaces an exact instrument override.
+    pub fn set_override(&mut self, instrument_id: InstrumentId, rates: MakerTakerFeeRates) {
+        self.schedule.set_override(instrument_id, rates);
+    }
+
+    /// Returns the owned fee schedule.
+    #[must_use]
+    pub fn schedule(&self) -> &MakerTakerFeeSchedule {
+        &self.schedule
+    }
+}
 
 impl FeeModel for ProbabilityPriceFeeModel {
     fn get_commission(
@@ -408,11 +463,14 @@ impl FeeModel for ProbabilityPriceFeeModel {
             anyhow::bail!("ProbabilityPriceFeeModel requires a fill price in [0, 1]");
         }
 
-        let fee_rate = match order.liquidity_side() {
-            Some(LiquiditySide::Maker) => instrument.maker_fee(),
-            Some(LiquiditySide::Taker) => instrument.taker_fee(),
-            Some(LiquiditySide::NoLiquiditySide) | None => anyhow::bail!("Liquidity side not set"),
-        };
+        let liquidity_side = order
+            .liquidity_side()
+            .ok_or_else(|| anyhow::anyhow!("Liquidity side not set"))?;
+        if liquidity_side == LiquiditySide::NoLiquiditySide {
+            anyhow::bail!("Liquidity side not set");
+        }
+
+        let fee_rate = self.schedule.rate_for(instrument.id(), liquidity_side)?;
 
         let one_minus_p = Decimal::ONE - fill_price;
         let commission = mul_checked(fill_quantity.as_decimal(), fee_rate)
@@ -424,7 +482,7 @@ impl FeeModel for ProbabilityPriceFeeModel {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -434,53 +492,56 @@ impl FeeModel for ProbabilityPriceFeeModel {
     pyo3::pyclass(
         module = "nautilus_trader.execution",
         extends = PyFeeModel,
-        skip_from_py_object
     )
 )]
 pub struct CappedOptionFeeModel {
-    maker_rate: Option<Decimal>,
-    taker_rate: Option<Decimal>,
+    schedule: MakerTakerFeeSchedule,
     cap: Decimal,
 }
 
-impl Debug for CappedOptionFeeModel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct(stringify!(CappedOptionFeeModel))
-            .field("maker_rate", &self.maker_rate)
-            .field("taker_rate", &self.taker_rate)
-            .field("cap_rate", &self.cap)
-            .finish()
-    }
-}
-
 impl CappedOptionFeeModel {
-    /// Creates a new [`CappedOptionFeeModel`] instance.
+    /// Creates a new [`CappedOptionFeeModel`] instance with explicit rates.
     ///
     /// # Errors
     ///
     /// Returns an error if any supplied rate is negative.
     pub fn new(
-        maker_rate: Option<Decimal>,
-        taker_rate: Option<Decimal>,
+        maker_rate: Decimal,
+        taker_rate: Decimal,
         cap_rate: Option<Decimal>,
     ) -> anyhow::Result<Self> {
         check_fee_rate(maker_rate, "maker_rate")?;
         check_fee_rate(taker_rate, "taker_rate")?;
 
         let cap_rate = cap_rate.unwrap_or(dec!(0.125));
-        check_fee_rate(Some(cap_rate), "cap_rate")?;
+        check_fee_rate(cap_rate, "cap_rate")?;
 
         Ok(Self {
-            maker_rate,
-            taker_rate,
+            schedule: MakerTakerFeeSchedule::new(maker_rate, taker_rate),
             cap: cap_rate,
         })
     }
-}
 
-impl Default for CappedOptionFeeModel {
-    fn default() -> Self {
-        Self::new(None, None, None).unwrap()
+    /// Adds or replaces an exact instrument override.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any override rate is negative.
+    pub fn set_override(
+        &mut self,
+        instrument_id: InstrumentId,
+        rates: MakerTakerFeeRates,
+    ) -> anyhow::Result<()> {
+        check_fee_rate(rates.maker, "maker_rate")?;
+        check_fee_rate(rates.taker, "taker_rate")?;
+        self.schedule.set_override(instrument_id, rates);
+        Ok(())
+    }
+
+    /// Returns the owned fee schedule.
+    #[must_use]
+    pub fn schedule(&self) -> &MakerTakerFeeSchedule {
+        &self.schedule
     }
 }
 
@@ -504,23 +565,54 @@ impl FeeModel for CappedOptionFeeModel {
         underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         check_option_instrument(instrument, "CappedOptionFeeModel")?;
-        let rate = option_fee_rate(order, instrument, self.maker_rate, self.taker_rate)?;
+        let liquidity_side = order
+            .liquidity_side()
+            .ok_or_else(|| anyhow::anyhow!("Liquidity side not set"))?;
+        if liquidity_side == LiquiditySide::NoLiquiditySide {
+            anyhow::bail!("Liquidity side not set");
+        }
+
+        let rate = self.schedule.rate_for(instrument.id(), liquidity_side)?;
+        check_fee_rate(rate, "fee_rate")?;
         let multiplier = instrument.multiplier().as_decimal();
         let rate_fee = if instrument.is_inverse() {
             rate
         } else {
-            let underlying_px =
-                underlying_px.ok_or_else(|| anyhow::anyhow!("Underlying price is required"))?;
-            mul_checked(rate, underlying_px.as_decimal())?
+            mul_checked(
+                rate,
+                capped_option_underlying_price(underlying_px)?.as_decimal(),
+            )?
         };
         let cap_fee = mul_checked(self.cap, fill_px.as_decimal())?;
         let fee_per_contract = mul_checked(rate_fee.min(cap_fee), multiplier)?;
         let total = mul_checked(fee_per_contract, fill_quantity.as_decimal())?;
         Money::from_decimal(total, commission_currency(instrument)).map_err(Into::into)
     }
+
+    fn validate_commission_context(
+        &self,
+        instrument: &InstrumentAny,
+        underlying_px: Option<Price>,
+    ) -> anyhow::Result<()> {
+        if !instrument.is_inverse() {
+            capped_option_underlying_price(underlying_px)?;
+        }
+
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone)]
+fn capped_option_underlying_price(underlying_px: Option<Price>) -> anyhow::Result<Price> {
+    let price = underlying_px.ok_or_else(|| anyhow::anyhow!("Underlying price is required"))?;
+    anyhow::ensure!(!price.is_sentinel(), "Underlying price must be defined");
+    anyhow::ensure!(
+        !price.is_negative(),
+        "Underlying price must be non-negative"
+    );
+    Ok(price)
+}
+
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.execution")
@@ -530,34 +622,47 @@ impl FeeModel for CappedOptionFeeModel {
     pyo3::pyclass(
         module = "nautilus_trader.execution",
         extends = PyFeeModel,
-        skip_from_py_object
     )
 )]
 pub struct TieredNotionalOptionFeeModel {
-    maker_rate: Option<Decimal>,
-    taker_rate: Option<Decimal>,
+    schedule: MakerTakerFeeSchedule,
 }
 
 impl TieredNotionalOptionFeeModel {
-    /// Creates a new [`TieredNotionalOptionFeeModel`] instance.
+    /// Creates a new [`TieredNotionalOptionFeeModel`] instance with explicit rates.
     ///
     /// # Errors
     ///
     /// Returns an error if any supplied rate is negative.
-    pub fn new(maker_rate: Option<Decimal>, taker_rate: Option<Decimal>) -> anyhow::Result<Self> {
+    pub fn new(maker_rate: Decimal, taker_rate: Decimal) -> anyhow::Result<Self> {
         check_fee_rate(maker_rate, "maker_rate")?;
         check_fee_rate(taker_rate, "taker_rate")?;
 
         Ok(Self {
-            maker_rate,
-            taker_rate,
+            schedule: MakerTakerFeeSchedule::new(maker_rate, taker_rate),
         })
     }
-}
 
-impl Default for TieredNotionalOptionFeeModel {
-    fn default() -> Self {
-        Self::new(None, None).unwrap()
+    /// Adds or replaces an exact instrument override.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any override rate is negative.
+    pub fn set_override(
+        &mut self,
+        instrument_id: InstrumentId,
+        rates: MakerTakerFeeRates,
+    ) -> anyhow::Result<()> {
+        check_fee_rate(rates.maker, "maker_rate")?;
+        check_fee_rate(rates.taker, "taker_rate")?;
+        self.schedule.set_override(instrument_id, rates);
+        Ok(())
+    }
+
+    /// Returns the owned fee schedule.
+    #[must_use]
+    pub fn schedule(&self) -> &MakerTakerFeeSchedule {
+        &self.schedule
     }
 }
 
@@ -570,7 +675,15 @@ impl FeeModel for TieredNotionalOptionFeeModel {
         instrument: &InstrumentAny,
     ) -> anyhow::Result<Money> {
         check_option_instrument(instrument, "TieredNotionalOptionFeeModel")?;
-        let rate = option_fee_rate(order, instrument, self.maker_rate, self.taker_rate)?;
+        let liquidity_side = order
+            .liquidity_side()
+            .ok_or_else(|| anyhow::anyhow!("Liquidity side not set"))?;
+        if liquidity_side == LiquiditySide::NoLiquiditySide {
+            anyhow::bail!("Liquidity side not set");
+        }
+
+        let rate = self.schedule.rate_for(instrument.id(), liquidity_side)?;
+        check_fee_rate(rate, "fee_rate")?;
         let notional =
             instrument.try_calculate_notional_value(fill_quantity, fill_px, Some(false))?;
         let total = mul_checked(notional.as_decimal(), rate)?;
@@ -578,23 +691,8 @@ impl FeeModel for TieredNotionalOptionFeeModel {
     }
 }
 
-fn option_fee_rate(
-    order: &OrderAny,
-    instrument: &InstrumentAny,
-    maker_rate: Option<Decimal>,
-    taker_rate: Option<Decimal>,
-) -> anyhow::Result<Decimal> {
-    let rate = match order.liquidity_side() {
-        Some(LiquiditySide::Maker) => maker_rate.unwrap_or_else(|| instrument.maker_fee()),
-        Some(LiquiditySide::Taker) => taker_rate.unwrap_or_else(|| instrument.taker_fee()),
-        Some(LiquiditySide::NoLiquiditySide) | None => anyhow::bail!("Liquidity side not set"),
-    };
-    check_fee_rate(Some(rate), "fee_rate")?;
-    Ok(rate)
-}
-
-fn check_fee_rate(rate: Option<Decimal>, name: &str) -> anyhow::Result<()> {
-    if rate.is_some_and(|rate| rate < Decimal::ZERO) {
+fn check_fee_rate(rate: Decimal, name: &str) -> anyhow::Result<()> {
+    if rate < Decimal::ZERO {
         anyhow::bail!("`{name}` must be greater than or equal to zero");
     }
     Ok(())
@@ -624,6 +722,7 @@ mod tests {
 
     use nautilus_model::{
         enums::{LiquiditySide, OrderSide, OrderType},
+        fees::MakerTakerFeeRates,
         identifiers::InstrumentId,
         instruments::{
             BinaryOption, CryptoOption, Instrument, InstrumentAny, OptionContract,
@@ -637,7 +736,10 @@ mod tests {
             builder::OrderTestBuilder,
             stubs::{TestOrderEventStubs, TestOrderStubs},
         },
-        types::{Currency, Money, Price, Quantity},
+        types::{
+            Currency, ERROR_PRICE, Money, Price, Quantity,
+            price::{PRICE_ERROR, PRICE_UNDEF},
+        },
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -726,9 +828,9 @@ mod tests {
 
     #[rstest]
     fn test_maker_taker_fee_model_maker_commission() {
-        let fee_model = MakerTakerFeeModel;
+        let fee_model = MakerTakerFeeModel::new(dec!(0.00002), dec!(0.00002));
         let aud_usd = InstrumentAny::CurrencyPair(audusd_sim());
-        let maker_fee = aud_usd.maker_fee();
+        let maker_fee = dec!(0.00002);
         let price = Price::from("1.0");
         let limit_order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(aud_usd.id())
@@ -745,8 +847,65 @@ mod tests {
     }
 
     #[rstest]
+    fn test_maker_taker_fee_model_same_instrument_two_schedules() {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let schedule_a = MakerTakerFeeModel::new(dec!(0.0001), dec!(0.0002));
+        let schedule_b = MakerTakerFeeModel::new(dec!(0.0003), dec!(0.0004));
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(100_000))
+            .build();
+        let fill = TestOrderStubs::make_filled_order(&order, &instrument, LiquiditySide::Taker);
+
+        let commission_a = schedule_a
+            .get_commission(
+                &fill,
+                Quantity::from(100_000),
+                Price::from("1.0"),
+                &instrument,
+            )
+            .unwrap();
+        let commission_b = schedule_b
+            .get_commission(
+                &fill,
+                Quantity::from(100_000),
+                Price::from("1.0"),
+                &instrument,
+            )
+            .unwrap();
+
+        assert_eq!(commission_a, Money::from("20 USD"));
+        assert_eq!(commission_b, Money::from("40 USD"));
+    }
+
+    #[rstest]
+    fn test_maker_taker_fee_model_negative_maker_rate_is_rebate() {
+        let fee_model = MakerTakerFeeModel::new(dec!(-0.00025), dec!(0.00075));
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Sell)
+            .price(Price::from("1.0"))
+            .quantity(Quantity::from(100_000))
+            .build();
+        let fill = TestOrderStubs::make_filled_order(&order, &instrument, LiquiditySide::Maker);
+
+        let commission = fee_model
+            .get_commission(
+                &fill,
+                Quantity::from(100_000),
+                Price::from("1.0"),
+                &instrument,
+            )
+            .unwrap();
+
+        assert_eq!(commission, Money::from("-25 USD"));
+    }
+
+    #[rstest]
     fn test_maker_taker_fee_model_uses_decimal_rounding() {
-        let fee_model = MakerTakerFeeModel;
+        let fee_model = MakerTakerFeeModel::new(dec!(0.00002), dec!(0.00002));
         let aud_usd = InstrumentAny::CurrencyPair(audusd_sim());
         let price = Price::from("1.0");
         let quantity = Quantity::from("117250");
@@ -792,10 +951,8 @@ mod tests {
 
     #[rstest]
     fn test_maker_taker_fee_model_decimal_overflow_returns_error() {
-        let fee_model = MakerTakerFeeModel;
-        let mut instrument = audusd_sim();
-        instrument.maker_fee = Decimal::MAX;
-        let instrument = InstrumentAny::CurrencyPair(instrument);
+        let fee_model = MakerTakerFeeModel::new(Decimal::MAX, dec!(0.00002));
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument.id())
             .side(OrderSide::Sell)
@@ -815,9 +972,9 @@ mod tests {
 
     #[rstest]
     fn test_maker_taker_fee_model_taker_commission() {
-        let fee_model = MakerTakerFeeModel;
+        let fee_model = MakerTakerFeeModel::new(dec!(0.00002), dec!(0.00002));
         let aud_usd = InstrumentAny::CurrencyPair(audusd_sim());
-        let taker_fee = aud_usd.taker_fee();
+        let taker_fee = dec!(0.00002);
         let price = Price::from("1.0");
         let limit_order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(aud_usd.id())
@@ -1040,7 +1197,11 @@ mod tests {
     #[rstest]
     fn test_per_contract_fee_model_negative_commission_fails() {
         let result = PerContractFeeModel::new(Money::new(-1.0, Currency::USD()));
-        assert!(result.is_err());
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Commission must be greater than or equal to zero"
+        );
     }
 
     #[rstest]
@@ -1048,15 +1209,18 @@ mod tests {
     #[case::sports_p50("0.03", "0.500", "0.00750")]
     #[case::sports_p30("0.03", "0.300", "0.00630")]
     fn test_probability_price_fee_model_taker_commission(
-        mut binary_option: BinaryOption,
+        binary_option: BinaryOption,
         #[case] taker_fee: &str,
         #[case] price: &str,
         #[case] expected: &str,
     ) {
-        binary_option.taker_fee = Decimal::from_str_exact(taker_fee).unwrap();
         let instrument = InstrumentAny::BinaryOption(binary_option);
         let fill = binary_option_fill_order(&instrument, LiquiditySide::Taker, price);
-        let fee_model = ProbabilityPriceFeeModel;
+
+        let fee_model = ProbabilityPriceFeeModel::new(
+            Decimal::ZERO,
+            Decimal::from_str_exact(taker_fee).unwrap(),
+        );
 
         let commission = fee_model
             .get_commission(
@@ -1075,13 +1239,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_probability_price_fee_model_maker_commission_uses_instrument_rate(
-        mut binary_option: BinaryOption,
+    fn test_probability_price_fee_model_maker_commission_uses_explicit_rate(
+        binary_option: BinaryOption,
     ) {
-        binary_option.maker_fee = dec!(0.01);
         let instrument = InstrumentAny::BinaryOption(binary_option);
         let fill = binary_option_fill_order(&instrument, LiquiditySide::Maker, "0.500");
-        let fee_model = FeeModelAny::ProbabilityPrice(ProbabilityPriceFeeModel);
+        let fee_model =
+            FeeModelAny::ProbabilityPrice(ProbabilityPriceFeeModel::new(dec!(0.01), dec!(0.02)));
 
         let commission = fee_model
             .get_commission(
@@ -1096,13 +1260,43 @@ mod tests {
     }
 
     #[rstest]
+    fn test_probability_price_fee_model_uses_instrument_override(binary_option: BinaryOption) {
+        let instrument = InstrumentAny::BinaryOption(binary_option);
+        let fill = binary_option_fill_order(&instrument, LiquiditySide::Taker, "0.500");
+        let mut fee_model = ProbabilityPriceFeeModel::new(dec!(0.01), dec!(0.02));
+        let default_commission = fee_model
+            .get_commission(
+                &fill,
+                Quantity::from("1.00"),
+                Price::from("0.500"),
+                &instrument,
+            )
+            .unwrap();
+        fee_model.set_override(
+            instrument.id(),
+            MakerTakerFeeRates::new(dec!(0.03), dec!(0.04)),
+        );
+
+        let override_commission = fee_model
+            .get_commission(
+                &fill,
+                Quantity::from("1.00"),
+                Price::from("0.500"),
+                &instrument,
+            )
+            .unwrap();
+
+        assert_eq!(default_commission, Money::from("0.005 USDC"));
+        assert_eq!(override_commission, Money::from("0.010 USDC"));
+    }
+
+    #[rstest]
     fn test_probability_price_fee_model_decimal_overflow_returns_error(
-        mut binary_option: BinaryOption,
+        binary_option: BinaryOption,
     ) {
-        binary_option.maker_fee = Decimal::MAX;
         let instrument = InstrumentAny::BinaryOption(binary_option);
         let fill = binary_option_fill_order(&instrument, LiquiditySide::Maker, "0.500");
-        let fee_model = ProbabilityPriceFeeModel;
+        let fee_model = ProbabilityPriceFeeModel::new(Decimal::MAX, dec!(0.02));
 
         let result = fee_model.get_commission(
             &fill,
@@ -1200,7 +1394,7 @@ mod tests {
     fn test_probability_price_fee_model_rejects_non_binary_instrument() {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         let fill = binary_option_fill_order(&instrument, LiquiditySide::Taker, "0.500");
-        let fee_model = ProbabilityPriceFeeModel;
+        let fee_model = ProbabilityPriceFeeModel::new(dec!(0.01), dec!(0.02));
 
         let result = fee_model.get_commission(
             &fill,
@@ -1209,21 +1403,27 @@ mod tests {
             &instrument,
         );
 
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "ProbabilityPriceFeeModel requires a binary option instrument"
+        );
     }
 
     #[rstest]
+    #[case::negative("-0.001")]
+    #[case::above_one("1.5")]
     fn test_probability_price_fee_model_rejects_fill_price_out_of_range(
         binary_option: BinaryOption,
+        #[case] price: &str,
     ) {
         let instrument = InstrumentAny::BinaryOption(binary_option);
         let fill = binary_option_fill_order(&instrument, LiquiditySide::Taker, "0.500");
-        let fee_model = ProbabilityPriceFeeModel;
+        let fee_model = ProbabilityPriceFeeModel::new(dec!(0.01), dec!(0.02));
 
         let result = fee_model.get_commission(
             &fill,
             Quantity::from("1.00"),
-            Price::from("1.5"),
+            Price::from(price),
             &instrument,
         );
 
@@ -1234,12 +1434,35 @@ mod tests {
     }
 
     #[rstest]
-    #[case::maker(Some(dec!(-0.0001)), Some(dec!(0.0003)), None, "maker_rate")]
-    #[case::taker(Some(dec!(0.0001)), Some(dec!(-0.0003)), None, "taker_rate")]
-    #[case::cap(Some(dec!(0.0001)), Some(dec!(0.0003)), Some(dec!(-0.125)), "cap_rate")]
+    #[case::zero("0.000")]
+    #[case::one("1.000")]
+    fn test_probability_price_fee_model_boundary_prices_have_zero_commission(
+        binary_option: BinaryOption,
+        #[case] price: &str,
+    ) {
+        let instrument = InstrumentAny::BinaryOption(binary_option);
+        let fill = binary_option_fill_order(&instrument, LiquiditySide::Taker, price);
+        let fee_model = ProbabilityPriceFeeModel::new(dec!(0.01), dec!(0.02));
+
+        let commission = fee_model
+            .get_commission(
+                &fill,
+                Quantity::from("1.00"),
+                Price::from(price),
+                &instrument,
+            )
+            .unwrap();
+
+        assert_eq!(commission, Money::zero(Currency::USDC()));
+    }
+
+    #[rstest]
+    #[case::maker(dec!(-0.0001), dec!(0.0003), None, "maker_rate")]
+    #[case::taker(dec!(0.0001), dec!(-0.0003), None, "taker_rate")]
+    #[case::cap(dec!(0.0001), dec!(0.0003), Some(dec!(-0.125)), "cap_rate")]
     fn test_capped_option_fee_model_negative_rate_fails(
-        #[case] maker_rate: Option<Decimal>,
-        #[case] taker_rate: Option<Decimal>,
+        #[case] maker_rate: Decimal,
+        #[case] taker_rate: Decimal,
         #[case] cap_rate: Option<Decimal>,
         #[case] expected_field: &str,
     ) {
@@ -1252,14 +1475,18 @@ mod tests {
     }
 
     #[rstest]
-    fn test_capped_option_fee_model_maker_commission_rate_bound(
+    #[case::capped(FeeModelAny::CappedOption(
+        CappedOptionFeeModel::new(Decimal::ZERO, Decimal::ZERO, Some(Decimal::ZERO)).unwrap(),
+    ))]
+    #[case::tiered(FeeModelAny::TieredNotionalOption(
+        TieredNotionalOptionFeeModel::new(Decimal::ZERO, Decimal::ZERO).unwrap(),
+    ))]
+    fn test_option_fee_models_allow_zero_rates(
         crypto_option_btc_deribit: CryptoOption,
+        #[case] fee_model: FeeModelAny,
     ) {
         let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
-        let fill = option_fill_order(&instrument, LiquiditySide::Maker);
-        let fee_model = FeeModelAny::CappedOption(
-            CappedOptionFeeModel::new(Some(dec!(0.0001)), Some(dec!(0.0003)), None).unwrap(),
-        );
+        let fill = option_fill_order(&instrument, LiquiditySide::Taker);
 
         let commission = fee_model
             .get_commission_with_context(
@@ -1271,8 +1498,95 @@ mod tests {
             )
             .unwrap();
 
+        assert_eq!(commission, Money::zero(Currency::USD()));
+    }
+
+    #[rstest]
+    #[case::positive(Price::from("50000.00"), dec!(10.00))]
+    #[case::zero(Price::zero(2), dec!(0))]
+    fn test_capped_option_fee_model_maker_commission_rate_bound(
+        crypto_option_btc_deribit: CryptoOption,
+        #[case] underlying_price: Price,
+        #[case] expected: Decimal,
+    ) {
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let fill = option_fill_order(&instrument, LiquiditySide::Maker);
+        let fee_model = FeeModelAny::CappedOption(
+            CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap(),
+        );
+
+        let commission = fee_model
+            .get_commission_with_context(
+                &fill,
+                Quantity::from("2.0"),
+                Price::from("100.00"),
+                &instrument,
+                Some(underlying_price),
+            )
+            .unwrap();
+
         assert_eq!(commission.currency, Currency::USD());
-        assert_eq!(commission.as_decimal(), dec!(10.00));
+        assert_eq!(commission.as_decimal(), expected);
+    }
+
+    #[rstest]
+    fn test_capped_option_fee_model_uses_instrument_override(
+        crypto_option_btc_deribit: CryptoOption,
+    ) {
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let fill = option_fill_order(&instrument, LiquiditySide::Maker);
+        let mut fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
+        let default_commission = fee_model
+            .get_commission_with_context(
+                &fill,
+                Quantity::from("2.0"),
+                Price::from("100.00"),
+                &instrument,
+                Some(Price::from("50000.00")),
+            )
+            .unwrap();
+        fee_model
+            .set_override(
+                instrument.id(),
+                MakerTakerFeeRates::new(dec!(0.0002), dec!(0.0004)),
+            )
+            .unwrap();
+
+        let override_commission = fee_model
+            .get_commission_with_context(
+                &fill,
+                Quantity::from("2.0"),
+                Price::from("100.00"),
+                &instrument,
+                Some(Price::from("50000.00")),
+            )
+            .unwrap();
+
+        assert_eq!(default_commission, Money::from("10 USD"));
+        assert_eq!(override_commission, Money::from("20 USD"));
+    }
+
+    #[rstest]
+    #[case::maker(dec!(-0.0002), dec!(0.0004), "maker_rate")]
+    #[case::taker(dec!(0.0002), dec!(-0.0004), "taker_rate")]
+    fn test_capped_option_fee_model_rejects_negative_override(
+        crypto_option_btc_deribit: CryptoOption,
+        #[case] maker_rate: Decimal,
+        #[case] taker_rate: Decimal,
+        #[case] expected_field: &str,
+    ) {
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let mut fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
+
+        let result = fee_model.set_override(
+            instrument.id(),
+            MakerTakerFeeRates::new(maker_rate, taker_rate),
+        );
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("`{expected_field}` must be greater than or equal to zero")
+        );
     }
 
     #[rstest]
@@ -1281,7 +1595,7 @@ mod tests {
     ) {
         let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
         let fill = option_fill_order(&instrument, LiquiditySide::Maker);
-        let fee_model = CappedOptionFeeModel::new(Some(Decimal::MAX), None, None).unwrap();
+        let fee_model = CappedOptionFeeModel::new(Decimal::MAX, dec!(0.0003), None).unwrap();
 
         let result = fee_model.get_commission_with_context(
             &fill,
@@ -1303,8 +1617,7 @@ mod tests {
     ) {
         let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
         let fill = option_fill_order(&instrument, LiquiditySide::Taker);
-        let fee_model =
-            CappedOptionFeeModel::new(Some(dec!(0.0001)), Some(dec!(0.0003)), None).unwrap();
+        let fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
 
         let commission = fee_model
             .get_commission_with_context(
@@ -1327,8 +1640,7 @@ mod tests {
         option_contract_appl.multiplier = Quantity::from(100);
         let instrument = InstrumentAny::OptionContract(option_contract_appl);
         let fill = option_fill_order(&instrument, LiquiditySide::Maker);
-        let fee_model =
-            CappedOptionFeeModel::new(Some(dec!(0.0001)), Some(dec!(0.0003)), None).unwrap();
+        let fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
 
         let commission = fee_model
             .get_commission_with_context(
@@ -1351,8 +1663,7 @@ mod tests {
         crypto_option_btc_deribit.is_inverse = true;
         let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
         let fill = option_fill_order(&instrument, LiquiditySide::Taker);
-        let fee_model =
-            CappedOptionFeeModel::new(Some(dec!(0.0001)), Some(dec!(0.0003)), None).unwrap();
+        let fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
 
         let commission = fee_model
             .get_commission(
@@ -1368,28 +1679,42 @@ mod tests {
     }
 
     #[rstest]
-    fn test_capped_option_fee_model_requires_underlying_price(
+    #[case::missing(None, "Underlying price is required")]
+    #[case::negative(Some(Price::from("-20.00")), "Underlying price must be non-negative")]
+    #[case::undefined(
+        Some(Price::from_raw(PRICE_UNDEF, 0)),
+        "Underlying price must be defined"
+    )]
+    #[case::raw_error(
+        Some(Price::from_raw(PRICE_ERROR, 0)),
+        "Underlying price must be defined"
+    )]
+    #[case::error_price(Some(ERROR_PRICE), "Underlying price must be defined")]
+    fn test_capped_option_fee_model_rejects_invalid_underlying_price(
         crypto_option_btc_deribit: CryptoOption,
+        #[case] underlying_px: Option<Price>,
+        #[case] error: &str,
     ) {
         let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
         let fill = option_fill_order(&instrument, LiquiditySide::Taker);
-        let fee_model = CappedOptionFeeModel::default();
+        let fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
 
-        let result = fee_model.get_commission(
+        let result = fee_model.get_commission_with_context(
             &fill,
             Quantity::from("1.0"),
             Price::from("10.00"),
             &instrument,
+            underlying_px,
         );
 
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().to_string(), error);
     }
 
     #[rstest]
     fn test_capped_option_fee_model_rejects_non_option_instrument() {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         let fill = option_fill_order(&instrument, LiquiditySide::Taker);
-        let fee_model = CappedOptionFeeModel::default();
+        let fee_model = CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap();
 
         let result = fee_model.get_commission_with_context(
             &fill,
@@ -1399,7 +1724,10 @@ mod tests {
             Some(Price::from("50000.00")),
         );
 
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "CappedOptionFeeModel requires an option instrument"
+        );
     }
 
     #[rstest]
@@ -1413,7 +1741,7 @@ mod tests {
         let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
         let fill = option_fill_order(&instrument, liquidity_side);
         let fee_model = FeeModelAny::TieredNotionalOption(
-            TieredNotionalOptionFeeModel::new(Some(dec!(0.0002)), Some(dec!(0.0005))).unwrap(),
+            TieredNotionalOptionFeeModel::new(dec!(0.0002), dec!(0.0005)).unwrap(),
         );
 
         let commission = fee_model
@@ -1430,12 +1758,47 @@ mod tests {
     }
 
     #[rstest]
+    fn test_tiered_notional_option_fee_model_uses_instrument_override(
+        crypto_option_btc_deribit: CryptoOption,
+    ) {
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let fill = option_fill_order(&instrument, LiquiditySide::Maker);
+        let mut fee_model = TieredNotionalOptionFeeModel::new(dec!(0.0002), dec!(0.0005)).unwrap();
+        let default_commission = fee_model
+            .get_commission(
+                &fill,
+                Quantity::from("2.0"),
+                Price::from("100.00"),
+                &instrument,
+            )
+            .unwrap();
+        fee_model
+            .set_override(
+                instrument.id(),
+                MakerTakerFeeRates::new(dec!(0.0004), dec!(0.0010)),
+            )
+            .unwrap();
+
+        let override_commission = fee_model
+            .get_commission(
+                &fill,
+                Quantity::from("2.0"),
+                Price::from("100.00"),
+                &instrument,
+            )
+            .unwrap();
+
+        assert_eq!(default_commission, Money::from("0.04 USD"));
+        assert_eq!(override_commission, Money::from("0.08 USD"));
+    }
+
+    #[rstest]
     fn test_tiered_notional_option_fee_model_decimal_overflow_returns_error(
         crypto_option_btc_deribit: CryptoOption,
     ) {
         let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
         let fill = option_fill_order(&instrument, LiquiditySide::Maker);
-        let fee_model = TieredNotionalOptionFeeModel::new(Some(Decimal::MAX), None).unwrap();
+        let fee_model = TieredNotionalOptionFeeModel::new(Decimal::MAX, dec!(0.0005)).unwrap();
 
         let result = fee_model.get_commission(
             &fill,
@@ -1457,8 +1820,7 @@ mod tests {
         crypto_option_btc_deribit.is_inverse = true;
         let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
         let fill = option_fill_order(&instrument, LiquiditySide::Taker);
-        let fee_model =
-            TieredNotionalOptionFeeModel::new(Some(dec!(0.0002)), Some(dec!(0.0005))).unwrap();
+        let fee_model = TieredNotionalOptionFeeModel::new(dec!(0.0002), dec!(0.0005)).unwrap();
 
         let commission = fee_model
             .get_commission(
@@ -1470,14 +1832,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(commission.currency, Currency::BTC());
-        assert_eq!(commission.as_decimal(), dec!(0.10));
+        assert_eq!(commission.as_decimal(), dec!(0.00001));
     }
 
     #[rstest]
     fn test_tiered_notional_option_fee_model_rejects_non_option_instrument() {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         let fill = option_fill_order(&instrument, LiquiditySide::Taker);
-        let fee_model = TieredNotionalOptionFeeModel::default();
+        let fee_model = TieredNotionalOptionFeeModel::new(dec!(0.0002), dec!(0.0005)).unwrap();
 
         let result = fee_model.get_commission(
             &fill,
@@ -1486,18 +1848,44 @@ mod tests {
             &instrument,
         );
 
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "TieredNotionalOptionFeeModel requires an option instrument"
+        );
     }
 
     #[rstest]
-    #[case::maker(Some(dec!(-0.0002)), Some(dec!(0.0005)), "maker_rate")]
-    #[case::taker(Some(dec!(0.0002)), Some(dec!(-0.0005)), "taker_rate")]
+    #[case::maker(dec!(-0.0002), dec!(0.0005), "maker_rate")]
+    #[case::taker(dec!(0.0002), dec!(-0.0005), "taker_rate")]
     fn test_tiered_notional_option_fee_model_negative_rate_fails(
-        #[case] maker_rate: Option<Decimal>,
-        #[case] taker_rate: Option<Decimal>,
+        #[case] maker_rate: Decimal,
+        #[case] taker_rate: Decimal,
         #[case] expected_field: &str,
     ) {
         let result = TieredNotionalOptionFeeModel::new(maker_rate, taker_rate);
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("`{expected_field}` must be greater than or equal to zero")
+        );
+    }
+
+    #[rstest]
+    #[case::maker(dec!(-0.0004), dec!(0.0010), "maker_rate")]
+    #[case::taker(dec!(0.0004), dec!(-0.0010), "taker_rate")]
+    fn test_tiered_notional_option_fee_model_rejects_negative_override(
+        crypto_option_btc_deribit: CryptoOption,
+        #[case] maker_rate: Decimal,
+        #[case] taker_rate: Decimal,
+        #[case] expected_field: &str,
+    ) {
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let mut fee_model = TieredNotionalOptionFeeModel::new(dec!(0.0002), dec!(0.0005)).unwrap();
+
+        let result = fee_model.set_override(
+            instrument.id(),
+            MakerTakerFeeRates::new(maker_rate, taker_rate),
+        );
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -1516,7 +1904,7 @@ mod tests {
             .price(Price::from("100.00"))
             .quantity(Quantity::from("2.0"))
             .build();
-        let fee_model = TieredNotionalOptionFeeModel::default();
+        let fee_model = TieredNotionalOptionFeeModel::new(dec!(0.0002), dec!(0.0005)).unwrap();
 
         let result = fee_model.get_commission(
             &order,
@@ -1525,7 +1913,7 @@ mod tests {
             &instrument,
         );
 
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().to_string(), "Liquidity side not set");
     }
 
     fn option_fill_order(instrument: &InstrumentAny, liquidity_side: LiquiditySide) -> OrderAny {

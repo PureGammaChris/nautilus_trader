@@ -27,7 +27,7 @@ use std::{
 
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
-use nautilus_core::{serialization::deserialize_decimal, string::secret::SecretString};
+use nautilus_core::{serialization::deserialize_decimal_token, string::secret::SecretString};
 use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,7 @@ use crate::{
         enums::{
             DeriveInstrumentType, DeriveOrderbookDepth, DeriveOrderbookGroup, DeriveTickerInterval,
         },
-        parse::{format_instrument_id, salvage_elements},
+        parse::{format_instrument_id, salvage_rows},
     },
     http::models::{
         DeriveAggregateTradingStats, DeriveOptionPricing, DeriveOrder, DerivePublicTrade,
@@ -55,11 +55,11 @@ pub(crate) const DEFAULT_TICKER_INTERVAL: &str = "1000";
 /// Params payload for `public/login`.
 ///
 /// The wallet/timestamp/signature triple comes from
-/// [`crate::signing::auth::build_ws_login`]; the venue verifies the signature
-/// recovers `wallet` over the millisecond timestamp string.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+/// [`crate::signing::auth::build_ws_login`]; the signature recovers the owner
+/// or a registered, unexpired session key for `wallet` over the millisecond timestamp string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 pub struct WsLoginParams {
-    /// Derive Chain smart-contract wallet address (`0x`-prefixed hex).
+    /// Owner's EOA or multisig address (`0x`-prefixed hex).
     pub wallet: String,
     /// Millisecond UNIX timestamp string (matches the bytes that were signed).
     pub timestamp: String,
@@ -68,21 +68,30 @@ pub struct WsLoginParams {
 }
 
 /// Params payload for `subscribe`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsSubscribeParams {
     /// Channel topics to subscribe to (e.g. `ticker_slim.ETH-PERP.1000`).
     pub channels: Vec<DeriveWsChannel>,
 }
 
 /// Params payload for `unsubscribe`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsUnsubscribeParams {
     /// Channel topics to drop.
     pub channels: Vec<DeriveWsChannel>,
 }
 
+/// Params for the persisted, wallet-wide `private/set_cancel_on_disconnect` setting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsSetCancelOnDisconnectParams {
+    /// Owner EOA or multisig address of the authenticated session.
+    pub wallet: String,
+    /// Whether the venue enables cancel-on-disconnect for the wallet.
+    pub enabled: bool,
+}
+
 /// Derive WebSocket subscription channel topic.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DeriveWsChannel {
     /// Public compact ticker channel.
     TickerSlim {
@@ -132,9 +141,11 @@ impl DeriveWsChannel {
     pub fn ticker_slim(instrument_name: impl AsRef<str>, interval: impl AsRef<str>) -> Self {
         let instrument_name = instrument_name.as_ref();
         let interval = interval.as_ref();
+
         let Ok(interval) = DeriveTickerInterval::from_str(interval) else {
             return Self::Raw(ticker_channel(instrument_name, interval));
         };
+
         Self::TickerSlim {
             instrument_name: Ustr::from(instrument_name),
             interval,
@@ -151,12 +162,15 @@ impl DeriveWsChannel {
         let instrument_name = instrument_name.as_ref();
         let group = group.as_ref();
         let depth = depth.as_ref();
+
         let Ok(group) = DeriveOrderbookGroup::from_str(group) else {
             return Self::Raw(orderbook_channel(instrument_name, group, depth));
         };
+
         let Ok(depth) = DeriveOrderbookDepth::from_str(depth) else {
             return Self::Raw(orderbook_channel(instrument_name, group.as_ref(), depth));
         };
+
         Self::Orderbook {
             instrument_name: Ustr::from(instrument_name),
             group,
@@ -169,9 +183,11 @@ impl DeriveWsChannel {
     pub fn trades(instrument_type: impl AsRef<str>, currency: impl AsRef<str>) -> Self {
         let instrument_type = instrument_type.as_ref();
         let currency = currency.as_ref();
+
         let Ok(instrument_type) = DeriveInstrumentType::from_str(instrument_type) else {
             return Self::Raw(trades_channel(instrument_type, currency));
         };
+
         Self::Trades {
             instrument_type,
             currency: Ustr::from(currency),
@@ -200,7 +216,6 @@ impl DeriveWsChannel {
     #[must_use]
     pub fn from_topic(topic: impl Into<String>) -> Self {
         let topic = topic.into();
-
         if let Some(rest) = topic.strip_prefix("ticker_slim.")
             && let Some((instrument_name, interval)) = rest.rsplit_once('.')
             && !instrument_name.is_empty()
@@ -303,7 +318,7 @@ impl From<&str> for DeriveWsChannel {
 }
 
 /// Method-specific params accepted by the WebSocket JSON-RPC request path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WsRequestParams {
     /// Params for `public/login`.
@@ -332,53 +347,52 @@ impl From<WsUnsubscribeParams> for WsRequestParams {
     }
 }
 
-/// Result payload returned by `public/login`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-pub enum WsLoginResult {
-    /// Mock and gateway acknowledgement shape.
-    Success {
-        /// Whether the venue accepted the login.
-        #[serde(default)]
-        success: bool,
-    },
-    /// Venue acknowledgement listing the authorized subaccount IDs.
-    AuthorizedSubaccounts(Vec<u64>),
-}
+/// Authorized subaccount IDs returned by `public/login`.
+pub type WsLoginResult = Vec<u64>;
 
-impl Default for WsLoginResult {
-    fn default() -> Self {
-        Self::Success { success: false }
+#[derive(Debug)]
+pub(super) struct WsSetCancelOnDisconnectResult;
+
+impl<'de> Deserialize<'de> for WsSetCancelOnDisconnectResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        if value != "ok" {
+            return Err(serde::de::Error::custom(
+                "expected cancel-on-disconnect result \"ok\"",
+            ));
+        }
+
+        Ok(Self)
     }
 }
 
 /// Result payload returned by `subscribe`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct WsSubscribeResult {
     /// Current subscriptions reported by the venue.
-    #[serde(default, alias = "current_subscriptions")]
+    #[serde(rename = "current_subscriptions")]
     pub channels: Vec<DeriveWsChannel>,
     /// Per-channel subscription status reported by the venue.
-    #[serde(default)]
     pub status: HashMap<DeriveWsChannel, Ustr>,
 }
 
 /// Result payload returned by `unsubscribe`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct WsUnsubscribeResult {
-    /// Whether the venue accepted the unsubscribe request.
-    #[serde(default)]
-    pub success: bool,
-    /// Channels removed by the venue, when it echoes them.
-    #[serde(default)]
-    pub channels: Vec<DeriveWsChannel>,
+    /// Channels that remain subscribed after the operation.
+    pub remaining_subscriptions: Vec<DeriveWsChannel>,
+    /// Per-channel unsubscribe status reported by the venue.
+    pub status: HashMap<DeriveWsChannel, Ustr>,
 }
 
 /// Inbound notification frame pushed by the venue on a subscribed channel.
 ///
 /// The venue tags the frame with `method = "subscription"` and inlines the
 /// channel-specific payload under `params.data`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsSubscriptionFrame {
     /// Routing key (`method` on the wire). Always `"subscription"`.
     #[serde(default)]
@@ -393,7 +407,7 @@ pub struct WsSubscriptionFrame {
 /// than a decoded [`Value`]; each channel parser decodes those bytes straight
 /// into its typed struct, so the inbound path never materializes the payload
 /// into an intermediate `Value` tree.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsSubscriptionPayload {
     /// Channel that produced the update (e.g. `"ticker_slim.ETH-PERP.1000"`).
     pub channel: Ustr,
@@ -404,13 +418,13 @@ pub struct WsSubscriptionPayload {
 /// Price level in a Derive order book snapshot.
 ///
 /// The venue sends levels as `[price, amount]` tuples with decimal strings.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct DeriveOrderbookLevel(
     /// Price level.
-    #[serde(deserialize_with = "deserialize_decimal")]
+    #[serde(deserialize_with = "deserialize_decimal_token")]
     pub Decimal,
     /// Aggregated amount at the price level.
-    #[serde(deserialize_with = "deserialize_decimal")]
+    #[serde(deserialize_with = "deserialize_decimal_token")]
     pub Decimal,
 );
 
@@ -429,7 +443,7 @@ impl DeriveOrderbookLevel {
 }
 
 /// Order book snapshot pushed on `orderbook.{instrument_name}.{group}.{depth}`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct DeriveOrderbookData {
     /// Instrument name on the Derive venue.
     pub instrument_name: Ustr,
@@ -443,14 +457,17 @@ pub struct DeriveOrderbookData {
 
 impl DeriveOrderbookData {
     /// Returns the Nautilus instrument ID for this Derive symbol.
-    #[must_use]
-    pub fn instrument_id(&self) -> InstrumentId {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the venue symbol is empty or contains only whitespace.
+    pub fn instrument_id(&self) -> anyhow::Result<InstrumentId> {
         format_instrument_id(self.instrument_name)
     }
 }
 
 /// Channel-tagged order book update.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeriveOrderbookMsg {
     /// Channel that produced the update.
     pub channel: Ustr,
@@ -459,7 +476,7 @@ pub struct DeriveOrderbookMsg {
 }
 
 /// Channel-tagged public trades update.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveTradesMsg {
     /// Channel that produced the update.
     pub channel: Ustr,
@@ -468,7 +485,7 @@ pub struct DeriveTradesMsg {
 }
 
 /// Private `{subaccount_id}.orders` subscription payload.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveOrdersSubscriptionData {
     /// Orders carried by the update.
     pub orders: Vec<DeriveOrder>,
@@ -486,7 +503,7 @@ impl<'de> Deserialize<'de> for DeriveOrdersSubscriptionData {
 }
 
 /// Private `{subaccount_id}.trades` subscription payload.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveTradesSubscriptionData {
     /// Trades carried by the update.
     pub trades: Vec<DeriveTrade>,
@@ -510,17 +527,19 @@ where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    match Value::deserialize(deserializer)? {
-        Value::Array(values) => Ok(salvage_elements(values)),
-        value => Ok(vec![
-            serde_json::from_value::<T>(value).map_err(serde::de::Error::custom)?,
-        ]),
+    let raw = Box::<RawValue>::deserialize(deserializer)?;
+    if raw.get().starts_with('[') {
+        let rows = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        Ok(salvage_rows(rows))
+    } else {
+        serde_json::from_str(raw.get())
+            .map(|row| vec![row])
+            .map_err(serde::de::Error::custom)
     }
 }
 
 /// Ticker payload shape pushed by the Derive ticker channels.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug)]
 pub enum DeriveTickerData {
     /// Full ticker shape with a feed timestamp and nested ticker snapshot.
     Envelope {
@@ -538,6 +557,34 @@ pub enum DeriveTickerData {
     },
     /// Legacy shape where `params.data` is the ticker object itself.
     Ticker(DeriveTicker),
+}
+
+impl<'de> Deserialize<'de> for DeriveTickerData {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Envelope<T> {
+            timestamp: i64,
+            instrument_ticker: T,
+        }
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        if let Ok(envelope) = serde_json::from_str::<Envelope<DeriveTicker>>(raw.get()) {
+            return Ok(Self::Envelope {
+                timestamp: envelope.timestamp,
+                instrument_ticker: envelope.instrument_ticker,
+            });
+        }
+
+        if let Ok(envelope) = serde_json::from_str::<Envelope<DeriveTickerSnapshot>>(raw.get()) {
+            return Ok(Self::SlimEnvelope {
+                timestamp: envelope.timestamp,
+                instrument_ticker: envelope.instrument_ticker,
+            });
+        }
+
+        serde_json::from_str(raw.get())
+            .map(Self::Ticker)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl DeriveTickerData {
@@ -698,8 +745,7 @@ impl DeriveTickerData {
     ///
     /// # Errors
     ///
-    /// Returns an error when a compact ticker is received on an invalid
-    /// channel.
+    /// Returns an error if a compact ticker is received on an invalid channel.
     pub fn apply_channel_context(&mut self, channel: &str) -> Result<(), String> {
         let Self::SlimEnvelope {
             instrument_ticker, ..
@@ -719,14 +765,17 @@ impl DeriveTickerData {
     }
 
     /// Returns the Nautilus instrument ID for this Derive symbol.
-    #[must_use]
-    pub fn instrument_id(&self) -> InstrumentId {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the venue symbol is empty or contains only whitespace.
+    pub fn instrument_id(&self) -> anyhow::Result<InstrumentId> {
         format_instrument_id(self.instrument_name())
     }
 }
 
 /// Channel-tagged ticker update.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DeriveTickerMsg {
     /// Channel that produced the update.
     pub channel: Ustr,
@@ -735,7 +784,7 @@ pub struct DeriveTickerMsg {
 }
 
 /// Typed public market data update parsed from a Derive subscription frame.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum DerivePublicWsData {
     /// Order book snapshot update.
     Orderbook(DeriveOrderbookMsg),
@@ -747,7 +796,7 @@ pub enum DerivePublicWsData {
 
 /// Inbound frame discriminated by whether it carries an `id` (response to a
 /// client request) or a `method` (server-initiated notification).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum DeriveWsFrame {
     /// JSON-RPC response correlated with an outbound request `id`.
     Response {
@@ -767,22 +816,34 @@ pub enum DeriveWsFrame {
     Unknown(Value),
 }
 
+#[derive(Debug)]
+pub(super) enum ParsedFrame<R> {
+    Response {
+        id: u64,
+        result: Option<R>,
+        error: Option<JsonRpcError>,
+    },
+    Subscription(WsSubscriptionPayload),
+    UncorrelatedError(JsonRpcError),
+    Unknown(Value),
+}
+
 /// Single-pass deserialize target for an inbound frame.
 ///
 /// `params` is captured as a raw [`RawValue`] span rather than eagerly decoded:
 /// it is only parsed into a [`WsSubscriptionPayload`] once the method check
 /// confirms a subscription, so a non-subscription notification carrying an
 /// unrelated `params` object still classifies as `Unknown` instead of failing
-/// the frame parse. `result` stays a `Value` because the lower-frequency
-/// request/response path consumes it as one.
+/// the frame parse. Financial responses retain raw JSON tokens until typed decoding.
 #[derive(Debug, Deserialize)]
-struct InboundFrame {
+#[serde(bound(deserialize = "R: Deserialize<'de>"))]
+struct InboundFrame<R> {
     #[serde(default)]
     id: Option<u64>,
     #[serde(default)]
     method: Option<Ustr>,
     #[serde(default)]
-    result: Option<Value>,
+    result: Option<R>,
     #[serde(default)]
     error: Option<JsonRpcError>,
     #[serde(default)]
@@ -797,37 +858,51 @@ impl DeriveWsFrame {
     ///
     /// # Errors
     ///
-    /// Returns [`serde_json::Error`] when `text` is not valid JSON.
+    /// Returns an error if `text` is not valid JSON.
     pub fn parse(text: &str) -> serde_json::Result<Self> {
-        let frame: InboundFrame = serde_json::from_str(text)?;
-
-        if let Some(id) = frame.id {
-            return Ok(Self::Response {
-                id,
-                result: frame.result,
-                error: frame.error,
-            });
+        match parse_frame(text)? {
+            ParsedFrame::Response { id, result, error } => Ok(Self::Response { id, result, error }),
+            ParsedFrame::Subscription(payload) => Ok(Self::Subscription(payload)),
+            ParsedFrame::UncorrelatedError(error) => Ok(Self::UncorrelatedError(error)),
+            ParsedFrame::Unknown(value) => Ok(Self::Unknown(value)),
         }
-
-        if frame
-            .method
-            .as_ref()
-            .is_some_and(|method| method.as_str() == "subscription")
-            && let Some(params) = frame.params
-        {
-            let payload: WsSubscriptionPayload = serde_json::from_str(params.get())?;
-            return Ok(Self::Subscription(payload));
-        }
-
-        if let Some(error) = frame.error {
-            return Ok(Self::UncorrelatedError(error));
-        }
-
-        // Unrecognized frame: re-parse into a `Value` for diagnostic logging.
-        // The live feed only sends responses and subscription notifications, so
-        // this second parse never runs on a hot path.
-        Ok(Self::Unknown(serde_json::from_str(text)?))
     }
+}
+
+impl ParsedFrame<Box<RawValue>> {
+    pub(super) fn parse(text: &str) -> serde_json::Result<Self> {
+        parse_frame(text)
+    }
+}
+
+fn parse_frame<R: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<ParsedFrame<R>> {
+    let frame: InboundFrame<R> = serde_json::from_str(text)?;
+    if let Some(id) = frame.id {
+        return Ok(ParsedFrame::Response {
+            id,
+            result: frame.result,
+            error: frame.error,
+        });
+    }
+
+    if frame
+        .method
+        .as_ref()
+        .is_some_and(|method| method.as_str() == "subscription")
+        && let Some(params) = frame.params
+    {
+        let payload: WsSubscriptionPayload = serde_json::from_str(params.get())?;
+        return Ok(ParsedFrame::Subscription(payload));
+    }
+
+    if let Some(error) = frame.error {
+        return Ok(ParsedFrame::UncorrelatedError(error));
+    }
+
+    // Unrecognized frame: re-parse into a `Value` for diagnostic logging.
+    // The live feed only sends responses and subscription notifications, so
+    // this second parse never runs on a hot path.
+    Ok(ParsedFrame::Unknown(serde_json::from_str(text)?))
 }
 
 /// Formats the topic for the public `ticker_slim.{instrument_name}.{interval}` channel.
@@ -896,7 +971,7 @@ pub mod methods {
     pub const PRIVATE_ORDER: &str = "private/order";
     /// Submit a signed trigger order. Params:
     /// [`crate::http::query::DeriveTriggerOrderParams`].
-    pub const PRIVATE_TRIGGER_ORDER: &str = "private/trigger_order";
+    pub const PRIVATE_TRIGGER_ORDER: &str = PRIVATE_ORDER;
     /// Cancel a single order. Params: [`crate::http::query::DeriveCancelParams`].
     pub const PRIVATE_CANCEL: &str = "private/cancel";
     /// Cancel every open order for one instrument. Params:
@@ -914,6 +989,8 @@ pub mod methods {
     /// Cancel every open order on the subaccount, optionally scoped to an
     /// instrument. Params: [`crate::http::query::DeriveCancelAllParams`].
     pub const PRIVATE_CANCEL_ALL: &str = "private/cancel_all";
+    /// Sets wallet-wide cancel-on-disconnect. Params: [`super::WsSetCancelOnDisconnectParams`].
+    pub const PRIVATE_SET_CANCEL_ON_DISCONNECT: &str = "private/set_cancel_on_disconnect";
     /// Atomically cancel one order and submit a replacement. Params:
     /// [`crate::http::query::DeriveReplaceParams`].
     pub const PRIVATE_REPLACE: &str = "private/replace";
@@ -1070,6 +1147,7 @@ mod tests {
                 channels: vec![DeriveWsChannel::ticker_slim("ETH-PERP", "1000")],
             },
         );
+
         let wire = serde_json::to_value(&req).unwrap();
         assert_eq!(wire["jsonrpc"], "2.0");
         assert_eq!(wire["id"], 1);
@@ -1088,6 +1166,7 @@ mod tests {
                 signature: SecretString::from("0xSIG"),
             }),
         );
+
         let subscribe = JsonRpcRequest::new(
             2,
             methods::PUBLIC_SUBSCRIBE,
@@ -1095,6 +1174,7 @@ mod tests {
                 channels: vec![DeriveWsChannel::ticker_slim("ETH-PERP", "1000")],
             }),
         );
+
         let unsubscribe = JsonRpcRequest::new(
             3,
             methods::PUBLIC_UNSUBSCRIBE,
@@ -1128,25 +1208,27 @@ mod tests {
 
     #[rstest]
     fn test_ws_response_results_decode_known_shapes() {
-        let login_object: WsLoginResult = serde_json::from_value(json!({"success": true})).unwrap();
-        let login_array: WsLoginResult = serde_json::from_value(json!([30769])).unwrap();
+        let login: WsLoginResult = serde_json::from_value(json!([30769, 42])).unwrap();
         let subscribe: WsSubscribeResult = serde_json::from_value(json!({
-            "channels": ["ticker_slim.ETH-PERP.1000"],
+            "current_subscriptions": ["ticker_slim.ETH-PERP.1000"],
+            "status": {"ticker_slim.ETH-PERP.1000": "ok"},
         }))
         .unwrap();
-        let unsubscribe: WsUnsubscribeResult =
-            serde_json::from_value(json!({"success": true})).unwrap();
+        let unsubscribe: WsUnsubscribeResult = serde_json::from_value(
+            json!({"status": {"ticker_slim.ETH-PERP.1000": "ok"}, "remaining_subscriptions": []}),
+        )
+        .unwrap();
 
-        assert_eq!(login_object, WsLoginResult::Success { success: true });
-        assert_eq!(
-            login_array,
-            WsLoginResult::AuthorizedSubaccounts(vec![30769]),
-        );
+        assert_eq!(login, vec![30769, 42]);
         assert_eq!(
             subscribe.channels,
             vec![DeriveWsChannel::ticker_slim("ETH-PERP", "1000")],
         );
-        assert!(unsubscribe.success);
+        assert_eq!(
+            unsubscribe.status[&DeriveWsChannel::ticker_slim("ETH-PERP", "1000")],
+            "ok"
+        );
+        assert!(unsubscribe.remaining_subscriptions.is_empty());
     }
 
     #[rstest]
@@ -1178,6 +1260,7 @@ mod tests {
             timestamp: "1700000000000".to_string(),
             signature: SecretString::from("0xDEAD"),
         };
+
         let debug = format!("{params:?}");
         let wire = serde_json::to_value(&params).unwrap();
 
@@ -1272,7 +1355,6 @@ mod tests {
         })
         .to_string();
         let frame = DeriveWsFrame::parse(&text).unwrap();
-
         match frame {
             DeriveWsFrame::UncorrelatedError(error) => {
                 assert_eq!(error.code, -32700);
@@ -1336,6 +1418,7 @@ mod tests {
                 DeriveWsChannel::ticker_slim("BTC-PERP", "100"),
             ],
         };
+
         let wire = serde_json::to_value(&params).unwrap();
         assert_eq!(wire["channels"][0], "ticker_slim.ETH-PERP.1000");
         assert_eq!(wire["channels"][1], "ticker_slim.BTC-PERP.100");

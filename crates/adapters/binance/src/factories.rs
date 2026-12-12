@@ -18,7 +18,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 #[cfg(test)]
-use nautilus_common::clock::TestClock;
+use nautilus_common::clock::VirtualClock;
 use nautilus_common::{
     cache::CacheView,
     clients::{DataClient, ExecutionClient},
@@ -42,7 +42,7 @@ use crate::{
 };
 
 /// Factory for creating Binance data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.binance", from_py_object)
@@ -117,7 +117,7 @@ impl DataClientFactory for BinanceDataClientFactory {
 }
 
 /// Factory for creating Binance Spot execution clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.binance", from_py_object)
@@ -271,7 +271,7 @@ mod tests {
                 "BINANCE-TEST",
                 &config,
                 cache.into(),
-                Rc::new(RefCell::new(TestClock::new())),
+                Rc::new(RefCell::new(VirtualClock::new())),
             )
             .unwrap();
 

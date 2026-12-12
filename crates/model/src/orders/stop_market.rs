@@ -405,6 +405,10 @@ impl Order for StopMarketOrder {
         self.voided_qty
     }
 
+    fn non_reopened_voided_qty(&self) -> Quantity {
+        self.non_reopened_voided_qty
+    }
+
     fn leaves_qty(&self) -> Quantity {
         self.leaves_qty
     }
@@ -445,8 +449,22 @@ impl Order for StopMarketOrder {
         self.ts_last
     }
 
+    fn has_pending_update_command(&self) -> bool {
+        self.core.has_pending_update_command()
+    }
+
+    fn has_pending_cancel_command(&self) -> bool {
+        self.core.has_pending_cancel_command()
+    }
+
     fn events(&self) -> Vec<&OrderEventAny> {
         self.events.iter().collect()
+    }
+
+    fn last_event(&self) -> &OrderEventAny {
+        self.events
+            .last()
+            .expect("Order invariant violated: no events")
     }
 
     fn venue_order_ids(&self) -> Vec<&VenueOrderId> {
@@ -474,7 +492,6 @@ impl Order for StopMarketOrder {
         };
 
         self.core.apply(event.clone())?;
-
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }
@@ -501,8 +518,8 @@ impl Order for StopMarketOrder {
         if let Some(protection_price) = event.protection_price {
             self.protection_price = Some(protection_price);
         }
-        self.quantity = event.quantity;
-        self.leaves_qty = self.quantity.saturating_sub(self.filled_qty);
+
+        self.core.apply_updated_quantity(event.quantity);
     }
 
     fn is_triggered(&self) -> Option<bool> {
@@ -591,6 +608,7 @@ impl TryFrom<OrderInitialized> for StopMarketOrder {
                     message: "`trigger_price` is required for `StopMarketOrder` initialization"
                         .to_string(),
                 })?;
+
         let trigger_type =
             event
                 .trigger_type
@@ -598,7 +616,8 @@ impl TryFrom<OrderInitialized> for StopMarketOrder {
                     message: "`trigger_type` is required for `StopMarketOrder` initialization"
                         .to_string(),
                 })?;
-        Self::new_checked(
+
+        let mut order = Self::new_checked(
             event.trader_id,
             event.strategy_id,
             event.instrument_id,
@@ -624,7 +643,9 @@ impl TryFrom<OrderInitialized> for StopMarketOrder {
             event.tags,
             event.event_id,
             event.ts_event,
-        )
+        )?;
+        order.set_init_metadata(event.reconciliation, event.causation_id, event.ts_init);
+        Ok(order)
     }
 }
 
@@ -760,12 +781,14 @@ mod tests {
             .trigger_price(Price::new(100.0, 2))
             .build();
         let mut accepted_order = TestOrderStubs::make_accepted_order(&order);
+
         let state = (
             accepted_order.status(),
             accepted_order.previous_status(),
             accepted_order.ts_last(),
             accepted_order.events().len(),
         );
+
         let event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),
@@ -896,12 +919,14 @@ mod tests {
             protection_price: Some(protection_price),
             ..Default::default()
         };
+
         accepted_order
             .apply(OrderEventAny::Updated(set_protection_event))
             .unwrap();
 
         let updated_quantity = Quantity::from(5);
         let updated_trigger_price = Price::new(105.0, 2);
+
         let omitted_protection_event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),
@@ -910,6 +935,7 @@ mod tests {
             protection_price: None,
             ..Default::default()
         };
+
         accepted_order
             .apply(OrderEventAny::Updated(omitted_protection_event))
             .unwrap();
@@ -920,6 +946,7 @@ mod tests {
         assert!(accepted_order.has_price());
 
         let updated_protection_price = Price::new(90.0, 2);
+
         let overwrite_protection_event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),
@@ -927,6 +954,7 @@ mod tests {
             protection_price: Some(updated_protection_price),
             ..Default::default()
         };
+
         accepted_order
             .apply(OrderEventAny::Updated(overwrite_protection_event))
             .unwrap();

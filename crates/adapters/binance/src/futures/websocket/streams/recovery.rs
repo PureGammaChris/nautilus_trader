@@ -31,7 +31,11 @@ use nautilus_live::{
     SocketControlFactory,
     task::{TaskJoinOutcome, TaskSlot, finish_task},
 };
-use nautilus_model::identifiers::InstrumentId;
+use nautilus_model::{
+    identifiers::{InstrumentId, PositionId},
+    instruments::Instrument,
+    reports::OrderStatusReport,
+};
 use nautilus_network::websocket::TransportBackend;
 use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -118,10 +122,10 @@ pub(crate) async fn build_and_connect_user_stream(
     );
 
     log::debug!("Connecting to Binance Futures user data stream...");
-    ws_client.connect().await.map_err(|_| {
-        log::error!("Binance Futures private WebSocket connection failed");
-        anyhow::anyhow!("failed to connect Binance Futures private WebSocket")
-    })?;
+    ws_client
+        .connect()
+        .await
+        .map_err(|_| anyhow::anyhow!("failed to connect Binance Futures private WebSocket"))?;
     log::debug!("Connected to Binance Futures user data stream");
 
     Ok(ws_client)
@@ -167,7 +171,7 @@ pub(crate) async fn run_recovery_driver<F>(
 /// Runs recovery with exponential backoff. Retries indefinitely until success
 /// or cancellation, because the alternative (giving up) leaves the user data
 /// stream blind until the next keepalive tick up to 30 minutes later, which
-/// is worse than a persistent error log on a permanent failure.
+/// is worse than a persistent warning on a permanent failure.
 async fn recover_with_retry<F>(ctx: &RecoveryCtx, dispatch_fn: F, cancel: &CancellationToken)
 where
     F: Fn(BinanceFuturesWsStreamsMessage, &DispatchCtx, &tokio::sync::mpsc::UnboundedSender<()>)
@@ -177,15 +181,14 @@ where
         + 'static,
 {
     let mut delay_ms = RECOVERY_RETRY_INITIAL_MS;
-    let mut attempt = 0u32;
-
+    let mut attempt = 0_u32;
     loop {
         attempt += 1;
 
         match recover_user_data_stream(ctx, dispatch_fn.clone()).await {
             Ok(()) => return,
             Err(e) => {
-                log::error!("Listen key recovery attempt {attempt} failed: {e:#}");
+                log::warn!("Listen key recovery attempt {attempt} failed: {e:#}");
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
                     () = cancel.cancelled() => return,
@@ -204,8 +207,6 @@ where
         + 'static,
 {
     let _guard = ctx.recovery_lock.lock().await;
-
-    log::warn!("Rotating Binance Futures listen key after expiry or keepalive failure");
 
     close_recovery_listen_key(ctx).await?;
 
@@ -239,6 +240,7 @@ where
 
     // Drain queued events from the old stream while the replacement buffers new events.
     let mut task_slot = ctx.ws_task.lock().await;
+
     if let Some(outcome) = finish_task(
         &mut task_slot,
         Duration::from_secs(2),
@@ -318,21 +320,35 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
     let ts_init = ctx.dispatch_ctx.clock.get_time_ns();
     let instruments = ctx.http_client.instruments_cache();
     let product_type = ctx.dispatch_ctx.product_type;
-    let mut emitted = 0usize;
+    let precision_for_symbol = |symbol: &ustr::Ustr| {
+        let id = format_instrument_id(symbol, product_type);
+        ctx.http_client.instrument_reconciliation(&id).map_or_else(
+            || resolve_precision(&instruments, symbol, product_type),
+            |instrument| {
+                Ok((
+                    id,
+                    instrument.price_precision(),
+                    instrument.size_precision(),
+                ))
+            },
+        )
+    };
+
+    let mut emitted = 0_usize;
 
     let open_ok = match open_orders_result {
         Ok(orders) => {
             for order in orders {
                 let symbol_ustr = order.symbol;
+
                 let (instrument_id, price_precision, size_precision) =
-                    resolve_precision(&instruments, &symbol_ustr, product_type).with_context(
-                        || {
-                            format!(
-                                "failed to resolve open order {} during recovery reconcile",
-                                order.symbol
-                            )
-                        },
-                    )?;
+                    precision_for_symbol(&symbol_ustr).with_context(|| {
+                        format!(
+                            "failed to resolve open order {} during recovery reconcile",
+                            order.symbol
+                        )
+                    })?;
+
                 let venue_position_id = make_venue_position_id(
                     ctx.dispatch_ctx.use_position_ids,
                     instrument_id,
@@ -348,12 +364,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                     ts_init,
                 ) {
                     Ok(report) => {
-                        ctx.dispatch_ctx
-                            .emitter
-                            .send_order_status_report(with_venue_position_id(
-                                report,
-                                venue_position_id,
-                            ));
+                        emit_order_report(ctx, report, venue_position_id);
                         emitted += 1;
                     }
                     Err(e) => {
@@ -376,15 +387,15 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
         Ok(algo_orders) => {
             for algo_order in algo_orders {
                 let symbol_ustr = algo_order.symbol;
+
                 let (instrument_id, price_precision, size_precision) =
-                    resolve_precision(&instruments, &symbol_ustr, product_type).with_context(
-                        || {
-                            format!(
-                                "failed to resolve open algo order {} during recovery reconcile",
-                                algo_order.symbol
-                            )
-                        },
-                    )?;
+                    precision_for_symbol(&symbol_ustr).with_context(|| {
+                        format!(
+                            "failed to resolve open algo order {} during recovery reconcile",
+                            algo_order.symbol
+                        )
+                    })?;
+
                 let venue_position_id = make_venue_position_id(
                     ctx.dispatch_ctx.use_position_ids,
                     instrument_id,
@@ -399,12 +410,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                     ts_init,
                 ) {
                     Ok(report) => {
-                        ctx.dispatch_ctx
-                            .emitter
-                            .send_order_status_report(with_venue_position_id(
-                                report,
-                                venue_position_id,
-                            ));
+                        emit_order_report(ctx, report, venue_position_id);
                         emitted += 1;
                     }
                     Err(e) => {
@@ -431,6 +437,28 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn emit_order_report(
+    ctx: &RecoveryCtx,
+    report: OrderStatusReport,
+    venue_position_id: Option<PositionId>,
+) {
+    if let Some(client_order_id) = report.client_order_id
+        && ctx
+            .dispatch_ctx
+            .dispatch_state
+            .order_identities
+            .contains_key(&client_order_id)
+    {
+        ctx.dispatch_ctx
+            .dispatch_state
+            .insert_accepted(client_order_id);
+    }
+
+    ctx.dispatch_ctx
+        .emitter
+        .send_order_status_report(with_venue_position_id(report, venue_position_id));
+}
+
 fn resolve_precision(
     instruments: &DashMap<ustr::Ustr, crate::futures::http::client::BinanceFuturesInstrument>,
     symbol_ustr: &ustr::Ustr,
@@ -453,14 +481,20 @@ fn resolve_precision(
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{
+        str::FromStr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use axum::{
         Json, Router,
-        extract::State,
+        extract::{
+            State,
+            ws::{Message, WebSocketUpgrade},
+        },
         http::{StatusCode, Uri},
         response::{IntoResponse, Response},
-        routing::get,
+        routing::{get, post},
     };
     use nautilus_common::{
         cache::fifo::FifoCache,
@@ -469,9 +503,10 @@ mod tests {
     use nautilus_core::{AtomicSet, time::get_atomic_clock_realtime};
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
-        enums::AccountType,
-        identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, TraderId},
-        types::Currency,
+        enums::{AccountType, OrderSide, OrderType},
+        identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId},
+        instruments::stubs::crypto_perpetual_ethusdt,
+        types::{Currency, Price, Quantity},
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -483,11 +518,12 @@ mod tests {
     use crate::{
         common::{
             consts::{BINANCE_CLIENT_ID, BINANCE_VENUE},
-            dispatch::WsDispatchState,
+            dispatch::{OrderIdentity, WsDispatchState},
             enums::{BinanceContractStatus, BinanceTradingStatus},
         },
         futures::http::{
             client::BinanceFuturesInstrument,
+            error::BinanceFuturesHttpError,
             models::{BinanceFuturesCoinSymbol, BinanceFuturesUsdSymbol},
         },
     };
@@ -662,6 +698,223 @@ mod tests {
         (context, event_rx)
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_resumes_after_uncommitted_listen_key_expires() {
+        let creations = Arc::new(AtomicUsize::new(0));
+        let create_count = creations.clone();
+        let create = move || {
+            let count = create_count.clone();
+            async move {
+                let index = count.fetch_add(1, Ordering::SeqCst) + 1;
+                Json(json!({"listenKey": format!("recovery-key-{index}")}))
+            }
+        };
+        let query_count = creations.clone();
+        let query = move || {
+            let count = query_count.clone();
+            async move {
+                if count.load(Ordering::SeqCst) == 1 {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"code": -1000, "msg": "Unavailable"})),
+                    )
+                } else {
+                    (StatusCode::OK, Json(json!([])))
+                }
+            }
+        };
+        let app = Router::new()
+            .route("/fapi/v1/listenKey", post(create).delete(|| async {
+                (StatusCode::BAD_REQUEST, Json(json!({"code": -1125, "msg": "This listenKey does not exist."})))
+            }))
+            .route("/fapi/v1/openOrders", get(query.clone()))
+            .route("/fapi/v1/openAlgoOrders", get(query))
+            .route("/ws", get(|upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(|mut socket| async move {
+                    let payload = include_str!("../../../../test_data/futures/user_data_json/account_update_funding_fee_usdm.json");
+                    socket.send(Message::Text(payload.into())).await.unwrap();
+                    while socket.recv().await.is_some() {}
+                })
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut ctx, _events) = recovery_context(format!("http://{address}"));
+        ctx.ws_build_params.private_base_url = format!("ws://{address}/ws");
+
+        let first = recover_user_data_stream(&ctx, |_, _, _| {}).await;
+        assert!(format!("{:#}", first.unwrap_err()).contains("both REST queries returned errors"));
+        assert_eq!(
+            ctx.recovery_listen_key
+                .read()
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "recovery-key-1"
+        );
+
+        let (messages_tx, mut messages_rx) = tokio::sync::mpsc::unbounded_channel();
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(5),
+            recover_user_data_stream(&ctx, move |message, _, _| {
+                messages_tx.send(message).unwrap();
+            }),
+        )
+        .await
+        .unwrap();
+        recovered.unwrap();
+
+        assert_eq!(creations.load(Ordering::SeqCst), 2);
+        assert!(ctx.recovery_listen_key.read().is_none());
+        assert_eq!(
+            ctx.listen_key.read().as_ref().unwrap().expose_secret(),
+            "recovery-key-2"
+        );
+        let message = tokio::time::timeout(Duration::from_secs(5), messages_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            message,
+            BinanceFuturesWsStreamsMessage::AccountUpdate(_)
+        ));
+
+        ctx.dispatch_ctx.cancellation_token.cancel();
+        let mut ws = ctx.ws_client.lock().take().unwrap();
+        ws.close().await.unwrap();
+        let mut task = ctx.ws_task.lock().await;
+        finish_task(&mut task, Duration::from_secs(1), Duration::from_secs(1)).await;
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::closed(StatusCode::OK, 0)]
+    #[case::absent(StatusCode::BAD_REQUEST, -1125)]
+    #[tokio::test]
+    async fn test_close_recovery_key_preserves_replacement(
+        #[case] status: StatusCode,
+        #[case] code: i64,
+        #[values(false, true)] replace: bool,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ctx, _events) = recovery_context(format!("http://{address}"));
+        *ctx.recovery_listen_key.write() = Some(SecretString::from("old-key"));
+        let pending = ctx.recovery_listen_key.clone();
+        let app = Router::new().route(
+            "/fapi/v1/listenKey",
+            axum::routing::delete(move || {
+                let pending = pending.clone();
+                async move {
+                    if replace {
+                        *pending.write() = Some(SecretString::from("replacement-key"));
+                    }
+                    (status, Json(json!({"code": code, "msg": "venue response"})))
+                }
+            }),
+        );
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let result = close_recovery_listen_key(&ctx).await;
+        server.abort();
+
+        result.unwrap();
+        assert_eq!(
+            ctx.recovery_listen_key
+                .read()
+                .as_ref()
+                .map(SecretString::expose_secret),
+            replace.then_some("replacement-key"),
+        );
+    }
+
+    #[rstest]
+    #[case::permission(StatusCode::UNAUTHORIZED, -2015)]
+    #[case::throttled(StatusCode::TOO_MANY_REQUESTS, -1003)]
+    #[case::unavailable(StatusCode::SERVICE_UNAVAILABLE, -1000)]
+    #[tokio::test]
+    async fn test_close_recovery_key_preserves_pending_on_other_venue_error(
+        #[case] status: StatusCode,
+        #[case] code: i64,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/fapi/v1/listenKey",
+            axum::routing::delete(move || async move {
+                (status, Json(json!({"code": code, "msg": "failure"})))
+            }),
+        );
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (ctx, _events) = recovery_context(format!("http://{address}"));
+        *ctx.recovery_listen_key.write() = Some(SecretString::from("pending-key"));
+
+        let result = close_recovery_listen_key(&ctx).await;
+        server.abort();
+
+        assert!(matches!(
+            result.unwrap_err().root_cause().downcast_ref::<BinanceFuturesHttpError>(),
+            Some(BinanceFuturesHttpError::BinanceError { code: actual, .. }) if *actual == code
+        ));
+        assert_eq!(
+            ctx.recovery_listen_key
+                .read()
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "pending-key",
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_close_recovery_key_preserves_pending_on_transport_failure(
+        #[values(false, true)] timeout: bool,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+
+            if timeout {
+                std::future::pending::<()>().await;
+            }
+            drop(stream);
+        });
+        let (ctx, _events) = recovery_context(format!("http://{address}"));
+
+        // An empty slot must not send a request to the waiting server
+        close_recovery_listen_key(&ctx).await.unwrap();
+        *ctx.recovery_listen_key.write() = Some(SecretString::from("pending-key"));
+        let result = tokio::time::timeout(Duration::from_secs(5), close_recovery_listen_key(&ctx))
+            .await
+            .unwrap();
+        server.abort();
+
+        let e = result.unwrap_err();
+        let root = e
+            .root_cause()
+            .downcast_ref::<BinanceFuturesHttpError>()
+            .unwrap();
+
+        if timeout {
+            assert!(matches!(root, BinanceFuturesHttpError::Timeout(_)));
+        } else {
+            assert!(matches!(root, BinanceFuturesHttpError::NetworkError(_)));
+        }
+        assert_eq!(
+            ctx.recovery_listen_key
+                .read()
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "pending-key",
+        );
+    }
+
     fn usdm_instrument(symbol: &str, quantity_precision: i32) -> BinanceFuturesInstrument {
         BinanceFuturesInstrument::UsdM(BinanceFuturesUsdSymbol {
             symbol: Ustr::from(symbol),
@@ -764,13 +1017,47 @@ mod tests {
         #[case] mode: RecoveryServerMode,
         #[case] symbol: &str,
         #[case] expected_position_id: &str,
+        #[values(false, true)] parsed: bool,
     ) {
         let (base_url, server_task) = start_recovery_server(mode).await;
         let (context, mut event_rx) = recovery_context(base_url);
-        context
-            .http_client
-            .instruments_cache()
-            .insert(Ustr::from(symbol), usdm_instrument(symbol, 3));
+        let instrument_id = format_instrument_id(&Ustr::from(symbol), BinanceProductType::UsdM);
+
+        if parsed {
+            let mut definition = crypto_perpetual_ethusdt();
+            definition.id = instrument_id;
+            definition.raw_symbol = symbol.into();
+            definition.price_precision = 4;
+            definition.price_increment = Price::from("0.0001");
+            context
+                .http_client
+                .cache_reconciliation_instrument(definition.into());
+        } else {
+            context
+                .http_client
+                .instruments_cache()
+                .insert(Ustr::from(symbol), usdm_instrument(symbol, 3));
+        }
+
+        let client_order_id = ClientOrderId::from(match mode {
+            RecoveryServerMode::MissingRegular => "external-regular",
+            RecoveryServerMode::MissingAlgo => "external-algo",
+            RecoveryServerMode::FailedQueries => unreachable!(),
+        });
+
+        context.dispatch_ctx.dispatch_state.order_identities.insert(
+            client_order_id,
+            OrderIdentity {
+                instrument_id,
+                strategy_id: StrategyId::from("RECOVERY-001"),
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                price: None,
+                quantity: Quantity::from(1),
+                is_quote_quantity: false,
+                venue_position_id: None,
+            },
+        );
 
         emit_open_order_reports(&context).await.unwrap();
         let event = event_rx.try_recv().unwrap();
@@ -779,6 +1066,16 @@ mod tests {
         let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
             panic!("Expected recovery order status report, was {event:?}");
         };
+
+        assert!(
+            context
+                .dispatch_ctx
+                .dispatch_state
+                .has_emitted_accepted(&client_order_id)
+        );
+        let report_price = report.price.or(report.trigger_price).unwrap();
+        assert_eq!(report.instrument_id, instrument_id);
+        assert_eq!(report_price.precision, if parsed { 4 } else { 2 });
         assert_eq!(
             report.venue_position_id,
             Some(PositionId::from(expected_position_id)),

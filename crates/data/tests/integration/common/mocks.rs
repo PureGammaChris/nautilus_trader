@@ -38,27 +38,35 @@ use nautilus_common::{
         DataCommand, RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot,
         RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument,
         RequestInstruments, RequestOptionChainReferencePrice, RequestQuotes, RequestTrades,
-        SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth10, SubscribeCommand,
+        SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCommand,
         SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
         SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeInstruments,
         SubscribeMarkPrices, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
-        UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth10, UnsubscribeCommand,
-        UnsubscribeCustomData, UnsubscribeFundingRates, UnsubscribeIndexPrices,
+        SubscriptionError, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
+        UnsubscribeCommand, UnsubscribeCustomData, UnsubscribeFundingRates, UnsubscribeIndexPrices,
         UnsubscribeInstrument, UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus,
         UnsubscribeInstruments, UnsubscribeMarkPrices, UnsubscribeOptionGreeks, UnsubscribeQuotes,
         UnsubscribeTrades,
     },
 };
-use nautilus_model::identifiers::{ClientId, Venue};
+use nautilus_model::{
+    data::BarType,
+    identifiers::{ClientId, InstrumentId, Venue},
+};
 
 /// A mock implementation of [`DataClient`] for testing, with optional generic recorder.
 pub(crate) struct MockDataClient {
     pub client_id: ClientId,
     pub venue: Option<Venue>,
     pub recorder: Option<Rc<RefCell<Vec<DataCommand>>>>,
+    pub allow_implicit_default_routing: bool,
     fail_next_custom_subscribe: bool,
     fail_next_custom_unsubscribe: bool,
+    fail_next_quotes_unsubscribe: bool,
+    fail_next_trades_unsubscribe: bool,
+    fail_next_bars_unsubscribe: bool,
     fail_next_subscribe: Option<MockSubscribeFailure>,
+    fail_next_unsubscribe: Option<MockSubscribeFailure>,
     #[cfg(feature = "defi")]
     fail_next_blocks_subscribe: bool,
     #[cfg(feature = "defi")]
@@ -67,12 +75,16 @@ pub(crate) struct MockDataClient {
     cache: Rc<RefCell<Cache>>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MockSubscribeFailure {
     BookDeltas,
-    BookDepth10,
+    BookDepth,
     Quotes,
+    QuotesPartial(InstrumentId),
     Trades,
+    TradesPartial(InstrumentId),
+    MarkPricesPartial([InstrumentId; 3]),
+    BarsPartial([BarType; 3]),
 }
 
 impl MockDataClient {
@@ -90,9 +102,14 @@ impl MockDataClient {
             client_id,
             venue,
             recorder: None,
+            allow_implicit_default_routing: true,
             fail_next_custom_subscribe: false,
             fail_next_custom_unsubscribe: false,
+            fail_next_quotes_unsubscribe: false,
+            fail_next_trades_unsubscribe: false,
+            fail_next_bars_unsubscribe: false,
             fail_next_subscribe: None,
+            fail_next_unsubscribe: None,
             #[cfg(feature = "defi")]
             fail_next_blocks_subscribe: false,
             #[cfg(feature = "defi")]
@@ -113,9 +130,14 @@ impl MockDataClient {
             client_id,
             venue,
             recorder,
+            allow_implicit_default_routing: true,
             fail_next_custom_subscribe: false,
             fail_next_custom_unsubscribe: false,
+            fail_next_quotes_unsubscribe: false,
+            fail_next_trades_unsubscribe: false,
+            fail_next_bars_unsubscribe: false,
             fail_next_subscribe: None,
+            fail_next_unsubscribe: None,
             #[cfg(feature = "defi")]
             fail_next_blocks_subscribe: false,
             #[cfg(feature = "defi")]
@@ -138,8 +160,31 @@ impl MockDataClient {
     }
 
     #[must_use]
+    pub(crate) fn with_quotes_unsubscribe_failure(mut self) -> Self {
+        self.fail_next_quotes_unsubscribe = true;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_trades_unsubscribe_failure(mut self) -> Self {
+        self.fail_next_trades_unsubscribe = true;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_bars_unsubscribe_failure(mut self) -> Self {
+        self.fail_next_bars_unsubscribe = true;
+        self
+    }
+
+    #[must_use]
     pub(crate) fn with_subscribe_failure(mut self, failure: MockSubscribeFailure) -> Self {
         self.fail_next_subscribe = Some(failure);
+        self
+    }
+
+    pub(crate) fn with_unsubscribe_failure(mut self, failure: MockSubscribeFailure) -> Self {
+        self.fail_next_unsubscribe = Some(failure);
         self
     }
 
@@ -166,6 +211,10 @@ impl DataClient for MockDataClient {
 
     fn venue(&self) -> Option<Venue> {
         self.venue
+    }
+
+    fn allows_implicit_default_routing(&self) -> bool {
+        self.allow_implicit_default_routing
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
@@ -243,15 +292,15 @@ impl DataClient for MockDataClient {
         Ok(())
     }
 
-    fn subscribe_book_depth10(&mut self, cmd: SubscribeBookDepth10) -> anyhow::Result<()> {
-        if self.fail_next_subscribe == Some(MockSubscribeFailure::BookDepth10) {
+    fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> anyhow::Result<()> {
+        if self.fail_next_subscribe == Some(MockSubscribeFailure::BookDepth) {
             self.fail_next_subscribe = None;
-            anyhow::bail!("test book depth10 subscribe failure");
+            anyhow::bail!("test book depth subscribe failure");
         }
 
         if let Some(rec) = &self.recorder {
             rec.borrow_mut()
-                .push(DataCommand::Subscribe(SubscribeCommand::BookDepth10(cmd)));
+                .push(DataCommand::Subscribe(SubscribeCommand::BookDepth(cmd)));
         }
         Ok(())
     }
@@ -260,6 +309,23 @@ impl DataClient for MockDataClient {
         if self.fail_next_subscribe == Some(MockSubscribeFailure::Quotes) {
             self.fail_next_subscribe = None;
             anyhow::bail!("test quotes subscribe failure");
+        }
+
+        if let Some(MockSubscribeFailure::QuotesPartial(instrument_id)) = self.fail_next_subscribe {
+            self.fail_next_subscribe = None;
+
+            if let Some(recorder) = &self.recorder {
+                let accepted = cmd.with_instrument_ids(instrument_id);
+                recorder
+                    .borrow_mut()
+                    .push(DataCommand::Subscribe(SubscribeCommand::Quotes(accepted)));
+            }
+
+            return Err(SubscriptionError::instruments(
+                vec![instrument_id],
+                anyhow::anyhow!("test partial quote subscription failure"),
+            )
+            .into());
         }
 
         if let Some(rec) = &self.recorder {
@@ -275,6 +341,23 @@ impl DataClient for MockDataClient {
             anyhow::bail!("test trades subscribe failure");
         }
 
+        if let Some(MockSubscribeFailure::TradesPartial(instrument_id)) = self.fail_next_subscribe {
+            self.fail_next_subscribe = None;
+
+            if let Some(recorder) = &self.recorder {
+                let accepted = cmd.with_instrument_ids(instrument_id);
+                recorder
+                    .borrow_mut()
+                    .push(DataCommand::Subscribe(SubscribeCommand::Trades(accepted)));
+            }
+
+            return Err(SubscriptionError::instruments(
+                vec![instrument_id],
+                anyhow::anyhow!("test partial trade subscription failure"),
+            )
+            .into());
+        }
+
         if let Some(rec) = &self.recorder {
             rec.borrow_mut()
                 .push(DataCommand::Subscribe(SubscribeCommand::Trades(cmd)));
@@ -287,6 +370,16 @@ impl DataClient for MockDataClient {
             rec.borrow_mut()
                 .push(DataCommand::Subscribe(SubscribeCommand::Bars(cmd)));
         }
+
+        if let Some(MockSubscribeFailure::BarsPartial(accepted)) = self.fail_next_subscribe {
+            self.fail_next_subscribe = None;
+            return Err(SubscriptionError::bars(
+                accepted.to_vec(),
+                anyhow::anyhow!("test partial subscribe failure"),
+            )
+            .into());
+        }
+
         Ok(())
     }
 
@@ -295,6 +388,16 @@ impl DataClient for MockDataClient {
             rec.borrow_mut()
                 .push(DataCommand::Subscribe(SubscribeCommand::MarkPrices(cmd)));
         }
+
+        if let Some(MockSubscribeFailure::MarkPricesPartial(accepted)) = self.fail_next_subscribe {
+            self.fail_next_subscribe = None;
+            return Err(SubscriptionError::instruments(
+                accepted.to_vec(),
+                anyhow::anyhow!("test partial subscribe failure"),
+            )
+            .into());
+        }
+
         Ok(())
     }
 
@@ -457,10 +560,10 @@ impl DataClient for MockDataClient {
         Ok(())
     }
 
-    fn unsubscribe_book_depth10(&mut self, cmd: &UnsubscribeBookDepth10) -> anyhow::Result<()> {
+    fn unsubscribe_book_depth(&mut self, cmd: &UnsubscribeBookDepth) -> anyhow::Result<()> {
         if let Some(rec) = &self.recorder {
             rec.borrow_mut()
-                .push(DataCommand::Unsubscribe(UnsubscribeCommand::BookDepth10(
+                .push(DataCommand::Unsubscribe(UnsubscribeCommand::BookDepth(
                     cmd.clone(),
                 )));
         }
@@ -468,6 +571,10 @@ impl DataClient for MockDataClient {
     }
 
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {
+        if std::mem::take(&mut self.fail_next_quotes_unsubscribe) {
+            anyhow::bail!("test quotes unsubscribe failure");
+        }
+
         if let Some(rec) = &self.recorder {
             rec.borrow_mut()
                 .push(DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(
@@ -478,6 +585,10 @@ impl DataClient for MockDataClient {
     }
 
     fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> anyhow::Result<()> {
+        if std::mem::take(&mut self.fail_next_trades_unsubscribe) {
+            anyhow::bail!("test trades unsubscribe failure");
+        }
+
         if let Some(rec) = &self.recorder {
             rec.borrow_mut()
                 .push(DataCommand::Unsubscribe(UnsubscribeCommand::Trades(
@@ -488,12 +599,27 @@ impl DataClient for MockDataClient {
     }
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
+        if self.fail_next_bars_unsubscribe {
+            self.fail_next_bars_unsubscribe = false;
+            anyhow::bail!("test bars unsubscribe failure");
+        }
+
         if let Some(rec) = &self.recorder {
             rec.borrow_mut()
                 .push(DataCommand::Unsubscribe(UnsubscribeCommand::Bars(
                     cmd.clone(),
                 )));
         }
+
+        if let Some(MockSubscribeFailure::BarsPartial(accepted)) = self.fail_next_unsubscribe {
+            self.fail_next_unsubscribe = None;
+            return Err(SubscriptionError::bars(
+                accepted.to_vec(),
+                anyhow::anyhow!("test partial unsubscribe failure"),
+            )
+            .into());
+        }
+
         Ok(())
     }
 
@@ -504,6 +630,17 @@ impl DataClient for MockDataClient {
                     cmd.clone(),
                 )));
         }
+
+        if let Some(MockSubscribeFailure::MarkPricesPartial(accepted)) = self.fail_next_unsubscribe
+        {
+            self.fail_next_unsubscribe = None;
+            return Err(SubscriptionError::instruments(
+                accepted.to_vec(),
+                anyhow::anyhow!("test partial unsubscribe failure"),
+            )
+            .into());
+        }
+
         Ok(())
     }
 

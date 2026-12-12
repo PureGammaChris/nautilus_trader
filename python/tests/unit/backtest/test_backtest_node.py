@@ -18,6 +18,9 @@ Test backtest node behavior.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import textwrap
 from decimal import Decimal
 from pathlib import Path
 
@@ -36,12 +39,14 @@ from nautilus_trader.analysis import create_tearsheet
 from nautilus_trader.analysis import tearsheet
 from nautilus_trader.analysis.reporter import ReportProvider
 from nautilus_trader.backtest import BacktestDataConfig
+from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.common import ImportableActorConfig
 from nautilus_trader.core import UUID4
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.execution import StaticLatencyModel
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import BookType
@@ -49,6 +54,7 @@ from nautilus_trader.model import Currency
 from nautilus_trader.model import ExecAlgorithmId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
+from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
@@ -56,6 +62,7 @@ from nautilus_trader.model import StandardMarginModel
 from nautilus_trader.model import Venue
 from nautilus_trader.persistence import DataCatalogConfig
 from nautilus_trader.persistence import ParquetDataCatalog
+from nautilus_trader.persistence import RotationConfig
 from nautilus_trader.persistence import StreamingConfig
 from nautilus_trader.trading import EmaCrossConfig
 from nautilus_trader.trading import ImportableExecutionAlgorithmConfig
@@ -74,15 +81,80 @@ def test_node_construction() -> None:
         account_type=AccountType.MARGIN,
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
+
     data = BacktestDataConfig(
-        data_type="QuoteTick",
-        catalog_path="/data/catalog",
+        data_type=NautilusDataType.QuoteTick,
+        catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
     )
+
     config = BacktestRunConfig(venues=[venue], data=[data])
     node = BacktestNode([config])
     assert node is not None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Exercises forked workers on Linux")
+def test_node_reports_inherited_logging_thread() -> None:
+    """
+    Test that the default run config reports inherited logger errors.
+    """
+    script = textwrap.dedent(
+        """
+        import multiprocessing
+
+        from nautilus_trader.backtest import BacktestEngine
+        from nautilus_trader.backtest import BacktestEngineConfig
+        from nautilus_trader.backtest import BacktestNode
+        from nautilus_trader.backtest import BacktestRunConfig
+        from nautilus_trader.backtest import BacktestVenueConfig
+        from nautilus_trader.common import LogLevel
+        from nautilus_trader.common import LoggerConfig
+
+
+        def run_node():
+            venue = BacktestVenueConfig(
+                name="SIM",
+                oms_type="NETTING",
+                account_type="CASH",
+                starting_balances=["1_000 USD"],
+            )
+            node = BacktestNode([BacktestRunConfig(venues=[venue], data=[])])
+            try:
+                node.run()
+            except RuntimeError as e:
+                return str(e)
+            raise AssertionError("Expected an error for the inherited logging thread")
+
+
+        config = BacktestEngineConfig(logging=LoggerConfig(stdout_level=LogLevel.OFF))
+        engine = BacktestEngine(config)
+        engine.dispose()
+        del engine
+
+        with multiprocessing.get_context("fork").Pool(1) as pool:
+            error = pool.apply_async(run_node).get(timeout=5)
+            assert error == (
+                "Logging was initialized in another process. "
+                "Use the 'spawn' multiprocessing start method"
+            ), error
+        """,
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        check=False,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_node_installs_configured_margin_model() -> None:
@@ -90,6 +162,7 @@ def test_node_installs_configured_margin_model() -> None:
     Test node installs the configured margin model on the account.
     """
     instrument = TestInstrumentProvider.audusd_sim()
+
     venue = BacktestVenueConfig(
         name="SIM",
         oms_type=OmsType.HEDGING,
@@ -98,14 +171,20 @@ def test_node_installs_configured_margin_model() -> None:
         starting_balances=["1_000_000 USD"],
         base_currency=Currency.from_str("USD"),
         default_leverage=Decimal(10),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
         margin_model=StandardMarginModel(),
     )
+
     config = BacktestRunConfig(
         venues=[venue],
         data=[],
         engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
         dispose_on_completion=False,
     )
+
     node = BacktestNode([config])
 
     try:
@@ -133,13 +212,19 @@ def test_node_uses_margin_account_default_leverage() -> None:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
         base_currency=Currency.from_str("USD"),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
+
     config = BacktestRunConfig(
         venues=[venue],
         data=[],
         engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
         dispose_on_completion=False,
     )
+
     node = BacktestNode([config])
 
     try:
@@ -161,25 +246,33 @@ def test_node_applies_configured_latency_model(tmp_path: Path) -> None:
     catalog = ParquetDataCatalog(str(catalog_path))
     quotes = _whipsaw_quotes(instrument, count=10)
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(quotes)
+    catalog.write_quotes(quotes)
+
     venue = BacktestVenueConfig(
         name="BINANCE",
         oms_type=OmsType.NETTING,
         account_type=AccountType.MARGIN,
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USDT"],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
         latency_model=StaticLatencyModel(base_latency_nanos=1_000_000_000),
     )
+
     data = BacktestDataConfig(
-        data_type="QuoteTick",
-        catalog_path=str(catalog_path),
+        data_type=NautilusDataType.QuoteTick,
+        catalog=DataCatalogConfig(path=str(catalog_path)),
         instrument_id=instrument.id,
     )
+
     config = BacktestRunConfig(
         venues=[venue],
         data=[data],
         engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
     )
+
     node = BacktestNode([config])
 
     try:
@@ -198,6 +291,68 @@ def test_node_applies_configured_latency_model(tmp_path: Path) -> None:
         result = node.run()[0]
 
         assert result.backtest_end == quotes[-1].ts_event + 1_000_000_000
+    finally:
+        node.dispose()
+
+
+def test_node_loads_every_instrument_class_from_one_instrument_config(tmp_path: Path) -> None:
+    """
+    Test an instrument data config loads definitions across instrument classes.
+    """
+    currency_pair = TestInstrumentProvider.audusd_sim()
+    equity = TestInstrumentProvider.aapl_equity()
+    catalog_path = tmp_path / "catalog"
+    catalog_path.mkdir()
+    ParquetDataCatalog(str(catalog_path)).write_instruments([currency_pair, equity])
+
+    venues = [
+        BacktestVenueConfig(
+            name="SIM",
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            book_type=BookType.L1_MBP,
+            starting_balances=["1_000_000 USD"],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal(0),
+            ),
+        ),
+        BacktestVenueConfig(
+            name="XNAS",
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            book_type=BookType.L1_MBP,
+            starting_balances=["1_000_000 USD"],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal(0),
+            ),
+        ),
+    ]
+
+    data = BacktestDataConfig(
+        data_type=NautilusDataType.Instrument,
+        catalog=DataCatalogConfig(path=str(catalog_path)),
+        instrument_ids=[currency_pair.id, equity.id],
+    )
+
+    config = BacktestRunConfig(
+        venues=venues,
+        data=[data],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+
+    try:
+        assert len(node.run()) == 1
+        cache = node.get_engine_cache(config.id)
+
+        assert sorted(str(instrument_id) for instrument_id in cache.instrument_ids()) == [
+            str(equity.id),
+            str(currency_pair.id),
+        ]
     finally:
         node.dispose()
 
@@ -341,12 +496,18 @@ def test_node_rejects_disposed_execution_algorithm_before_construction(
         account_type=AccountType.MARGIN,
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
+
     config = BacktestRunConfig(
         venues=[venue],
         data=[],
         engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
     )
+
     node = BacktestNode([config])
     constructor_calls: list[bool] = []
 
@@ -397,12 +558,10 @@ def test_node_streams_output_to_new_or_replaced_directory(
             run_analysis=False,
             instance_id=instance_id,
             streaming=StreamingConfig(
-                catalog_path=str(output_path),
-                fs_protocol="file",
+                writer_path=str(output_path),
                 flush_interval_ms=1,
                 replace_existing=replace_existing,
-                rotation_mode="SIZE",
-                max_file_size=1,
+                rotation_config=RotationConfig.size(1),
             ),
         ),
     )
@@ -421,16 +580,109 @@ def test_node_streams_output_to_new_or_replaced_directory(
         node.dispose()
 
 
+def test_engine_reset_reopens_streaming_writer(tmp_path: Path) -> None:
+    """
+    Test a reset engine streams the rows of its next run.
+    """
+    instance_id = UUID4()
+    output_path = tmp_path / "output"
+    instrument = TestInstrumentProvider.ethusdt_binance()
+    quotes = _whipsaw_quotes(instrument, count=3)
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            instance_id=instance_id,
+            streaming=StreamingConfig(writer_path=str(output_path), flush_interval_ms=1),
+        ),
+    )
+
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money.from_str("1_000_000 USDT")],
+        book_type=BookType.L1_MBP,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
+    )
+    engine.add_instrument(instrument)
+    engine.add_data(quotes)
+
+    try:
+        engine.run()
+        engine.reset()
+        engine.run()
+        streamed = ParquetDataCatalog(str(output_path)).read_backtest(str(instance_id))
+
+        assert streamed == [quote for quote in quotes for _ in range(2)]
+    finally:
+        engine.dispose()
+
+
+def test_engine_streaming_promotes_into_separate_catalog(tmp_path: Path) -> None:
+    """
+    Test streaming stages under the writer path and promotes into the catalog.
+    """
+    instance_id = UUID4()
+    writer_path = tmp_path / "stream"
+    catalog_path = tmp_path / "catalog"
+    instrument = TestInstrumentProvider.ethusdt_binance()
+    quotes = _whipsaw_quotes(instrument, count=3)
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            instance_id=instance_id,
+            streaming=StreamingConfig(
+                writer_path=str(writer_path),
+                catalog=DataCatalogConfig(path=str(catalog_path)),
+                data_types=[NautilusDataType.QuoteTick],
+            ),
+        ),
+    )
+
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money.from_str("1_000_000 USDT")],
+        book_type=BookType.L1_MBP,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
+    )
+    engine.add_instrument(instrument)
+    engine.add_data(quotes)
+
+    try:
+        engine.run()
+        promoted = ParquetDataCatalog(str(catalog_path)).query_quotes()
+
+        assert promoted == quotes
+        assert (writer_path / "backtest" / str(instance_id) / "quotes").is_dir()
+        assert not (catalog_path / "backtest").exists()
+    finally:
+        engine.dispose()
+
+
 def test_node_builds_with_configured_catalog(tmp_path: Path) -> None:
     """
     Test node construction registers an existing built-in catalog.
     """
     input_path = tmp_path / "input"
+
     engine = BacktestEngineConfig(
         bypass_logging=True,
         run_analysis=False,
         catalogs=[DataCatalogConfig(path=str(input_path), name="history")],
     )
+
     node, _, _, quotes = _build_component_node(
         tmp_path,
         quote_count=4,
@@ -467,6 +719,7 @@ def test_node_rejects_duplicate_configured_catalog_names(tmp_path: Path) -> None
     Test node construction rejects duplicate catalog names without panicking.
     """
     catalog = DataCatalogConfig(path=str(tmp_path), name="history")
+
     engine = BacktestEngineConfig(
         bypass_logging=True,
         run_analysis=False,
@@ -480,6 +733,70 @@ def test_node_rejects_duplicate_configured_catalog_names(tmp_path: Path) -> None
             engine=engine,
             raise_exception=True,
         )
+
+
+@pytest.mark.parametrize("raise_exception", [True, False])
+def test_node_run_fails_when_fill_cost_exceeds_cash_balance(
+    tmp_path: Path,
+    raise_exception: bool,
+) -> None:
+    """
+    Test a fill the cash account cannot pay for fails the run per the error policy.
+    """
+    instrument = TestInstrumentProvider.aapl_equity()
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([instrument])
+    catalog.write_quotes(
+        [
+            TestDataProviderPyo3.quote_tick(
+                instrument_id=instrument.id,
+                bid_price="99.99",
+                ask_price="100.00",
+                bid_size="250",
+                ask_size="250",
+            ),
+        ],
+    )
+
+    venue = BacktestVenueConfig(
+        name="XNAS",
+        oms_type="NETTING",
+        account_type="CASH",
+        starting_balances=["250_001 USD"],
+        book_type="L1_MBP",
+        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+    )
+
+    data = BacktestDataConfig(
+        data_type=NautilusDataType.QuoteTick,
+        catalog=DataCatalogConfig(path=str(tmp_path)),
+        instrument_id=instrument.id,
+    )
+
+    config = BacktestRunConfig(
+        venues=[venue],
+        data=[data],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        raise_exception=raise_exception,
+    )
+
+    node = BacktestNode([config])
+    node.build()
+    node.add_strategy(
+        config.id,
+        StreamingWhipsaw(
+            StreamingWhipsawConfig(instrument_id=str(instrument.id), trade_size="2500"),
+        ),
+    )
+
+    try:
+        if raise_exception:
+            with pytest.raises(RuntimeError, match=r"balance would become negative: -21\.50 USD"):
+                node.run()
+        else:
+            assert node.run() == []
+    finally:
+        node.dispose()
 
 
 def test_node_exposes_builtin_strategy_registration() -> None:
@@ -507,12 +824,18 @@ def test_node_venue_mismatch_raises() -> None:
         account_type=AccountType.MARGIN,
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
+
     data = BacktestDataConfig(
-        data_type="QuoteTick",
-        catalog_path="/data/catalog",
+        data_type=NautilusDataType.QuoteTick,
+        catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("BTC/USDT.BINANCE"),
     )
+
     config = BacktestRunConfig(venues=[venue], data=[data])
     with pytest.raises(RuntimeError, match="No venue config found for venue"):
         BacktestNode([config])
@@ -528,12 +851,18 @@ def test_node_repr() -> None:
         account_type=AccountType.MARGIN,
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
+
     data = BacktestDataConfig(
-        data_type="QuoteTick",
-        catalog_path="/data/catalog",
+        data_type=NautilusDataType.QuoteTick,
+        catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
     )
+
     config = BacktestRunConfig(venues=[venue], data=[data])
     node = BacktestNode([config])
     assert "BacktestNode" in repr(node)
@@ -549,12 +878,18 @@ def test_node_dispose() -> None:
         account_type=AccountType.MARGIN,
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
+
     data = BacktestDataConfig(
-        data_type="QuoteTick",
-        catalog_path="/data/catalog",
+        data_type=NautilusDataType.QuoteTick,
+        catalog=DataCatalogConfig(path="/data/catalog"),
         instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
     )
+
     config = BacktestRunConfig(venues=[venue], data=[data])
     node = BacktestNode([config])
     node.dispose()
@@ -585,12 +920,94 @@ def test_node_post_run_inspection_unknown_config_raises(
         account_type=AccountType.MARGIN,
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
+
     config = BacktestRunConfig(venues=[venue], data=[])
     node = BacktestNode([config])
 
-    with pytest.raises(RuntimeError, match="No engine for run config 'missing'"):
+    with pytest.raises(
+        RuntimeError,
+        match="No engine for run config 'missing': unknown run config ID",
+    ) as exc_info:
         getattr(node, method_name)("missing", *args)
+
+    assert config.id in str(exc_info.value)
+
+
+@pytest.mark.parametrize("build_state", ["not_built", "suppressed_failure", "raised_failure"])
+@pytest.mark.parametrize("method_name", ["get_engine_cache", "add_strategy_from_config"])
+def test_node_missing_engine_explains_build_requirement(
+    tmp_path: Path,
+    build_state: str,
+    method_name: str,
+) -> None:
+    """
+    Test missing engine diagnostics before building and after build failures.
+    """
+    venue = BacktestVenueConfig(
+        name="SIM",
+        oms_type=OmsType.HEDGING,
+        account_type=AccountType.MARGIN,
+        book_type=BookType.L1_MBP,
+        starting_balances=["1_000_000 USD"],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
+    )
+
+    data = BacktestDataConfig(
+        data_type=NautilusDataType.QuoteTick,
+        catalog=DataCatalogConfig(path=str(tmp_path)),
+        instrument_id=InstrumentId.from_str("AAA.SIM"),
+    )
+
+    config = BacktestRunConfig(
+        venues=[venue],
+        data=[data],
+        raise_exception=build_state == "raised_failure",
+    )
+
+    node = BacktestNode([config])
+
+    if build_state == "raised_failure":
+        with pytest.raises(RuntimeError, match="No instruments found"):
+            node.build()
+    elif build_state == "suppressed_failure":
+        node.build()
+
+    args = ()
+
+    if method_name == "add_strategy_from_config":
+        args = (
+            ImportableStrategyConfig(
+                strategy_path="tests.strategies.backtest_surface:StreamingWhipsaw",
+                config_path="tests.strategies.backtest_surface:StreamingWhipsawConfig",
+                config={"instrument_id": "AAA.SIM", "trade_size": "1.00000"},
+            ),
+        )
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"call build.*failed.*disposed",
+    ):
+        getattr(node, method_name)(config.id, *args)
+
+
+def test_node_inspection_after_dispose_explains_missing_engine(tmp_path: Path) -> None:
+    """
+    Test explicit disposal removes a previously usable engine.
+    """
+    node, config, _, _ = _build_component_node(tmp_path, quote_count=1)
+    node.get_engine_cache(config.id)
+    node.dispose()
+
+    with pytest.raises(RuntimeError, match="engine was disposed"):
+        node.get_engine_cache(config.id)
 
 
 def test_node_post_run_inspection_retains_exact_engine_state(tmp_path: Path) -> None:
@@ -603,7 +1020,7 @@ def test_node_post_run_inspection_retains_exact_engine_state(tmp_path: Path) -> 
     catalog = ParquetDataCatalog(str(catalog_path))
     quotes = _whipsaw_quotes(instrument, count=30)
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(quotes)
+    catalog.write_quotes(quotes)
     node, config = _build_ema_cross_node(
         str(catalog_path),
         instrument,
@@ -666,7 +1083,7 @@ def test_result_tearsheet_rejects_default_disposed_node_state(
     catalog_path.mkdir()
     catalog = ParquetDataCatalog(str(catalog_path))
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(_whipsaw_quotes(instrument, count=30))
+    catalog.write_quotes(_whipsaw_quotes(instrument, count=30))
     node, config = _build_ema_cross_node(str(catalog_path), instrument, chunk_size=7)
 
     try:
@@ -698,7 +1115,7 @@ def test_node_streaming_matches_oneshot_from_local_catalog(tmp_path: Path) -> No
     catalog = ParquetDataCatalog(str(catalog_path))
     quotes = _whipsaw_quotes(instrument, count=30)
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(quotes)
+    catalog.write_quotes(quotes)
 
     oneshot = _run_ema_cross_node(str(catalog_path), instrument, chunk_size=None)
     streaming = _run_ema_cross_node(str(catalog_path), instrument, chunk_size=7)
@@ -734,19 +1151,26 @@ def _build_component_node(
     catalog = ParquetDataCatalog(str(catalog_path))
     quotes = _whipsaw_quotes(instrument, count=quote_count)
     catalog.write_instruments([instrument])
-    catalog.write_quote_ticks(quotes)
+    catalog.write_quotes(quotes)
+
     venue = BacktestVenueConfig(
         name="BINANCE",
         oms_type="NETTING",
         account_type="MARGIN",
         starting_balances=["1_000_000 USDT"],
         book_type="L1_MBP",
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
+
     data = BacktestDataConfig(
-        data_type="QuoteTick",
-        catalog_path=str(catalog_path),
+        data_type=NautilusDataType.QuoteTick,
+        catalog=DataCatalogConfig(path=str(catalog_path)),
         instrument_id=instrument.id,
     )
+
     config = BacktestRunConfig(
         venues=[venue],
         data=[data],
@@ -754,6 +1178,7 @@ def _build_component_node(
         dispose_on_completion=False,
         raise_exception=raise_exception,
     )
+
     node = BacktestNode([config])
     node.build()
     return node, config, instrument, quotes
@@ -771,12 +1196,18 @@ def _build_ema_cross_node(
         account_type=AccountType.MARGIN,
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USDT"],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
+
     data = BacktestDataConfig(
-        data_type="QuoteTick",
-        catalog_path=catalog_path,
+        data_type=NautilusDataType.QuoteTick,
+        catalog=DataCatalogConfig(path=catalog_path),
         instrument_id=instrument.id,
     )
+
     config = BacktestRunConfig(
         venues=[venue],
         data=[data],
@@ -784,6 +1215,7 @@ def _build_ema_cross_node(
         chunk_size=chunk_size,
         dispose_on_completion=dispose_on_completion,
     )
+
     node = BacktestNode([config])
     node.build()
     node.add_builtin_strategy(

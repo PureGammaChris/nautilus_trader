@@ -13,6 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::python::config_error_to_pyvalue_err;
 use nautilus_core::{python::to_pyvalue_err, string::secret::SecretString};
 use nautilus_model::{data::BarSpecification, identifiers::InstrumentId};
 use pyo3::prelude::*;
@@ -26,8 +27,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl TardisInstrumentMiniInfo {
     /// Instrument definition information necessary for stream parsing.
     #[new]
@@ -84,14 +85,14 @@ impl TardisInstrumentMiniInfo {
 /// # Errors
 ///
 /// Returns an error if the bar aggregation kind is unsupported.
-#[pyfunction(name = "bar_spec_to_tardis_trade_bar_string")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.tardis")]
+#[pyfunction(name = "bar_spec_to_tardis_trade_bar_string")]
 pub fn py_bar_spec_to_tardis_trade_bar_string(bar_spec: &BarSpecification) -> PyResult<String> {
     bar_spec_to_tardis_trade_bar_string(bar_spec).map_err(to_pyvalue_err)
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl TardisDataClientConfig {
     /// Configuration for the Tardis data client.
     #[new]
@@ -103,7 +104,9 @@ impl TardisDataClientConfig {
         options = None,
         stream_options = None,
         extract_bbo_as_quotes = None,
+        tardis_http_url = None,
     ))]
+    #[expect(clippy::too_many_arguments)]
     fn py_new(
         api_key: Option<String>,
         tardis_ws_url: Option<String>,
@@ -112,18 +115,24 @@ impl TardisDataClientConfig {
         options: Option<Vec<ReplayNormalizedRequestOptions>>,
         stream_options: Option<Vec<StreamNormalizedRequestOptions>>,
         extract_bbo_as_quotes: Option<bool>,
-    ) -> Self {
+        tardis_http_url: Option<String>,
+    ) -> PyResult<Self> {
         let defaults = Self::default();
-        Self {
+
+        let config = Self {
             api_key: api_key.map(SecretString::from),
             tardis_ws_url: tardis_ws_url.map(SecretString::from),
+            tardis_http_url: tardis_http_url.map(SecretString::from),
             proxy_url: proxy_url.map(SecretString::from),
             normalize_symbols: normalize_symbols.unwrap_or(defaults.normalize_symbols),
             book_snapshot_output: defaults.book_snapshot_output,
             extract_bbo_as_quotes: extract_bbo_as_quotes.unwrap_or(defaults.extract_bbo_as_quotes),
             options: options.unwrap_or_default(),
             stream_options: stream_options.unwrap_or_default(),
-        }
+        };
+
+        config.validate().map_err(config_error_to_pyvalue_err)?;
+        Ok(config)
     }
 
     #[getter]

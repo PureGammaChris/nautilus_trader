@@ -16,8 +16,8 @@
 //! Static transport and lifecycle configuration for WebSocket connections.
 //!
 //! [`WebSocketConfig`] selects the endpoint, upgrade headers, heartbeat and idle detection,
-//! reconnect policy, transport backend, and optional proxy. Runtime handlers and rate limiting are
-//! supplied through the client builders instead.
+//! reconnect policy, inbound size limits, transport backend, and optional proxy. Runtime handlers
+//! and rate limiting are supplied through the client builders instead.
 //!
 //! # Reconnection strategy
 //!
@@ -33,7 +33,10 @@ use std::{fmt::Debug, num::NonZeroU32, time::Duration};
 use nautilus_core::string::secret::REDACTED;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{NetworkConfigError, NetworkConfigResult};
+use crate::{
+    backoff::BACKOFF_FACTOR_RANGE,
+    error::{NetworkConfigError, NetworkConfigResult},
+};
 
 /// WebSocket transport backend selection.
 ///
@@ -50,16 +53,16 @@ use crate::error::{NetworkConfigError, NetworkConfigResult};
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.network")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.network",
         eq,
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.network")
 )]
 #[allow(
     clippy::unsafe_derive_deserialize,
@@ -129,7 +132,7 @@ pub struct WebSocketConfig {
     /// Bounds three things: the initial connection attempt, each reconnect attempt, and how long a
     /// send waits for the client to become active again. A short value therefore makes sends give
     /// up early during a reconnect as well as failing a connection attempt faster; keep it above
-    /// the reconnect backoff.
+    /// the reconnect backoff. The client has no separate send-wait timeout.
     ///
     /// Only applies to handler mode and must be non-zero when set. Stream mode ignores this field
     /// and bounds its connection attempt at 10 seconds.
@@ -160,8 +163,9 @@ pub struct WebSocketConfig {
     /// Only applies to handler mode. Stream mode ignores this field.
     ///
     /// - `None`: Unlimited reconnection attempts (default, recommended for production).
-    /// - `Some(n)`: Transitions to CLOSED once `n` consecutive reconnect attempts have either
-    ///   failed or established connections active for less than 10 seconds.
+    /// - `Some(0)`: Disables reconnection; any reconnect trigger closes the client.
+    /// - `Some(n)` for `n > 0`: Transitions to CLOSED once `n` consecutive reconnect attempts have
+    ///   either failed or established connections active for less than 10 seconds.
     #[serde(default)]
     pub reconnect_max_attempts: Option<u32>,
     /// The dead-peer timeout (seconds) for the read task.
@@ -171,7 +175,8 @@ pub struct WebSocketConfig {
     ///
     /// When set, the read task stops and triggers reconnection if no inbound frame of any kind
     /// arrives within this duration. Ping and Pong both refresh it, so this detects a peer that has
-    /// gone silent rather than one whose feed is merely quiet. Set it above
+    /// gone silent rather than one whose feed is merely quiet. Continuation frames refresh it
+    /// before their message is complete. Set it above
     /// [`Self::heartbeat_interval_secs`] so a healthy connection cannot trip it; three intervals is
     /// the usual choice, tolerating two lost replies.
     ///
@@ -202,6 +207,15 @@ pub struct WebSocketConfig {
     /// Only applies to handler mode; stream mode ignores this field.
     #[serde(default)]
     pub idle_timeout_ms: Option<u64>,
+    /// The maximum number of outstanding ordinary messages, including queued, in-flight, and replay messages.
+    ///
+    /// Ownership-bound sends, keepalives, and control frames share a separate allowance of the same size,
+    /// so authentication can proceed when replay fills the ordinary allowance.
+    ///
+    /// Defaults to 1,024. Sends fail immediately when full. Must be positive and no greater
+    /// than [`tokio::sync::Semaphore::MAX_PERMITS`]. This bounds message count, not payload bytes.
+    #[serde(default)]
+    pub writer_capacity: Option<usize>,
     /// The transport backend to use for the WebSocket connection.
     ///
     /// Defaults to [`TransportBackend::Sockudo`] when the `transport-sockudo`
@@ -218,6 +232,23 @@ pub struct WebSocketConfig {
     /// `http://` and `https://` schemes; SOCKS schemes are not yet supported.
     #[serde(default)]
     pub proxy_url: Option<String>,
+    /// Maximum size in bytes of one inbound WebSocket message.
+    ///
+    /// `None` passes the selected backend's default message cap of 64 MiB. The cap applies to
+    /// single-frame and fragmented messages. `Some(0)` is rejected. A message that exceeds this cap
+    /// and fits in the frame cap fails the read with `MessageTooLarge`. This cap does not bound
+    /// per-frame memory: both backends apply it after the frame payload is read. Set
+    /// `max_frame_size_bytes` for that bound.
+    #[serde(default)]
+    pub max_message_size_bytes: Option<usize>,
+    /// Maximum size in bytes of one inbound WebSocket frame payload, excluding the frame header.
+    ///
+    /// `None` keeps the selected backend's default of 16 MiB. `Some(0)` is rejected. Sockudo reports
+    /// a frame that exceeds the cap as `FrameTooLarge`, including a fully buffered small frame.
+    /// Tungstenite uses one capacity error for both limits, so every frame breach is
+    /// `MessageTooLarge`. On Sockudo, a frame that exceeds this cap fails before the message cap.
+    #[serde(default)]
+    pub max_frame_size_bytes: Option<usize>,
 }
 
 impl Debug for WebSocketConfig {
@@ -230,6 +261,7 @@ impl Debug for WebSocketConfig {
             )
             .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
             .field("heartbeat_payload", &self.heartbeat_payload)
+            .field("writer_capacity", &self.writer_capacity)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .field(
                 "reconnect_delay_initial_ms",
@@ -243,6 +275,8 @@ impl Debug for WebSocketConfig {
             .field("idle_timeout_ms", &self.idle_timeout_ms)
             .field("backend", &self.backend)
             .field("proxy_url", &self.proxy_url.as_ref().map(|_| REDACTED))
+            .field("max_message_size_bytes", &self.max_message_size_bytes)
+            .field("max_frame_size_bytes", &self.max_frame_size_bytes)
             .finish()
     }
 }
@@ -252,8 +286,7 @@ impl<S: web_socket_config_builder::IsComplete> WebSocketConfigBuilder<S> {
     ///
     /// # Errors
     ///
-    /// Returns a [`NetworkConfigError`] if any field fails validation
-    /// (see [`WebSocketConfig::validate`]).
+    /// Returns an error if any field fails validation (see [`WebSocketConfig::validate`]).
     pub fn build(self) -> NetworkConfigResult<WebSocketConfig> {
         let config = self.build_inner();
         config.validate()?;
@@ -266,11 +299,21 @@ impl WebSocketConfig {
     ///
     /// # Errors
     ///
-    /// Returns a [`NetworkConfigError`] if `url` is empty, the heartbeat interval or a
-    /// reconnection timing field is not positive, `reconnect_backoff_factor` is outside
-    /// `[1.0, 100.0]`, or `reconnect_delay_initial_ms` exceeds `reconnect_delay_max_ms`.
+    /// Returns an error if:
+    /// - The URL is empty or whitespace.
+    /// - The `writer_capacity` is outside `[1, Semaphore::MAX_PERMITS]`.
+    /// - Any of `heartbeat_interval_secs`, `connect_timeout_ms`, `heartbeat_timeout_secs`,
+    ///   `idle_timeout_ms`, `reconnect_delay_initial_ms`, `reconnect_delay_max_ms`,
+    ///   `max_message_size_bytes`, or `max_frame_size_bytes` is zero.
+    /// - Both heartbeat values are set and `heartbeat_timeout_secs` does not exceed
+    ///   `heartbeat_interval_secs`.
+    /// - The `reconnect_backoff_factor` is outside `[1.0, 100.0]`.
+    /// - The `reconnect_delay_initial_ms` exceeds `reconnect_delay_max_ms`.
     pub fn validate(&self) -> NetworkConfigResult<()> {
         let mut errors = Vec::new();
+        if let Err(e) = crate::writer::validate_capacity(self.writer_capacity) {
+            errors.push(e);
+        }
 
         if self.url.trim().is_empty() {
             errors.push(NetworkConfigError::invalid("url", "must not be empty"));
@@ -321,12 +364,30 @@ impl WebSocketConfig {
             }
         }
 
+        for (field, value) in [
+            ("max_message_size_bytes", self.max_message_size_bytes),
+            ("max_frame_size_bytes", self.max_frame_size_bytes),
+        ] {
+            if let Some(value) = value
+                && value == 0
+            {
+                errors.push(NetworkConfigError::invalid(
+                    field,
+                    format!("must be positive, was {value}"),
+                ));
+            }
+        }
+
         if let Some(factor) = self.reconnect_backoff_factor
-            && !(1.0..=100.0).contains(&factor)
+            && !BACKOFF_FACTOR_RANGE.contains(&factor)
         {
             errors.push(NetworkConfigError::invalid(
                 "reconnect_backoff_factor",
-                format!("must be in range [1.0, 100.0], was {factor}"),
+                format!(
+                    "must be in range [{:?}, {:?}], was {factor}",
+                    BACKOFF_FACTOR_RANGE.start(),
+                    BACKOFF_FACTOR_RANGE.end()
+                ),
             ));
         }
 
@@ -374,8 +435,8 @@ impl WebSocketConfig {
 pub struct InitialConnectRetryPolicy {
     /// Maximum number of connection attempts, including the first attempt.
     ///
-    /// This is an upper bound rather than a promise: a failure classified as permanent returns
-    /// before the bound is reached.
+    /// A value of 1 disables retries. This is an upper bound rather than a promise: a failure
+    /// classified as permanent returns before the bound is reached.
     pub max_attempts: NonZeroU32,
     /// Delay before the second connection attempt.
     pub delay_initial: Duration,
@@ -424,6 +485,26 @@ mod tests {
     }
 
     #[rstest]
+    fn test_deserialize_websocket_config_defaults_inbound_size_limits() {
+        let config = serde_json::from_value::<WebSocketConfig>(json!({
+            "url": "wss://example.com/ws",
+        }))
+        .unwrap();
+
+        assert_eq!(config.max_message_size_bytes, None);
+        assert_eq!(config.max_frame_size_bytes, None);
+    }
+
+    #[rstest]
+    fn test_validate_accepts_positive_inbound_size_limits() {
+        let mut config = valid_config();
+        config.max_message_size_bytes = Some(1);
+        config.max_frame_size_bytes = Some(1);
+
+        assert!(config.validate().is_ok());
+    }
+
+    #[rstest]
     fn test_validate_accepts_zero_jitter() {
         let mut config = valid_config();
         config.reconnect_jitter_ms = Some(0);
@@ -432,6 +513,8 @@ mod tests {
     }
 
     #[rstest]
+    #[case::writer_capacity_zero(|c: &mut WebSocketConfig| c.writer_capacity = Some(0), "writer_capacity")]
+    #[case::writer_capacity_excess(|c: &mut WebSocketConfig| c.writer_capacity = Some(usize::MAX), "writer_capacity")]
     #[case::empty_url(|c: &mut WebSocketConfig| c.url = String::new(), "url")]
     #[case::heartbeat_interval(|c: &mut WebSocketConfig| c.heartbeat_interval_secs = Some(0), "heartbeat_interval_secs")]
     #[case::heartbeat_timeout_below_interval(|c: &mut WebSocketConfig| { c.heartbeat_interval_secs = Some(30); c.heartbeat_timeout_secs = Some(30); }, "heartbeat_timeout_secs")]
@@ -440,6 +523,8 @@ mod tests {
     #[case::reconnect_delay_max(|c: &mut WebSocketConfig| c.reconnect_delay_max_ms = Some(0), "reconnect_delay_max_ms")]
     #[case::heartbeat_timeout_zero(|c: &mut WebSocketConfig| c.heartbeat_timeout_secs = Some(0), "heartbeat_timeout_secs")]
     #[case::idle_timeout(|c: &mut WebSocketConfig| c.idle_timeout_ms = Some(0), "idle_timeout_ms")]
+    #[case::message_size(|c: &mut WebSocketConfig| c.max_message_size_bytes = Some(0), "max_message_size_bytes")]
+    #[case::frame_size(|c: &mut WebSocketConfig| c.max_frame_size_bytes = Some(0), "max_frame_size_bytes")]
     fn test_validate_rejects_invalid_field(
         #[case] mutate: fn(&mut WebSocketConfig),
         #[case] expected_field: &str,
@@ -469,9 +554,12 @@ mod tests {
             .validate()
             .expect_err("invalid backoff factor should be rejected");
 
-        assert!(
-            matches!(err, NetworkConfigError::Invalid { field, .. } if field == "reconnect_backoff_factor")
-        );
+        assert!(matches!(
+            err,
+            NetworkConfigError::Invalid { field, reason }
+                if field == "reconnect_backoff_factor"
+                    && reason == format!("must be in range [1.0, 100.0], was {factor}")
+        ));
     }
 
     #[rstest]

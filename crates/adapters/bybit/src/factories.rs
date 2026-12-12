@@ -18,7 +18,7 @@
 use std::{any::Any, cell::RefCell, rc::Rc};
 
 #[cfg(test)]
-use nautilus_common::clock::TestClock;
+use nautilus_common::clock::VirtualClock;
 use nautilus_common::{
     cache::CacheView,
     clients::{DataClient, ExecutionClient},
@@ -54,7 +54,7 @@ impl ClientConfig for BybitExecutionClientConfig {
 }
 
 /// Factory for creating Bybit data clients.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", from_py_object)
@@ -112,7 +112,7 @@ impl DataClientFactory for BybitDataClientFactory {
 }
 
 /// Factory for creating Bybit execution clients.
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.bybit", from_py_object)
@@ -256,7 +256,7 @@ mod tests {
             "BYBIT-TEST",
             &config,
             cache.into(),
-            Rc::new(RefCell::new(TestClock::new())),
+            Rc::new(RefCell::new(VirtualClock::new())),
         );
         assert!(result.is_ok());
 
@@ -281,7 +281,7 @@ mod tests {
             "BYBIT-DERIV",
             &config,
             cache.into(),
-            Rc::new(RefCell::new(TestClock::new())),
+            Rc::new(RefCell::new(VirtualClock::new())),
         );
         result.unwrap();
     }
@@ -298,7 +298,7 @@ mod tests {
             "BYBIT-TEST",
             &wrong_config,
             cache.into(),
-            Rc::new(RefCell::new(TestClock::new())),
+            Rc::new(RefCell::new(VirtualClock::new())),
         );
         assert!(result.is_err());
         assert!(

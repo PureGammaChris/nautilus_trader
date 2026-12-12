@@ -30,8 +30,8 @@ pub struct OrderBookDeltaDataWrangler {
     metadata: HashMap<String, String>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderBookDeltaDataWrangler {
     #[new]
     fn py_new(instrument_id: &str, price_precision: u8, size_precision: u8) -> PyResult<Self> {
@@ -68,6 +68,7 @@ impl OrderBookDeltaDataWrangler {
     ) -> PyResult<Vec<OrderBookDelta>> {
         // Create a StreamReader (from Arrow IPC)
         let cursor = Cursor::new(data);
+
         let reader = match StreamReader::try_new(cursor, None) {
             Ok(reader) => reader,
             Err(e) => return Err(to_pyvalue_err(e)),

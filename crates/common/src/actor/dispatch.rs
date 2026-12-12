@@ -13,11 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Private callback accounting and causal context; queued actor delivery remains inactive.
+//! Callback accounting, publication order, and causal context for queued delivery.
 
-#![allow(
-    dead_code,
-    reason = "runtime activation requires safe native and Python drain boundaries"
+#![cfg_attr(
+    not(feature = "live"),
+    allow(
+        dead_code,
+        reason = "only the live runner transfers command contexts between threads"
+    )
 )]
 
 use std::{
@@ -31,33 +34,56 @@ use std::{
 use ahash::AHashMap;
 
 const MAX_PENDING: usize = 65_536;
-const MAX_KNOWN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_KNOWN_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CHAIN: usize = 1_048_576;
 const CHAIN_BYTES: usize = size_of::<Chain>() + 2 * size_of::<usize>();
+const SLOT_BYTES: usize = size_of::<Slot>() + 2 * size_of::<usize>();
 
 thread_local! {
     static COMMAND_CONTEXTS: RefCell<Option<CommandContexts>> = const { RefCell::new(None) };
     static DISPATCH: RefCell<Dispatcher> = RefCell::new(Dispatcher::default());
+    static QUEUED: Cell<bool> = const { Cell::new(false) };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DispatchError {
+/// A callback admission, delivery, or boundary failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DispatchError {
+    #[error("Callback storage limit exceeded")]
     Overflow,
+    #[error("Invalid callback destination")]
     InvalidDestination,
+    #[error("Callback publication sequence exhausted")]
     SequenceExhausted,
+    #[error("Callback publication unwound")]
     PublicationUnwound,
+    #[error("Callback delivery unwound")]
     DeliveryUnwound,
+    #[error("Callback runtime unwound")]
+    RuntimeUnwound,
+    #[error("Callback chain delivery limit exceeded")]
     Runaway,
+    #[error("Callback delivery stalled at a safe boundary")]
+    Stalled,
+    #[error("Callback work or access is still active")]
     Active,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DrainResult {
+    pub(super) status: DrainStatus,
     pub(super) delivered: usize,
-    pub(super) pending: bool,
 }
 
-pub(super) struct PublicationScope {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DrainStatus {
+    Empty,
+    BudgetExhausted,
+    Deferred,
+    Reserved,
+    Busy,
+}
+
+pub(crate) struct PublicationScope {
     active: bool,
     previous: Option<u64>,
     previous_chain: Option<Rc<Chain>>,
@@ -65,12 +91,13 @@ pub(super) struct PublicationScope {
 }
 
 impl PublicationScope {
-    pub(super) fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         let previous = DISPATCH.try_with(|state| {
             let mut state = state.borrow_mut();
             let ordinal = state.sequence();
             state.depth += 1;
             let previous_chain = state.current.clone();
+
             (
                 std::mem::replace(&mut state.publication, ordinal),
                 previous_chain,
@@ -96,7 +123,6 @@ impl Drop for PublicationScope {
                 let mut state = state.borrow_mut();
                 state.publication = self.previous;
                 state.depth -= 1;
-
                 if (state.depth == 0 && state.chain_depth == 0) || self.previous_chain.is_some() {
                     state.current = self.previous_chain.take();
                 }
@@ -118,29 +144,26 @@ pub(super) fn reserve<T: 'static>(heap_bytes: usize) -> Option<Admission<T>> {
                 return None;
             }
 
-            let chain = state.chain()?;
-            let bytes = heap_bytes
-                .checked_add(size_of::<Delivery<T>>())
-                .and_then(|bytes| bytes.checked_add(size_of::<Slot>() + 2 * size_of::<usize>()));
-            let capacity = state.pending.capacity().max(state.pending.len() + 1);
+            let reusable = state.can_reuse_storage();
 
-            let Some(bytes) = bytes.filter(|bytes| state.fits(*bytes, capacity)) else {
-                state.fail(DispatchError::Overflow);
-                return None;
+            let chain = state.chain_with_storage(reusable)?;
+            let idle_slot = if reusable {
+                state.idle_slot.take()
+            } else {
+                None
             };
 
+            let bytes = heap_bytes
+                .checked_add(size_of::<Delivery<T>>())
+                .and_then(|bytes| bytes.checked_add(SLOT_BYTES));
+            let (bytes, capacity) = state.plan_admission(bytes)?;
             let publication = match state.publication {
                 Some(value) => value,
                 None => state.sequence()?,
             };
 
             let key = (publication, state.sequence()?);
-            if state.pending.try_reserve_exact(1).is_err()
-                || !state.fits(bytes, state.pending.capacity())
-            {
-                state.fail(DispatchError::Overflow);
-                return None;
-            }
+            state.reserve_pending(bytes, capacity)?;
 
             let accounting = state.accounting.clone();
             accounting.count.set(accounting.count.get() + 1);
@@ -149,15 +172,22 @@ pub(super) fn reserve<T: 'static>(heap_bytes: usize) -> Option<Admission<T>> {
                 .reservations
                 .set(accounting.reservations.get() + 1);
 
-            let slot = Rc::new(Slot {
-                state: RefCell::new(SlotState::Reserved),
-                chain,
-                bytes,
-                accounting,
-            });
+            let slot = if let Some(mut idle_slot) = idle_slot {
+                let idle = Rc::get_mut(&mut idle_slot).expect("idle slot is uniquely owned");
+                idle.chain = Some(chain);
+                idle.bytes = bytes;
+                idle.accounting = accounting;
+                idle_slot
+            } else {
+                Rc::new(Slot {
+                    chain: Some(chain),
+                    accounting,
+                    state: RefCell::new(SlotState::Reserved),
+                    bytes,
+                })
+            };
 
-            let position = state.pending.partition_point(|(queued, _)| queued < &key);
-            state.pending.insert(position, (key, slot.clone()));
+            state.insert_pending(key, slot.clone());
             Some(Admission {
                 slot,
                 marker: std::marker::PhantomData,
@@ -193,38 +223,87 @@ impl<T> Drop for Admission<T> {
     }
 }
 
+// Callers must release enclosing component, engine, and cache borrows before entering
+pub(super) fn drain_at_boundary(budget: usize) -> Result<DrainResult, DispatchError> {
+    drain_at_boundary_with_start(budget, || {})
+}
+
+#[inline]
+pub(super) fn boundary_is_idle() -> bool {
+    DISPATCH
+        .try_with(|state| {
+            state
+                .try_borrow_mut()
+                .is_ok_and(|state| matches!(state.drain_entry(), Ok(Some(DrainStatus::Empty))))
+        })
+        .unwrap_or(false)
+}
+
+pub(super) fn drain_at_boundary_with_start(
+    budget: usize,
+    start: impl FnOnce(),
+) -> Result<DrainResult, DispatchError> {
+    let result = drain_with_start(budget, start)?;
+    match result.status {
+        DrainStatus::Deferred | DrainStatus::Reserved => Err(DispatchError::Active),
+        DrainStatus::Busy => {
+            record_failure(DispatchError::Stalled);
+            Err(DispatchError::Stalled)
+        }
+        DrainStatus::Empty | DrainStatus::BudgetExhausted => Ok(result),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn drain(budget: usize) -> Result<DrainResult, DispatchError> {
-    let entered = DISPATCH
+    drain_with_start(budget, || {})
+}
+
+fn drain_with_start(budget: usize, start: impl FnOnce()) -> Result<DrainResult, DispatchError> {
+    let status = DISPATCH
         .try_with(|state| {
             let mut state = state.borrow_mut();
-            if let Some(e) = state.error {
-                return Err(e);
+            let status = state.drain_entry()?;
+            if status.is_none() {
+                state.draining = true;
             }
 
-            if state.draining || state.clearing || state.depth != 0 || super::access::is_active() {
-                return Ok(false);
-            }
-
-            state.draining = true;
-            Ok(true)
+            Ok(status)
         })
-        .unwrap_or(Ok(false))?;
+        .unwrap_or(Ok(Some(DrainStatus::Deferred)));
 
-    if !entered {
-        return Ok(DrainResult {
-            delivered: 0,
-            pending: has_pending(),
-        });
+    match status {
+        Ok(None) => drain_pending(budget, start),
+        Ok(Some(status)) => {
+            if status != DrainStatus::Empty {
+                start();
+            }
+
+            Ok(DrainResult {
+                status,
+                delivered: 0,
+            })
+        }
+        Err(e) => {
+            start();
+            Err(e)
+        }
     }
+}
 
+// Keep the delivery loop's stack frame off the idle path
+#[inline(never)]
+fn drain_pending(budget: usize, start: impl FnOnce()) -> Result<DrainResult, DispatchError> {
     let _scope = DrainScope;
+    start();
+
     let mut delivered = 0;
     let mut processed = 0;
+    let mut status = DrainStatus::BudgetExhausted;
+
     while processed < budget {
         let slot = DISPATCH.with_borrow_mut(|state| {
-            if let Some(e) = state.error {
-                return Err(e);
-            }
+            state.check_failure()?;
 
             Ok(state.pending.front().map(|(_, slot)| slot.clone()))
         })?;
@@ -233,13 +312,16 @@ pub(super) fn drain(budget: usize) -> Result<DrainResult, DispatchError> {
             break;
         };
 
-        let _chain = ChainScope::enter(Some(slot.chain.clone()));
+        let _chain = ChainScope::enter(Some(slot.chain().clone()));
         let pending = std::mem::replace(&mut *slot.state.borrow_mut(), SlotState::Reserved);
         match pending {
-            SlotState::Reserved => break,
+            SlotState::Reserved => {
+                status = DrainStatus::Reserved;
+                break;
+            }
             SlotState::Cancelled => {}
             SlotState::Ready(mut delivery) => {
-                if slot.chain.delivered.get() >= MAX_CHAIN {
+                if slot.chain().delivered.get() >= MAX_CHAIN {
                     *slot.state.borrow_mut() = SlotState::Ready(delivery);
                     record_failure(DispatchError::Runaway);
                     return Err(DispatchError::Runaway);
@@ -247,97 +329,39 @@ pub(super) fn drain(budget: usize) -> Result<DrainResult, DispatchError> {
 
                 if !delivery.run() {
                     *slot.state.borrow_mut() = SlotState::Ready(delivery);
+                    status = DrainStatus::Busy;
                     break;
                 }
 
                 // Callback-local guards end before the owned capture is destroyed
                 drop(delivery);
                 delivered += 1;
-                slot.chain.delivered.set(slot.chain.delivered.get() + 1);
+                slot.chain().delivered.set(slot.chain().delivered.get() + 1);
             }
         }
 
         processed += 1;
-        let removed = DISPATCH.with_borrow_mut(|state| state.pending.pop_front());
-        drop(removed);
         drop(slot);
+        let removed = DISPATCH.with_borrow_mut(Dispatcher::retire);
+        drop(removed);
     }
 
     DISPATCH.with_borrow_mut(|state| {
-        if let Some(e) = state.error {
-            return Err(e);
-        }
+        state.check_failure()?;
 
         Ok(DrainResult {
+            status: if state.pending.is_empty() {
+                DrainStatus::Empty
+            } else {
+                status
+            },
             delivered,
-            pending: !state.pending.is_empty(),
         })
     })
 }
 
-pub(super) fn retain(bytes: usize) -> Option<RetainedStorage> {
-    DISPATCH
-        .try_with(|state| {
-            let mut state = state.borrow_mut();
-            if state.error.is_some() || state.clearing {
-                return None;
-            }
-
-            let chain = state.chain()?;
-
-            if !state.fits(bytes, state.pending.capacity()) {
-                state.fail(DispatchError::Overflow);
-                return None;
-            }
-
-            let accounting = state.accounting.clone();
-            accounting.count.set(accounting.count.get() + 1);
-            accounting.bytes.set(accounting.bytes.get() + bytes);
-            Some(RetainedStorage {
-                chain,
-                accounting,
-                bytes,
-            })
-        })
-        .ok()
-        .flatten()
-}
-
 pub(super) fn record_failure(error: DispatchError) {
     let _ = DISPATCH.try_with(|state| state.borrow_mut().fail(error));
-}
-
-pub(super) struct RetainedStorage {
-    chain: Rc<Chain>,
-    accounting: Rc<Accounting>,
-    bytes: usize,
-}
-
-impl RetainedStorage {
-    pub(super) fn with_chain<T>(&self, run: impl FnOnce() -> T) -> T {
-        let _scope = ChainScope::enter(Some(self.chain.clone()));
-        run()
-    }
-
-    pub(super) fn grow(&mut self, bytes: usize) -> Option<()> {
-        if bytes == 0 {
-            return Some(());
-        }
-
-        let mut extra = self.with_chain(|| retain(bytes))?;
-        self.bytes += bytes;
-        extra.bytes = 0;
-        Some(())
-    }
-}
-
-impl Drop for RetainedStorage {
-    fn drop(&mut self) {
-        self.accounting.count.set(self.accounting.count.get() - 1);
-        self.accounting
-            .bytes
-            .set(self.accounting.bytes.get() - self.bytes);
-    }
 }
 
 pub(super) fn failure() -> Option<DispatchError> {
@@ -347,6 +371,15 @@ pub(super) fn failure() -> Option<DispatchError> {
         .flatten()
 }
 
+pub(super) fn queued() -> bool {
+    QUEUED.try_with(Cell::get).unwrap_or(false)
+}
+
+pub(super) fn set_queued(queued: bool) {
+    let _ = QUEUED.try_with(|state| state.set(queued));
+}
+
+#[cfg(test)]
 pub(super) fn has_pending() -> bool {
     collect_command_contexts();
 
@@ -388,9 +421,22 @@ pub(super) fn clear() -> Result<(), DispatchError> {
         })
         .unwrap_or(Ok(None))?;
 
-    if let Some(previous) = previous {
+    if let Some(mut previous) = previous {
         let _scope = ClearScope;
+
+        let pending = if previous.pending.capacity() >= MAX_PENDING {
+            let mut pending = std::mem::take(&mut previous.pending);
+            pending.clear();
+            Some(pending)
+        } else {
+            None
+        };
+
         drop(previous);
+
+        if let Some(pending) = pending {
+            DISPATCH.with_borrow_mut(|state| state.pending = pending);
+        }
     }
 
     Ok(())
@@ -418,21 +464,36 @@ enum SlotState {
 }
 
 struct Slot {
-    chain: Rc<Chain>,
+    chain: Option<Rc<Chain>>,
+    accounting: Rc<Accounting>,
     state: RefCell<SlotState>,
     bytes: usize,
-    accounting: Rc<Accounting>,
 }
 
-impl Drop for Slot {
-    fn drop(&mut self) {
-        // Drop captures before returning their storage charge, without borrowing shared state
-        let pending = std::mem::replace(self.state.get_mut(), SlotState::Cancelled);
+impl Slot {
+    fn chain(&self) -> &Rc<Chain> {
+        self.chain.as_ref().expect("active slot has a root")
+    }
+
+    fn release(&mut self) {
+        let Some(chain) = self.chain.take() else {
+            return;
+        };
+
+        // Drop captures before returning their charge
+        let pending = std::mem::replace(self.state.get_mut(), SlotState::Reserved);
         drop(pending);
         self.accounting.count.set(self.accounting.count.get() - 1);
         self.accounting
             .bytes
             .set(self.accounting.bytes.get() - self.bytes);
+        drop(chain);
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -447,6 +508,8 @@ struct Accounting {
 #[derive(Default)]
 struct Dispatcher {
     pending: VecDeque<((u64, u64), Rc<Slot>)>,
+    idle_slot: Option<Rc<Slot>>,
+    idle_root: Option<Rc<Chain>>,
     accounting: Rc<Accounting>,
     sequence: u64,
     publication: Option<u64>,
@@ -459,13 +522,41 @@ struct Dispatcher {
 }
 
 impl Dispatcher {
+    fn can_reuse_storage(&mut self) -> bool {
+        !self.draining
+            && self.pending.is_empty()
+            && self.current.is_none()
+            && self
+                .idle_root
+                .as_mut()
+                .is_none_or(|root| Rc::get_mut(root).is_some())
+    }
+
     fn chain(&mut self) -> Option<Rc<Chain>> {
+        self.chain_with_storage(false)
+    }
+
+    fn chain_with_storage(&mut self, reusable: bool) -> Option<Rc<Chain>> {
         if self.error.is_some() || self.clearing {
             return None;
         }
 
         if let Some(chain) = &self.current {
             return Some(chain.clone());
+        }
+
+        if reusable
+            && self.accounting.count.get() < MAX_PENDING
+            && let Some(root) = self.idle_root.as_mut()
+            && let Some(unique) = Rc::get_mut(root)
+        {
+            unique.delivered.set(0);
+            let root = root.clone();
+            if self.depth != 0 || self.chain_depth != 0 {
+                self.current = Some(root.clone());
+            }
+
+            return Some(root);
         }
 
         if !self.fits(CHAIN_BYTES, self.pending.capacity()) {
@@ -482,11 +573,75 @@ impl Dispatcher {
             accounting: self.accounting.clone(),
         });
 
+        if reusable && self.idle_root.is_none() {
+            self.idle_root = Some(chain.clone());
+        }
+
         if self.depth != 0 || self.chain_depth != 0 {
             self.current = Some(chain.clone());
         }
 
         Some(chain)
+    }
+
+    fn insert_pending(&mut self, key: (u64, u64), slot: Rc<Slot>) {
+        match self.pending.back() {
+            // Keep the ring position stable across an empty-queue insert and pop
+            None => self.pending.push_front((key, slot)),
+            Some((last, _)) if last < &key => self.pending.push_back((key, slot)),
+            Some(_) => {
+                let position = self.pending.partition_point(|(queued, _)| queued < &key);
+                self.pending.insert(position, (key, slot));
+            }
+        }
+    }
+
+    fn retire(&mut self) -> Option<((u64, u64), Rc<Slot>)> {
+        let mut removed = self.pending.pop_front()?;
+
+        if self.idle_slot.is_none()
+            && let Some(slot) = Rc::get_mut(&mut removed.1)
+        {
+            debug_assert!(matches!(*slot.state.borrow(), SlotState::Reserved));
+            slot.release();
+            self.idle_slot = Some(removed.1);
+            return None;
+        }
+
+        Some(removed)
+    }
+
+    fn plan_admission(&mut self, bytes: Option<usize>) -> Option<(usize, usize)> {
+        let capacity = self.pending.capacity();
+        let capacity = if capacity >= MAX_PENDING {
+            capacity
+        } else if queued() {
+            MAX_PENDING
+        } else {
+            capacity.max(self.pending.len() + 1)
+        };
+
+        if let Some(bytes) = bytes.filter(|bytes| self.fits(*bytes, capacity)) {
+            Some((bytes, capacity))
+        } else {
+            self.fail(DispatchError::Overflow);
+            None
+        }
+    }
+
+    fn reserve_pending(&mut self, bytes: usize, capacity: usize) -> Option<()> {
+        if capacity > self.pending.capacity()
+            && (self
+                .pending
+                .try_reserve_exact(capacity - self.pending.len())
+                .is_err()
+                || !self.fits(bytes, self.pending.capacity()))
+        {
+            self.fail(DispatchError::Overflow);
+            return None;
+        }
+
+        Some(())
     }
 
     fn sequence(&mut self) -> Option<u64> {
@@ -499,14 +654,59 @@ impl Dispatcher {
         }
     }
 
-    fn fits(&self, bytes: usize, capacity: usize) -> bool {
+    fn fits(&mut self, bytes: usize, capacity: usize) -> bool {
+        if self.has_capacity(bytes, capacity) {
+            return true;
+        }
+
+        if self.accounting.count.get() >= MAX_PENDING {
+            return false;
+        }
+
+        self.idle_slot = None;
+
+        if self
+            .idle_root
+            .as_ref()
+            .is_some_and(|root| Rc::strong_count(root) == 1)
+        {
+            self.idle_root = None;
+        }
+
+        self.has_capacity(bytes, capacity)
+    }
+
+    fn has_capacity(&self, bytes: usize, capacity: usize) -> bool {
         self.accounting.count.get() < MAX_PENDING
             && bytes
                 <= MAX_KNOWN_BYTES.saturating_sub(
-                    self.accounting.bytes.get().saturating_add(
-                        capacity.saturating_mul(size_of::<((u64, u64), Rc<Slot>)>()),
-                    ),
+                    self.accounting
+                        .bytes
+                        .get()
+                        .saturating_add(
+                            capacity.saturating_mul(size_of::<((u64, u64), Rc<Slot>)>()),
+                        )
+                        .saturating_add(usize::from(self.idle_slot.is_some()) * SLOT_BYTES),
                 )
+    }
+
+    fn drain_entry(&self) -> Result<Option<DrainStatus>, DispatchError> {
+        self.check_failure()?;
+
+        if self.draining || self.clearing || self.depth != 0 || super::access::is_active() {
+            return Ok(Some(DrainStatus::Deferred));
+        }
+
+        // Keep the guard's failure tracking when called during unwinding
+        if self.pending.is_empty() && !std::thread::panicking() {
+            return Ok(Some(DrainStatus::Empty));
+        }
+
+        Ok(None)
+    }
+
+    fn check_failure(&self) -> Result<(), DispatchError> {
+        self.error.map_or(Ok(()), Err)
     }
 
     fn fail(&mut self, error: DispatchError) {
@@ -542,7 +742,6 @@ impl ChainContext {
         let chain = DISPATCH
             .try_with(|state| {
                 let mut state = state.borrow_mut();
-
                 let chain = state.current.clone().or_else(|| {
                     if state.depth != 0 || state.chain_depth != 0 {
                         state.chain()
@@ -716,6 +915,7 @@ impl Drop for ChainScope {
 }
 
 struct DrainScope;
+
 impl Drop for DrainScope {
     fn drop(&mut self) {
         let _ = DISPATCH.try_with(|state| {
@@ -729,6 +929,7 @@ impl Drop for DrainScope {
 }
 
 struct ClearScope;
+
 impl Drop for ClearScope {
     fn drop(&mut self) {
         let _ = DISPATCH.try_with(|state| state.borrow_mut().clearing = false);
@@ -737,24 +938,283 @@ impl Drop for ClearScope {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_core::UUID4;
+    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_model::identifiers::InstrumentId;
     use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
     use crate::{
+        actor::{
+            QueuedCallbackScope, callback_failure, clear_callbacks, drain_callbacks,
+            fail_callback_runtime,
+        },
         messages::{
-            data::{DataCommand, SubscribeCommand, SubscribeQuotes},
+            data::{DataCommand, DataResponseEnvelope, SubscribeCommand, SubscribeQuotes},
             execution::{QueryAccount, TradingCommand},
         },
-        msgbus::{self, MessagingSwitchboard, TypedIntoHandler},
+        msgbus::{self, MessagingSwitchboard, TypedHandler, TypedIntoHandler},
         runner::{
             DataCommandSender, SyncDataCommandSender, SyncTradingCommandSender,
-            TradingCommandMessage, TradingCommandSender, capture_trading_cmd,
-            data_cmd_queue_is_empty, drain_data_cmd_queue, drain_trading_cmd_queue,
-            trading_cmd_is_dispatching, trading_cmd_queue_is_empty,
+            TradingCommandMessage, TradingCommandSender, capture_trading_cmd, clear_command_queues,
+            data_cmd_queue_is_empty, drain_data_cmd_queue, drain_data_cmd_queue_with,
+            drain_trading_cmd_queue, trading_cmd_is_dispatching, trading_cmd_queue_is_empty,
         },
+        timer::{TimeEvent, TimeEventHandler},
     };
+
+    impl ChainContext {
+        fn chain(&self) -> &Rc<Chain> {
+            self.chain.as_ref().expect("test context has a root")
+        }
+    }
+
+    #[rstest]
+    fn boxed_callback_recycles_slot_and_root_after_delivery() {
+        clear().unwrap();
+        let first = reserve::<u32>(0).unwrap();
+        let slot = Rc::as_ptr(&first.slot);
+        let root = Rc::as_ptr(first.slot.chain());
+        first.slot.chain().delivered.set(MAX_CHAIN - 1);
+        first.commit(42, |value| {
+            assert_eq!(*value, 42);
+            true
+        });
+
+        assert_eq!(drain(1).unwrap().delivered, 1);
+
+        let publication = PublicationScope::enter();
+        let second = reserve::<u64>(0).unwrap();
+        assert_eq!(Rc::as_ptr(&second.slot), slot);
+        assert_eq!(Rc::as_ptr(second.slot.chain()), root);
+        assert_eq!(second.slot.chain().delivered.get(), 0);
+        let sibling = reserve::<()>(0).unwrap();
+        assert!(Rc::ptr_eq(second.slot.chain(), sibling.slot.chain()));
+
+        second.commit(84, |value| {
+            assert_eq!(*value, 84);
+            true
+        });
+
+        sibling.commit((), |()| true);
+        drop(publication);
+        assert_eq!(drain(2).unwrap().delivered, 2);
+        clear().unwrap();
+        assert_eq!(known_bytes(), 0);
+    }
+
+    #[rstest]
+    fn retirement_pools_a_later_slot_when_the_first_is_still_owned() {
+        clear().unwrap();
+        let first = reserve(0).unwrap();
+        let retained_slot = first.slot.clone();
+        first.commit((), |()| true);
+        let second = reserve(0).unwrap();
+        let second_slot = Rc::as_ptr(&second.slot);
+        second.commit((), |()| true);
+
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        assert!(DISPATCH.with_borrow(|state| state.idle_slot.is_none()));
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        let idle_slot = DISPATCH.with_borrow(|state| state.idle_slot.as_ref().map(Rc::as_ptr));
+        assert_eq!(idle_slot, Some(second_slot));
+
+        drop(retained_slot);
+        clear().unwrap();
+        assert_eq!(known_bytes(), 0);
+    }
+
+    #[rstest]
+    fn pooled_storage_waits_for_retained_root() {
+        clear().unwrap();
+        let first = reserve::<()>(0).unwrap();
+        let slot = Rc::as_ptr(&first.slot);
+        let root = Rc::as_ptr(first.slot.chain());
+        first.slot.chain().delivered.set(MAX_CHAIN);
+
+        let old_root = {
+            let _scope = ChainScope::enter(Some(first.slot.chain().clone()));
+            ChainContext::capture()
+        };
+
+        drop(first);
+        assert_eq!(drain(1).unwrap().delivered, 0);
+
+        let second = reserve(0).unwrap();
+        assert_ne!(Rc::as_ptr(&second.slot), slot);
+        assert_ne!(Rc::as_ptr(second.slot.chain()), root);
+        second.commit((), |()| true);
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        assert_eq!(old_root.chain().delivered.get(), MAX_CHAIN);
+        drop(old_root);
+
+        let third = reserve::<()>(0).unwrap();
+        assert_eq!(Rc::as_ptr(&third.slot), slot);
+        assert_eq!(Rc::as_ptr(third.slot.chain()), root);
+        assert_eq!(third.slot.chain().delivered.get(), 0);
+        drop(third);
+        assert_eq!(drain(1).unwrap().delivered, 0);
+        clear().unwrap();
+        assert_eq!(known_bytes(), 0);
+    }
+
+    #[rstest]
+    fn idle_storage_yields_to_admission() {
+        clear().unwrap();
+        drop(reserve::<()>(0).unwrap());
+        assert_eq!(drain(1).unwrap().delivered, 0);
+        let capacity = DISPATCH.with_borrow(|state| state.pending.capacity());
+        let queue_bytes = capacity * size_of::<((u64, u64), Rc<Slot>)>();
+        assert_eq!(known_bytes(), queue_bytes + CHAIN_BYTES + SLOT_BYTES);
+        let context = rooted_context();
+        context.with_chain(|| {
+            let heap_bytes = MAX_KNOWN_BYTES
+                - queue_bytes
+                - CHAIN_BYTES
+                - SLOT_BYTES
+                - size_of::<Delivery<()>>();
+            let admission = reserve::<()>(heap_bytes).unwrap();
+            assert_eq!(known_bytes(), MAX_KNOWN_BYTES);
+            assert!(
+                DISPATCH.with_borrow(|state| {
+                    state.idle_slot.is_none() && state.idle_root.is_none()
+                })
+            );
+            drop(admission);
+        });
+
+        drop(context);
+        clear().unwrap();
+    }
+
+    #[rstest]
+    fn retained_root_stays_charged_when_admission_evicts_idle_storage() {
+        clear().unwrap();
+        let reservation = reserve::<()>(0).unwrap();
+
+        let retained = {
+            let _scope = ChainScope::enter(Some(reservation.slot.chain().clone()));
+            ChainContext::capture()
+        };
+
+        drop(reservation);
+        assert_eq!(drain(1).unwrap().delivered, 0);
+
+        let queue_bytes = known_bytes() - CHAIN_BYTES - SLOT_BYTES;
+        let independent = rooted_context();
+        independent.with_chain(|| {
+            let heap_bytes = MAX_KNOWN_BYTES
+                - queue_bytes
+                - CHAIN_BYTES
+                - SLOT_BYTES
+                - size_of::<Delivery<()>>();
+            let admission = reserve::<()>(heap_bytes);
+            assert!(admission.is_none());
+            assert_eq!(failure(), Some(DispatchError::Overflow));
+            assert_eq!(known_bytes(), queue_bytes + 2 * CHAIN_BYTES);
+            assert!(DISPATCH.with_borrow(|state| {
+                state.idle_slot.is_none()
+                    && state
+                        .idle_root
+                        .as_ref()
+                        .is_some_and(|root| Rc::ptr_eq(root, retained.chain()))
+            }));
+        });
+
+        drop((independent, retained));
+        clear().unwrap();
+        assert_eq!(known_bytes(), 0);
+    }
+
+    #[rstest]
+    fn queued_admission_preallocates_even_with_spare_capacity() {
+        reserve(0).unwrap().commit((), |()| true);
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        let capacity = DISPATCH.with_borrow(|state| state.pending.capacity());
+        assert!((1..MAX_PENDING).contains(&capacity));
+
+        let _scope = QueuedCallbackScope::enter();
+        reserve(0).unwrap().commit((), |()| true);
+        assert!(DISPATCH.with_borrow(|state| state.pending.capacity() >= MAX_PENDING));
+    }
+
+    #[rstest]
+    fn preallocated_queue_retains_storage_after_clearing_captures() {
+        struct Capture(Rc<Cell<Option<bool>>>);
+
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                self.0.set(Some(reserve::<()>(0).is_none()));
+            }
+        }
+
+        let scope = QueuedCallbackScope::enter();
+        let dropped = Rc::new(Cell::new(None));
+        reserve(0).unwrap().commit(Capture(dropped.clone()), |_| {
+            unreachable!("clearing must not deliver captured work")
+        });
+
+        let (capacity, position) = DISPATCH.with_borrow(|state| {
+            let pending = &state.pending;
+            assert_eq!(pending.len(), 1);
+            assert!(pending.capacity() >= MAX_PENDING);
+            (pending.capacity(), pending.as_slices().0.as_ptr())
+        });
+
+        drop(scope);
+        clear().unwrap();
+        assert_eq!(dropped.get(), Some(true));
+        let retained = capacity * size_of::<((u64, u64), Rc<Slot>)>();
+        assert_eq!(known_bytes(), retained);
+
+        let _scope = QueuedCallbackScope::enter();
+        reserve(0).unwrap().commit((), |()| true);
+        DISPATCH.with_borrow(|state| {
+            assert_eq!(state.pending.capacity(), capacity);
+            assert_eq!(state.pending.as_slices().0.as_ptr(), position);
+        });
+
+        reserve(0).unwrap().commit((), |()| true);
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        let singleton_position = DISPATCH.with_borrow(|state| state.pending.as_slices().0.as_ptr());
+
+        // Retire a singleton with the idle slot occupied, then with it empty
+        for _ in 0..2 {
+            assert_eq!(drain(1).unwrap().delivered, 1);
+            reserve(0).unwrap().commit((), |()| true);
+            assert_eq!(
+                DISPATCH.with_borrow(|state| state.pending.as_slices().0.as_ptr()),
+                singleton_position
+            );
+        }
+
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        clear().unwrap();
+        assert_eq!(known_bytes(), retained);
+    }
+
+    fn rooted_context() -> ChainContext {
+        let _publication = PublicationScope::enter();
+        ChainContext::capture()
+    }
+
+    fn known_bytes() -> usize {
+        DISPATCH.with_borrow(|state| {
+            state.accounting.bytes.get()
+                + state.pending.capacity() * size_of::<((u64, u64), Rc<Slot>)>()
+                + usize::from(state.idle_slot.is_some()) * SLOT_BYTES
+        })
+    }
+
+    fn reserve_to_byte_limit(remaining: usize) -> Admission<()> {
+        let probe = reserve::<()>(0).unwrap();
+        let heap_bytes = MAX_KNOWN_BYTES - known_bytes() - remaining;
+        drop(probe);
+        assert_eq!(drain(1).unwrap().status, DrainStatus::Empty);
+        let admission = reserve(heap_bytes).unwrap();
+        assert_eq!(known_bytes(), MAX_KNOWN_BYTES - remaining);
+        admission
+    }
 
     fn record(value: &mut (Rc<RefCell<Vec<u32>>>, u32)) -> bool {
         value.0.borrow_mut().push(value.1);
@@ -762,39 +1222,583 @@ mod tests {
     }
 
     #[rstest]
-    fn retained_storage_growth_releases_exact_charge() {
+    #[case::publish(false)]
+    #[case::try_publish(true)]
+    fn any_publication_orders_admissions_before_nested_raw_delivery(#[case] try_publish: bool) {
         clear().unwrap();
-        let mut storage = retain(17).unwrap();
-        storage.grow(29).unwrap();
-        let retained = DISPATCH
-            .with_borrow(|state| (state.accounting.count.get(), state.accounting.bytes.get()));
-        drop(storage);
-        let released = DISPATCH
-            .with_borrow(|state| (state.accounting.count.get(), state.accounting.bytes.get()));
-        assert_eq!(retained, (1, 46 + CHAIN_BYTES));
-        assert_eq!(released, (0, 0));
+        *msgbus::get_message_bus().borrow_mut() = msgbus::MessageBus::default();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let synchronous = Rc::new(RefCell::new(Vec::new()));
+
+        let publish = move |value: u32| {
+            if try_publish {
+                assert!(msgbus::try_publish_any("dispatch.outer".into(), &value));
+            } else {
+                msgbus::publish_any("dispatch.outer".into(), &value);
+            }
+        };
+
+        let observed = synchronous.clone();
+        msgbus::subscribe_any(
+            "dispatch.*".into(),
+            msgbus::ShareableMessageHandler::from_typed(move |value: &u32| {
+                observed.borrow_mut().push(*value);
+                if *value == 1 {
+                    publish(2);
+                    observed.borrow_mut().push(3);
+                }
+
+                assert_eq!(drain_callbacks(1), Err(DispatchError::Active));
+            }),
+            Some(100),
+        );
+
+        for recipient in [10, 20] {
+            let received = received.clone();
+            msgbus::subscribe_any(
+                "dispatch.*".into(),
+                msgbus::ShareableMessageHandler::from_typed(move |value: &u32| {
+                    reserve(0)
+                        .unwrap()
+                        .commit((received.clone(), recipient + value), record);
+                }),
+                Some(30 - recipient),
+            );
+        }
+
+        publish(1);
+
+        assert_eq!(*synchronous.borrow(), [1, 2, 3]);
+        assert!(received.borrow().is_empty());
+        assert_eq!(drain_callbacks(1), Ok(true));
+        assert_eq!(*received.borrow(), [11]);
+        assert_eq!(drain_callbacks(2), Ok(true));
+        assert_eq!(*received.borrow(), [11, 21, 12]);
+        assert_eq!(drain_callbacks(1), Ok(false));
+        assert_eq!(*received.borrow(), [11, 21, 12, 22]);
         assert_eq!(failure(), None);
         clear().unwrap();
+    }
+
+    #[rstest]
+    #[case::publish(false)]
+    #[case::try_publish(true)]
+    fn any_publication_roots_cover_tap_and_generated_commands(
+        #[case] try_publish: bool,
+        #[values(false, true)] with_tap: bool,
+    ) {
+        use std::any::Any;
+
+        use crate::msgbus::{BusTap, Endpoint, MStr, Topic};
+
+        struct RootTap(Rc<RefCell<Vec<ChainContext>>>);
+
+        impl BusTap for RootTap {
+            fn on_publish(&self, _: MStr<Topic>, _: &dyn Any) {
+                self.0.borrow_mut().push(ChainContext::capture());
+            }
+
+            fn on_send(&self, _: MStr<Endpoint>, _: &dyn Any) {}
+        }
+
+        clear().unwrap();
+        clear_command_queues();
+        *msgbus::get_message_bus().borrow_mut() = msgbus::MessageBus::default();
+        let tapped = Rc::new(RefCell::new(Vec::new()));
+        if with_tap {
+            msgbus::set_bus_tap(Rc::new(RootTap(tapped.clone())));
+        }
+
+        let publish = move |value: u8| {
+            if try_publish {
+                assert!(msgbus::try_publish_any("dispatch.roots".into(), &value));
+            } else {
+                msgbus::publish_any("dispatch.roots".into(), &value);
+            }
+        };
+
+        msgbus::subscribe_any(
+            "dispatch.roots".into(),
+            msgbus::ShareableMessageHandler::from_typed(move |value: &u8| {
+                SyncDataCommandSender.execute(data_command(*value));
+                if *value == 1 {
+                    publish(2);
+                }
+            }),
+            None,
+        );
+
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let received = commands.clone();
+        msgbus::register_data_command_endpoint(
+            MessagingSwitchboard::data_engine_execute(),
+            TypedIntoHandler::from(move |command| {
+                received
+                    .borrow_mut()
+                    .push((command, ChainContext::capture()));
+            }),
+        );
+
+        publish(1);
+        publish(3);
+        assert!(commands.borrow().is_empty());
+        assert!(ChainContext::capture().chain.is_none());
+        drain_data_cmd_queue();
+        msgbus::clear_bus_tap();
+
+        {
+            let tapped = tapped.borrow();
+            let commands = commands.borrow();
+            assert_eq!(tapped.len(), if with_tap { 3 } else { 0 });
+            assert_eq!(commands.len(), 3);
+            let outer = commands[0]
+                .1
+                .chain
+                .as_ref()
+                .expect("command has a publication root");
+            let nested = commands[1].1.chain.as_ref().unwrap();
+            let independent = commands[2].1.chain.as_ref().unwrap();
+            assert!(Rc::ptr_eq(outer, nested));
+            assert!(!Rc::ptr_eq(outer, independent));
+
+            for (index, (command, context)) in commands.iter().enumerate() {
+                assert_eq!(*command, data_command((index + 1) as u8));
+
+                if with_tap {
+                    assert!(Rc::ptr_eq(
+                        context.chain.as_ref().unwrap(),
+                        tapped[index].chain.as_ref().unwrap(),
+                    ));
+                }
+            }
+        }
+
+        assert!(data_cmd_queue_is_empty());
+        assert_eq!(clear(), Err(DispatchError::Active));
+        tapped.borrow_mut().clear();
+        commands.borrow_mut().clear();
+        assert_eq!(clear(), Ok(()));
+    }
+
+    #[rstest]
+    #[case::publish(false)]
+    #[case::try_publish(true)]
+    fn any_publication_unwind_retains_work_until_safe_cleanup(
+        #[case] try_publish: bool,
+        #[values(false, true)] queued: bool,
+    ) {
+        clear().unwrap();
+        *msgbus::get_message_bus().borrow_mut() = msgbus::MessageBus::default();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let captured = received.clone();
+        msgbus::subscribe_any(
+            "dispatch.unwind".into(),
+            msgbus::ShareableMessageHandler::from_typed(move |value: &u32| {
+                if queued {
+                    reserve(0)
+                        .unwrap()
+                        .commit((captured.clone(), *value), record);
+                }
+
+                panic!("subscriber failed");
+            }),
+            None,
+        );
+
+        let result = std::panic::catch_unwind(|| {
+            if try_publish {
+                msgbus::try_publish_any("dispatch.unwind".into(), &17_u32);
+            } else {
+                msgbus::publish_any("dispatch.unwind".into(), &17_u32);
+            }
+        });
+
+        assert!(result.is_err());
+        assert_eq!(failure(), Some(DispatchError::PublicationUnwound));
+        assert_eq!(drain_callbacks(1), Err(DispatchError::PublicationUnwound));
+        assert!(received.borrow().is_empty());
+        assert!(has_pending());
+        DISPATCH.with_borrow(|state| assert_eq!(state.pending.len(), usize::from(queued)));
+        clear().unwrap();
+        assert!(!has_pending());
+        assert_eq!(failure(), None);
+    }
+
+    #[rstest]
+    #[case::missing(false)]
+    #[case::borrowed(true)]
+    fn rejected_any_publication_preserves_dispatch_state(#[case] borrowed: bool) {
+        std::thread::spawn(move || {
+            let bus = borrowed.then(msgbus::get_message_bus);
+            let _borrow = bus.as_ref().map(|bus| bus.borrow_mut());
+            let _publication = PublicationScope::enter();
+            let root = ChainContext::capture();
+            let before =
+                DISPATCH.with_borrow(|state| (state.sequence, state.publication, state.depth));
+
+            assert!(!msgbus::try_publish_any(
+                "dispatch.rejected".into(),
+                &17_u32
+            ));
+
+            DISPATCH.with_borrow(|state| {
+                assert_eq!((state.sequence, state.publication, state.depth), before);
+                assert!(Rc::ptr_eq(
+                    state.current.as_ref().unwrap(),
+                    root.chain.as_ref().unwrap()
+                ));
+                assert_eq!(state.error, None);
+                assert!(state.pending.is_empty());
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[rstest]
+    #[case::typed_outer(true)]
+    #[case::any_outer(false)]
+    fn mixed_publications_preserve_outer_recipient_order(#[case] typed_outer: bool) {
+        use std::any::Any;
+
+        use nautilus_model::data::QuoteTick;
+
+        use crate::msgbus::{BusTap, Endpoint, MStr, Topic, TypedHandler};
+
+        struct PublicationTap(Rc<RefCell<Vec<u64>>>);
+
+        impl BusTap for PublicationTap {
+            fn on_publish(&self, _: MStr<Topic>, _: &dyn Any) {
+                self.0.borrow_mut().push(DISPATCH.with_borrow(|state| {
+                    state
+                        .publication
+                        .expect("tap runs within publication scope")
+                }));
+
+                assert_eq!(drain_callbacks(1), Err(DispatchError::Active));
+            }
+
+            fn on_send(&self, _: MStr<Endpoint>, _: &dyn Any) {}
+        }
+
+        clear().unwrap();
+        *msgbus::get_message_bus().borrow_mut() = msgbus::MessageBus::default();
+        let publications = Rc::new(RefCell::new(Vec::new()));
+        msgbus::set_bus_tap(Rc::new(PublicationTap(publications.clone())));
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let synchronous = Rc::new(RefCell::new(Vec::new()));
+        let observed = synchronous.clone();
+        msgbus::subscribe_quotes(
+            "dispatch.typed".into(),
+            TypedHandler::from(move |_: &QuoteTick| {
+                observed.borrow_mut().push(1);
+
+                if typed_outer {
+                    msgbus::publish_any("dispatch.any".into(), &2_u32);
+                    observed.borrow_mut().push(3);
+                }
+            }),
+            Some(100),
+        );
+
+        let observed = synchronous.clone();
+        msgbus::subscribe_any(
+            "dispatch.any".into(),
+            msgbus::ShareableMessageHandler::from_typed(move |_: &u32| {
+                observed.borrow_mut().push(2);
+
+                if !typed_outer {
+                    msgbus::publish_quote("dispatch.typed".into(), &QuoteTick::default());
+                    observed.borrow_mut().push(3);
+                }
+            }),
+            Some(100),
+        );
+
+        for recipient in [10, 20] {
+            let captured = received.clone();
+            msgbus::subscribe_quotes(
+                "dispatch.typed".into(),
+                TypedHandler::from(move |_: &QuoteTick| {
+                    reserve(0)
+                        .unwrap()
+                        .commit((captured.clone(), recipient + 1), record);
+                }),
+                Some(30 - recipient),
+            );
+
+            let captured = received.clone();
+            msgbus::subscribe_any(
+                "dispatch.any".into(),
+                msgbus::ShareableMessageHandler::from_typed(move |value: &u32| {
+                    reserve(0)
+                        .unwrap()
+                        .commit((captured.clone(), recipient + value), record);
+                }),
+                Some(30 - recipient),
+            );
+        }
+
+        let sequence = DISPATCH.with_borrow(|state| state.sequence);
+
+        if typed_outer {
+            msgbus::publish_quote("dispatch.typed".into(), &QuoteTick::default());
+        } else {
+            msgbus::publish_any("dispatch.any".into(), &2_u32);
+        }
+
+        msgbus::clear_bus_tap();
+
+        assert!(received.borrow().is_empty());
+        assert_eq!(*publications.borrow(), [sequence + 1, sequence + 2]);
+        assert_eq!(
+            *synchronous.borrow(),
+            if typed_outer { [1, 2, 3] } else { [2, 1, 3] }
+        );
+        assert_eq!(drain_callbacks(4), Ok(false));
+        assert_eq!(
+            *received.borrow(),
+            if typed_outer {
+                [11, 21, 12, 22]
+            } else {
+                [12, 22, 11, 21]
+            }
+        );
+        assert_eq!(failure(), None);
+        clear().unwrap();
+    }
+
+    #[rstest]
+    fn response_and_timer_admissions_follow_the_enclosing_publication() {
+        clear().unwrap();
+        *msgbus::get_message_bus().borrow_mut() = msgbus::MessageBus::default();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let request = UUID4::new();
+        let captured = received.clone();
+        msgbus::register_response_handler(
+            &request,
+            TypedHandler::from(move |_: &DataResponseEnvelope| {
+                reserve(0).unwrap().commit((captured.clone(), 2), record);
+            }),
+        );
+
+        let captured = received.clone();
+        let timer: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+            reserve(0).unwrap().commit((captured.clone(), 3), record);
+        });
+
+        let event = TimeEvent::new(
+            "alert".into(),
+            UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        {
+            let _publication = PublicationScope::enter();
+            msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request, None));
+            TimeEventHandler::new(event, timer.into()).run();
+            reserve(0).unwrap().commit((received.clone(), 1), record);
+        }
+
+        assert!(received.borrow().is_empty());
+        assert_eq!(drain_callbacks(4), Ok(false));
+        assert_eq!(*received.borrow(), [1, 2, 3]);
+        assert_eq!(failure(), None);
+        clear().unwrap();
+    }
+
+    #[rstest]
+    fn any_publication_failure_preserves_synchronous_fanout() {
+        clear().unwrap();
+        *msgbus::get_message_bus().borrow_mut() = msgbus::MessageBus::default();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let captured = received.clone();
+        msgbus::subscribe_any(
+            "dispatch.failure".into(),
+            msgbus::ShareableMessageHandler::from_typed(|_: &u32| {
+                assert!(reserve::<u32>(usize::MAX).is_none());
+            }),
+            Some(100),
+        );
+
+        msgbus::subscribe_any(
+            "dispatch.failure".into(),
+            msgbus::ShareableMessageHandler::from_typed(move |value: &u32| {
+                captured.borrow_mut().push(*value);
+            }),
+            None,
+        );
+
+        msgbus::publish_any("dispatch.failure".into(), &17_u32);
+        msgbus::publish_any("dispatch.failure".into(), &23_u32);
+
+        assert_eq!(*received.borrow(), [17, 23]);
+        assert_eq!(failure(), Some(DispatchError::Overflow));
+        assert_eq!(drain_callbacks(1), Err(DispatchError::Overflow));
+        clear().unwrap();
+    }
+
+    #[cfg(feature = "python")]
+    #[rstest]
+    fn python_publication_orders_admissions_after_raw_republication() {
+        use nautilus_model::identifiers::TraderId;
+        use pyo3::{ffi::c_str, prelude::*, types::PyDict};
+
+        use crate::python::msgbus::{PyMessage, PyMessageBus};
+
+        clear().unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let bus = py
+                .get_type::<PyMessageBus>()
+                .call1((TraderId::from("TRADER-001"),))
+                .unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("bus", &bus).unwrap();
+            py.run(
+                c_str!(
+                    r#"
+trace = []
+def raw(value):
+    trace.append(value)
+    if value == 1:
+        bus.publish('dispatch.inner', 2, external_pub=False)
+        trace.append(3)
+bus.subscribe('dispatch.*', raw, priority=100)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            let received = Rc::new(RefCell::new(Vec::new()));
+            let captured = received.clone();
+            msgbus::subscribe_any(
+                "dispatch.*".into(),
+                msgbus::ShareableMessageHandler::from_typed(move |message: &PyMessage| {
+                    let value = Python::attach(|py| message.0.extract::<u32>(py).unwrap());
+                    reserve(0)
+                        .unwrap()
+                        .commit((captured.clone(), value), record);
+                }),
+                None,
+            );
+
+            py.run(
+                c_str!("bus.publish('dispatch.outer', 1, external_pub=False)"),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(
+                globals
+                    .get_item("trace")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<Vec<u32>>()
+                    .unwrap(),
+                [1, 2, 3]
+            );
+            assert!(received.borrow().is_empty());
+            assert_eq!(drain_callbacks(1), Ok(true));
+            assert_eq!(*received.borrow(), [1]);
+            assert_eq!(drain_callbacks(1), Ok(false));
+            assert_eq!(*received.borrow(), [1, 2]);
+        });
+
+        clear().unwrap();
+    }
+
+    #[rstest]
+    fn runtime_drain_reports_queued_slots_without_counting_retained_roots() {
+        clear_callbacks().unwrap();
+        let retained = rooted_context();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        drop(reserve::<()>(0).unwrap());
+        reserve(0).unwrap().commit((received.clone(), 23), record);
+
+        assert_eq!(drain_callbacks(0), Ok(true));
+        assert_eq!(drain_callbacks(1), Ok(true));
+        assert!(received.borrow().is_empty());
+        assert_eq!(drain_callbacks(1), Ok(false));
+        assert_eq!(*received.borrow(), [23]);
+        assert!(has_pending());
+        assert_eq!(drain_callbacks(1), Ok(false));
+        assert_eq!(clear_callbacks(), Err(DispatchError::Active));
+        drop(retained);
+        assert_eq!(clear_callbacks(), Ok(()));
+    }
+
+    #[rstest]
+    fn runtime_unwind_blocks_delivery_while_a_root_delays_cleanup() {
+        clear_callbacks().unwrap();
+        let retained = rooted_context();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        reserve(0).unwrap().commit((received.clone(), 23), record);
+
+        fail_callback_runtime();
+
+        assert_eq!(clear_callbacks(), Err(DispatchError::Active));
+        assert_eq!(drain_callbacks(1), Err(DispatchError::RuntimeUnwound));
+        drop(retained);
+        assert_eq!(clear_callbacks(), Ok(()));
+        assert_eq!(drain_callbacks(1), Ok(false));
+        assert!(received.borrow().is_empty());
+    }
+
+    #[rstest]
+    fn runtime_cleanup_releases_command_roots_before_clearing_failure() {
+        clear_callbacks().unwrap();
+        let context = rooted_context();
+        let chain = Rc::downgrade(context.chain());
+        context.with_chain(|| {
+            SyncDataCommandSender.execute(data_command(1));
+            SyncTradingCommandSender.execute(trading_message(2));
+        });
+
+        drop(context);
+        reserve(0).unwrap().commit((), |()| false);
+
+        assert_eq!(drain_callbacks(1), Err(DispatchError::Stalled));
+        assert_eq!(callback_failure(), Some(DispatchError::Stalled));
+        assert_eq!(clear_callbacks(), Err(DispatchError::Active));
+        assert!(!data_cmd_queue_is_empty());
+        assert!(!trading_cmd_queue_is_empty());
+        assert_eq!(chain.strong_count(), 2);
+        clear_command_queues();
+        assert!(data_cmd_queue_is_empty());
+        assert!(trading_cmd_queue_is_empty());
+        assert_eq!(chain.strong_count(), 0);
+        assert_eq!(callback_failure(), Some(DispatchError::Stalled));
+        assert_eq!(clear_callbacks(), Ok(()));
+        assert_eq!(callback_failure(), None);
+        assert_eq!(drain_callbacks(1), Ok(false));
     }
 
     #[rstest]
     fn nested_publication_reserves_all_outer_recipients() {
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
+
         {
             let _outer = PublicationScope::enter();
             reserve(0).unwrap().commit((received.clone(), 11), record);
+
             {
                 let _nested = PublicationScope::enter();
                 reserve(0).unwrap().commit((received.clone(), 21), record);
             }
 
             reserve(0).unwrap().commit((received.clone(), 12), record);
+            assert_eq!(drain_at_boundary(10), Err(DispatchError::Active));
+            assert_eq!(failure(), None);
             assert_eq!(
                 drain(10),
                 Ok(DrainResult {
-                    delivered: 0,
-                    pending: true
+                    status: DrainStatus::Deferred,
+                    delivered: 0
                 })
             );
         }
@@ -802,36 +1806,70 @@ mod tests {
         assert_eq!(
             drain(10),
             Ok(DrainResult {
-                delivered: 3,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 3
             })
         );
         assert_eq!(*received.borrow(), [11, 12, 21]);
     }
 
     #[rstest]
-    fn reserved_head_blocks_delivery_and_teardown() {
+    #[case(false, false)]
+    #[case(false, true)]
+    #[case(true, false)]
+    #[case(true, true)]
+    fn reserved_head_blocks_delivery_and_teardown(
+        #[case] preceding_delivery: bool,
+        #[case] at_boundary: bool,
+    ) {
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
+        if preceding_delivery {
+            reserve(0).unwrap().commit((received.clone(), 7), record);
+        }
+
         let head = reserve(0).unwrap();
         reserve(0).unwrap().commit((received.clone(), 22), record);
-        assert_eq!(
-            drain(2),
+
+        let result = if at_boundary {
+            drain_at_boundary(3)
+        } else {
+            drain(3)
+        };
+
+        let expected = if at_boundary {
+            Err(DispatchError::Active)
+        } else {
             Ok(DrainResult {
-                delivered: 0,
-                pending: true
+                status: DrainStatus::Reserved,
+                delivered: usize::from(preceding_delivery),
             })
+        };
+
+        assert_eq!(result, expected);
+        assert_eq!(
+            *received.borrow(),
+            if preceding_delivery { vec![7] } else { vec![] }
         );
+        assert_eq!(drain_at_boundary(2), Err(DispatchError::Active));
+        assert_eq!(failure(), None);
         assert_eq!(clear(), Err(DispatchError::Active));
         head.commit((received.clone(), 11), record);
         assert_eq!(
             drain(2),
             Ok(DrainResult {
-                delivered: 2,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 2
             })
         );
-        assert_eq!(*received.borrow(), [11, 22]);
+        assert_eq!(
+            *received.borrow(),
+            if preceding_delivery {
+                vec![7, 11, 22]
+            } else {
+                vec![11, 22]
+            }
+        );
     }
 
     #[rstest]
@@ -868,7 +1906,6 @@ mod tests {
                         .unwrap()
                         .commit((received.clone(), value * 10 + recipient), record);
                     if *value == 1 && recipient == 1 {
-                        let _nested = PublicationScope::enter();
                         msgbus::publish_any(nested_topic.into(), &2_u32);
                     }
                 }),
@@ -876,43 +1913,152 @@ mod tests {
             );
         }
 
-        {
-            let _publication = PublicationScope::enter();
-            msgbus::publish_any("outer".into(), &1_u32);
-        }
+        msgbus::publish_any("outer".into(), &1_u32);
 
         assert_eq!(
             drain(10),
             Ok(DrainResult {
-                delivered: 4,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 4
             })
         );
         assert_eq!(*received.borrow(), [11, 12, 21, 22]);
         msgbus::set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
     }
 
-    #[rstest]
-    fn cancelled_reservation_releases_storage_at_explicit_drain() {
-        clear().unwrap();
-        drop(reserve::<u64>(113).unwrap());
-        assert!(has_pending());
-        assert_eq!(
-            drain(1),
-            Ok(DrainResult {
-                delivered: 0,
-                pending: false
-            })
-        );
-        assert_eq!(
-            DISPATCH.with_borrow(|state| state.accounting.bytes.get()),
-            0
-        );
+    proptest! {
+        #[rstest]
+        fn prop_delivery_follows_publication_order_for_every_drain_budget(
+            nodes in prop::collection::vec((any::<u8>(), any::<bool>(), 1_u8..=3), 1..24),
+        ) {
+            std::thread::spawn(move || {
+                let publications: Vec<_> = nodes.iter().enumerate()
+                    .map(|(index, (parent, scoped, recipients))| {
+                        (usize::from(*parent) % (index + 1), *scoped, *recipients)
+                    })
+                    .collect();
+                let total: usize = publications.iter().map(|(_, _, recipients)| usize::from(*recipients)).sum();
+                let mut sequences = Vec::new();
+
+                for budget in [1, 2, 7, total] {
+                    clear().unwrap();
+                    let plan = Rc::new(PublicationPlan {
+                        publications: publications.clone(),
+                        entered: RefCell::new(Vec::new()),
+                        delivered: RefCell::new(Vec::new()),
+                    });
+
+                    for (index, (parent, _, _)) in publications.iter().enumerate() {
+                        if *parent == index {
+                            publish_planned(&plan, index);
+                        }
+                    }
+
+                    let mut remaining = total;
+                    while remaining > 0 {
+                        let result = drain(budget).unwrap();
+                        assert_eq!(result.delivered, budget.min(remaining));
+                        remaining -= result.delivered;
+                        assert_eq!(plan.delivered.borrow().len(), total - remaining);
+                    }
+                    assert_eq!(
+                        drain(budget),
+                        Ok(DrainResult { status: DrainStatus::Empty, delivered: 0 })
+                    );
+
+                    let expected: Vec<_> = plan.entered.borrow().iter()
+                        .flat_map(|publication| {
+                            (0..publications[*publication].2).map(|recipient| (*publication, recipient))
+                        })
+                        .collect();
+                    assert_eq!(plan.entered.borrow().len(), publications.len());
+                    assert_eq!(*plan.delivered.borrow(), expected);
+                    assert_eq!(failure(), None);
+                    sequences.push(plan.delivered.take());
+                }
+
+                for sequence in &sequences[1..] {
+                    assert_eq!(sequence, &sequences[0]);
+                }
+                clear().unwrap();
+            }).join().unwrap();
+        }
+    }
+
+    // A publication tree: each entry is its parent, whether it nests in the parent's scope, and
+    // its recipient count
+    struct PublicationPlan {
+        publications: Vec<(usize, bool, u8)>,
+        entered: RefCell<Vec<usize>>,
+        delivered: RefCell<Vec<(usize, u8)>>,
+    }
+
+    fn publish_planned(plan: &Rc<PublicationPlan>, publication: usize) {
+        let _publication = PublicationScope::enter();
+        plan.entered.borrow_mut().push(publication);
+        for recipient in 0..plan.publications[publication].2 {
+            reserve(0)
+                .unwrap()
+                .commit((plan.clone(), publication, recipient), deliver_planned);
+            if recipient == 0 {
+                publish_planned_children(plan, publication, true);
+            }
+        }
+    }
+
+    fn deliver_planned(value: &mut (Rc<PublicationPlan>, usize, u8)) -> bool {
+        let (plan, publication, recipient) = value;
+        plan.delivered.borrow_mut().push((*publication, *recipient));
+        if *recipient == 0 {
+            publish_planned_children(plan, *publication, false);
+        }
+
+        true
+    }
+
+    fn publish_planned_children(plan: &Rc<PublicationPlan>, parent: usize, scoped: bool) {
+        for (child, (child_parent, child_scoped, _)) in plan.publications.iter().enumerate() {
+            if *child_parent == parent && child != parent && *child_scoped == scoped {
+                publish_planned(plan, child);
+            }
+        }
     }
 
     #[rstest]
-    fn event_count_limit_latches_after_exact_capacity() {
+    fn cancelled_reservation_releases_storage_at_explicit_drain() {
         clear().unwrap();
+        let admission = reserve::<u64>(113).unwrap();
+        drop(admission);
+        assert!(has_pending());
+        assert!(!boundary_is_idle());
+        assert_eq!(
+            drain(1),
+            Ok(DrainResult {
+                status: DrainStatus::Empty,
+                delivered: 0
+            })
+        );
+        assert!(!has_pending());
+
+        let (accounting, queue_bytes) = DISPATCH.with_borrow(|state| {
+            (
+                state.accounting.clone(),
+                state.pending.capacity() * size_of::<((u64, u64), Rc<Slot>)>(),
+            )
+        });
+
+        assert_eq!(known_bytes(), queue_bytes + CHAIN_BYTES + SLOT_BYTES);
+        assert_eq!(accounting.bytes.get(), CHAIN_BYTES);
+        clear().unwrap();
+        assert_eq!(accounting.bytes.get(), 0);
+    }
+
+    #[rstest]
+    #[case::on_demand(false)]
+    #[case::preallocated(true)]
+    fn event_count_limit_latches_after_exact_capacity(#[case] queued: bool) {
+        clear().unwrap();
+        let _scope = queued.then(QueuedCallbackScope::enter);
 
         for _ in 0..MAX_PENDING {
             reserve(0).unwrap().commit((), |()| true);
@@ -934,11 +2080,13 @@ mod tests {
         clear().unwrap();
         let busy = Rc::new(Cell::new(true));
         reserve(0).unwrap().commit(busy.clone(), |busy| {
+            assert_eq!(drain_at_boundary(1), Err(DispatchError::Active));
+            assert_eq!(failure(), None);
             assert_eq!(
                 drain(1),
                 Ok(DrainResult {
-                    delivered: 0,
-                    pending: true
+                    status: DrainStatus::Deferred,
+                    delivered: 0
                 })
             );
             !busy.get()
@@ -949,8 +2097,8 @@ mod tests {
         assert_eq!(
             drain(2),
             Ok(DrainResult {
-                delivered: 0,
-                pending: true
+                status: DrainStatus::Busy,
+                delivered: 0
             })
         );
         assert!(received.borrow().is_empty());
@@ -958,18 +2106,273 @@ mod tests {
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: true
+                status: DrainStatus::BudgetExhausted,
+                delivered: 1
             })
         );
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
         assert_eq!(*received.borrow(), [22]);
+    }
+
+    #[rstest]
+    fn empty_drain_preserves_unwind_failure() {
+        struct DrainOnDrop(Rc<Cell<bool>>);
+
+        impl Drop for DrainOnDrop {
+            fn drop(&mut self) {
+                assert!(!boundary_is_idle());
+                assert_eq!(
+                    drain_at_boundary(1),
+                    Ok(DrainResult {
+                        status: DrainStatus::Empty,
+                        delivered: 0,
+                    })
+                );
+                assert_eq!(failure(), Some(DispatchError::DeliveryUnwound));
+                self.0.set(true);
+            }
+        }
+
+        clear().unwrap();
+        let dropped = Rc::new(Cell::new(false));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _probe = DrainOnDrop(dropped.clone());
+            panic!("outer callback failed");
+        }));
+
+        assert!(result.is_err());
+        assert!(dropped.get());
+        assert_eq!(failure(), Some(DispatchError::DeliveryUnwound));
+        clear().unwrap();
+    }
+
+    #[rstest]
+    #[case(false, false, 0)]
+    #[case(true, false, 0)]
+    #[case(false, true, 0)]
+    #[case(false, false, 1)]
+    fn empty_drain_preserves_failure_and_boundary_checks(
+        #[case] draining: bool,
+        #[case] clearing: bool,
+        #[case] depth: usize,
+        #[values(None, Some(DispatchError::InvalidDestination))] error: Option<DispatchError>,
+        #[values(0, 1)] budget: usize,
+    ) {
+        clear().unwrap();
+        DISPATCH.with_borrow_mut(|state| {
+            state.draining = draining;
+            state.clearing = clearing;
+            state.depth = depth;
+            state.error = error;
+        });
+
+        let idle = boundary_is_idle();
+        let result = drain(budget);
+        let boundary = drain_at_boundary(budget);
+        let observed_error = failure();
+        let observed_state =
+            DISPATCH.with_borrow(|state| (state.draining, state.clearing, state.depth));
+        DISPATCH.with_borrow_mut(|state| {
+            state.draining = false;
+            state.clearing = false;
+            state.depth = 0;
+        });
+
+        clear().unwrap();
+
+        let expected_status = if draining || clearing || depth != 0 {
+            DrainStatus::Deferred
+        } else {
+            DrainStatus::Empty
+        };
+
+        let expected = error.map_or(
+            Ok(DrainResult {
+                status: expected_status,
+                delivered: 0,
+            }),
+            Err,
+        );
+
+        assert_eq!(
+            idle,
+            expected_status == DrainStatus::Empty && error.is_none()
+        );
+        assert_eq!(result, expected);
+        assert_eq!(
+            boundary,
+            if expected_status == DrainStatus::Deferred {
+                Err(error.unwrap_or(DispatchError::Active))
+            } else {
+                expected
+            }
+        );
+        assert_eq!(observed_error, error);
+        assert_eq!(observed_state, (draining, clearing, depth));
+    }
+
+    #[rstest]
+    #[case(0)]
+    #[case(1)]
+    fn boundary_drain_ignores_retained_ownership_without_slots(#[case] budget: usize) {
+        clear().unwrap();
+        let context = rooted_context();
+
+        let expected = Ok(DrainResult {
+            status: DrainStatus::Empty,
+            delivered: 0,
+        });
+
+        assert!(has_pending());
+        assert!(boundary_is_idle());
+        assert_eq!(drain_at_boundary(budget), expected);
+        drop(context);
+        assert!(!has_pending());
+        assert_eq!(failure(), None);
+        clear().unwrap();
+    }
+
+    #[rstest]
+    #[case(0, 0, DrainStatus::BudgetExhausted)]
+    #[case(1, 0, DrainStatus::BudgetExhausted)]
+    #[case(2, 1, DrainStatus::Empty)]
+    fn boundary_drain_counts_cancelled_slots_toward_budget(
+        #[case] budget: usize,
+        #[case] delivered: usize,
+        #[case] status: DrainStatus,
+    ) {
+        clear().unwrap();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        drop(reserve::<()>(0).unwrap());
+        reserve(0).unwrap().commit((received.clone(), 17), record);
+        assert!(!boundary_is_idle());
+        assert_eq!(
+            drain_at_boundary(budget),
+            Ok(DrainResult { status, delivered })
+        );
+        assert_eq!(
+            drain_at_boundary(2),
+            Ok(DrainResult {
+                status: DrainStatus::Empty,
+                delivered: 1 - delivered,
+            })
+        );
+        assert_eq!(*received.borrow(), [17]);
+        assert_eq!(failure(), None);
+        clear().unwrap();
+    }
+
+    #[rstest]
+    fn boundary_drain_leaves_busy_head_beyond_budget_unattempted() {
+        clear().unwrap();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let attempts = Rc::new(Cell::new(0));
+        reserve(0).unwrap().commit((received.clone(), 11), record);
+        reserve(0).unwrap().commit(attempts.clone(), |attempts| {
+            attempts.set(attempts.get() + 1);
+            false
+        });
+
+        assert_eq!(
+            drain_at_boundary(1),
+            Ok(DrainResult {
+                status: DrainStatus::BudgetExhausted,
+                delivered: 1,
+            })
+        );
+        assert_eq!(*received.borrow(), [11]);
+        assert_eq!(attempts.get(), 0);
+        assert_eq!(failure(), None);
+        assert_eq!(drain_at_boundary(1), Err(DispatchError::Stalled));
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(failure(), Some(DispatchError::Stalled));
+        clear().unwrap();
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn boundary_drain_rejects_active_access_without_latching_failure(#[case] queued: bool) {
+        clear().unwrap();
+        let allocation = Rc::new(std::cell::UnsafeCell::new(()));
+        let guard = super::super::access::AllocationGuard::acquire(allocation).unwrap();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        if queued {
+            reserve(0).unwrap().commit((received.clone(), 23), record);
+        }
+
+        assert!(!boundary_is_idle());
+        assert_eq!(
+            drain(1),
+            Ok(DrainResult {
+                status: DrainStatus::Deferred,
+                delivered: 0
+            })
+        );
+        assert_eq!(drain_at_boundary(1), Err(DispatchError::Active));
+        assert_eq!(failure(), None);
+        assert!(received.borrow().is_empty());
+        drop(guard);
+        assert_eq!(
+            drain_at_boundary(1),
+            Ok(DrainResult {
+                status: DrainStatus::Empty,
+                delivered: usize::from(queued)
+            })
+        );
+        assert_eq!(*received.borrow(), if queued { vec![23] } else { vec![] });
+        clear().unwrap();
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn boundary_drain_latches_busy_head_after_progress(#[case] preceding_delivery: bool) {
+        clear().unwrap();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        if preceding_delivery {
+            reserve(0).unwrap().commit((received.clone(), 11), record);
+        }
+
+        let busy = reserve(0).unwrap();
+        let chain = Rc::downgrade(busy.slot.chain());
+        busy.commit((), |()| false);
+        reserve(0).unwrap().commit((received.clone(), 23), record);
+
+        assert_eq!(drain_at_boundary(3), Err(DispatchError::Stalled));
+        assert_eq!(failure(), Some(DispatchError::Stalled));
+        assert_eq!(drain_at_boundary(3), Err(DispatchError::Stalled));
+        assert_eq!(drain(3), Err(DispatchError::Stalled));
+        assert!(reserve::<()>(0).is_none());
+        assert_eq!(chain.upgrade().unwrap().delivered.get(), 0);
+        assert_eq!(
+            *received.borrow(),
+            if preceding_delivery { vec![11] } else { vec![] }
+        );
+        assert_eq!(DISPATCH.with_borrow(|state| state.pending.len()), 2);
+        clear().unwrap();
+        assert_eq!(chain.strong_count(), 0);
+        assert!(!has_pending());
+        assert_eq!(failure(), None);
+    }
+
+    #[rstest]
+    fn boundary_drain_preserves_first_delivery_failure() {
+        clear().unwrap();
+        reserve(0).unwrap().commit((), |()| {
+            record_failure(DispatchError::InvalidDestination);
+            false
+        });
+
+        assert_eq!(drain_at_boundary(1), Err(DispatchError::InvalidDestination));
+        assert_eq!(failure(), Some(DispatchError::InvalidDestination));
+        clear().unwrap();
     }
 
     struct DropProbe {
@@ -982,7 +2385,13 @@ mod tests {
             let _guard =
                 super::super::access::AllocationGuard::acquire(self.allocation.clone()).unwrap();
             self.dropped.set(self.dropped.get() + 1);
-            assert_eq!(drain(1).unwrap().delivered, 0);
+            assert_eq!(
+                drain(1),
+                Ok(DrainResult {
+                    status: DrainStatus::Deferred,
+                    delivered: 0,
+                })
+            );
         }
     }
 
@@ -1066,11 +2475,13 @@ mod tests {
     #[rstest]
     fn progress_limit_persists_between_bounded_drains() {
         clear().unwrap();
+
         {
             let _publication = PublicationScope::enter();
+
             {
                 let _nested = PublicationScope::enter();
-                retain(0).unwrap().chain.delivered.set(MAX_CHAIN - 1);
+                ChainContext::capture().chain().delivered.set(MAX_CHAIN - 1);
             }
 
             reserve(0).unwrap().commit((), |()| true);
@@ -1082,8 +2493,8 @@ mod tests {
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: true
+                status: DrainStatus::BudgetExhausted,
+                delivered: 1
             })
         );
         assert_eq!(drain(1), Err(DispatchError::Runaway));
@@ -1097,38 +2508,38 @@ mod tests {
         clear().unwrap();
         let scope = publication.then(PublicationScope::enter);
         let first = reserve(0).unwrap();
-        let first_chain = Rc::downgrade(&first.slot.chain);
-        first.slot.chain.delivered.set(MAX_CHAIN - 1);
+        let first_chain = Rc::downgrade(first.slot.chain());
+        first.slot.chain().delivered.set(MAX_CHAIN - 1);
         first.commit((), |()| true);
         drop(scope);
         let scope = publication.then(PublicationScope::enter);
         let second = reserve(0).unwrap();
-        let second_chain = second.slot.chain.clone();
+        let second_chain = second.slot.chain().clone();
         second.commit((), |()| true);
         drop(scope);
         assert_eq!(
             drain(2),
             Ok(DrainResult {
-                delivered: 2,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 2
             })
         );
         assert_eq!(second_chain.delivered.get(), 1);
-        assert_eq!(first_chain.strong_count(), 0);
+        assert_eq!(first_chain.strong_count(), 1);
         assert_eq!(failure(), None);
         drop(second_chain);
-        assert_eq!(
-            DISPATCH.with_borrow(|state| state.accounting.bytes.get()),
-            0
-        );
+        let accounting = DISPATCH.with_borrow(|state| state.accounting.clone());
+        assert_eq!(accounting.bytes.get(), CHAIN_BYTES);
         clear().unwrap();
+        assert_eq!(accounting.bytes.get(), 0);
+        assert_eq!(first_chain.strong_count(), 0);
     }
 
     #[rstest]
     fn nested_callback_publication_inherits_root() {
         clear().unwrap();
         let root = reserve(0).unwrap();
-        let chain = root.slot.chain.clone();
+        let chain = root.slot.chain().clone();
         chain.delivered.set(MAX_CHAIN - 1);
         root.commit((), |()| {
             let _publication = PublicationScope::enter();
@@ -1141,11 +2552,11 @@ mod tests {
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: true
+                status: DrainStatus::BudgetExhausted,
+                delivered: 1
             })
         );
-        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(&state.pending[0].1.chain, &chain)));
+        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.pending[0].1.chain(), &chain)));
         assert_eq!(chain.delivered.get(), MAX_CHAIN);
         assert_eq!(drain(1), Err(DispatchError::Runaway));
         drop(chain);
@@ -1163,17 +2574,17 @@ mod tests {
         clear().unwrap();
         let continuation = Rc::new(RefCell::new(None));
         let root = reserve(0).unwrap();
-        root.slot.chain.delivered.set(delivered);
+        root.slot.chain().delivered.set(delivered);
         root.commit(continuation.clone(), |continuation| {
-            *continuation.borrow_mut() = Some(retain(17).unwrap());
+            *continuation.borrow_mut() = Some(ChainContext::capture());
             true
         });
 
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
         assert!(has_pending());
@@ -1182,17 +2593,16 @@ mod tests {
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
-        let mut continuation = continuation.borrow_mut().take().unwrap();
-        let chain = Rc::downgrade(&continuation.chain);
-        continuation.grow(29).unwrap();
-        assert_eq!(continuation.chain.delivered.get(), delivered + 1);
+        let continuation = continuation.borrow_mut().take().unwrap();
+        let chain = Rc::downgrade(continuation.chain());
+        assert_eq!(continuation.chain().delivered.get(), delivered + 1);
         assert_eq!(
             DISPATCH.with_borrow(|state| state.accounting.bytes.get()),
-            46 + CHAIN_BYTES
+            CHAIN_BYTES
         );
         let received = Rc::new(RefCell::new(Vec::new()));
         continuation.with_chain(|| {
@@ -1200,15 +2610,15 @@ mod tests {
         });
 
         drop(continuation);
-        assert_eq!(chain.strong_count(), 1);
+        assert_eq!(chain.strong_count(), 2);
         let result = drain(1);
 
         let expected = if exhausted {
             Err(DispatchError::Runaway)
         } else {
             Ok(DrainResult {
+                status: DrainStatus::Empty,
                 delivered: 1,
-                pending: false,
             })
         };
 
@@ -1226,33 +2636,34 @@ mod tests {
     fn cancelled_and_busy_slots_do_not_charge_chain() {
         clear().unwrap();
         let cancelled = reserve::<()>(0).unwrap();
-        let cancelled_chain = Rc::downgrade(&cancelled.slot.chain);
-        cancelled.slot.chain.delivered.set(MAX_CHAIN);
+        let cancelled_chain = Rc::downgrade(cancelled.slot.chain());
+        cancelled.slot.chain().delivered.set(MAX_CHAIN);
         drop(cancelled);
         let busy = Rc::new(Cell::new(true));
         let admission = reserve(0).unwrap();
-        let chain = admission.slot.chain.clone();
+        let chain = admission.slot.chain().clone();
         admission.commit(busy.clone(), |busy| !busy.get());
         assert_eq!(
             drain(2),
             Ok(DrainResult {
-                delivered: 0,
-                pending: true
+                status: DrainStatus::Busy,
+                delivered: 0
             })
         );
-        assert_eq!(cancelled_chain.strong_count(), 0);
+        assert_eq!(cancelled_chain.strong_count(), 1);
         assert_eq!(chain.delivered.get(), 0);
         busy.set(false);
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
         assert_eq!(chain.delivered.get(), 1);
         drop(chain);
         clear().unwrap();
+        assert_eq!(cancelled_chain.strong_count(), 0);
     }
 
     #[rstest]
@@ -1260,29 +2671,31 @@ mod tests {
     #[case(true)]
     fn retained_scope_restores_parent_and_releases_after_failure(#[case] unwind: bool) {
         clear().unwrap();
-        let retained = retain(17).unwrap();
-        let chain = Rc::downgrade(&retained.chain);
-        let accounting = retained.accounting.clone();
+        let retained = rooted_context();
+        let chain = Rc::downgrade(retained.chain());
+        let accounting = retained.chain().accounting.clone();
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _publication = PublicationScope::enter();
-            let parent = retain(0).unwrap().chain.clone();
-            retained.with_chain(|| {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _publication = PublicationScope::enter();
+                let parent = ChainContext::capture();
+                retained.with_chain(|| {
+                    assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
+                        state.current.as_ref().unwrap(),
+                        retained.chain()
+                    )));
+                    reserve(0).unwrap().commit((), |()| true);
+                });
+
                 assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
                     state.current.as_ref().unwrap(),
-                    &retained.chain
+                    parent.chain()
                 )));
-                reserve(0).unwrap().commit((), |()| true);
-            });
-
-            assert!(
-                DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), &parent))
-            );
-            retained.with_chain(|| {
-                assert!(!unwind, "retained continuation failed");
-                record_failure(DispatchError::InvalidDestination);
-            });
-        }));
+                retained.with_chain(|| {
+                    assert!(!unwind, "retained continuation failed");
+                    record_failure(DispatchError::InvalidDestination);
+                });
+            }));
 
         assert_eq!(result.is_err(), unwind);
         assert_eq!(
@@ -1300,100 +2713,6 @@ mod tests {
         clear().unwrap();
         assert_eq!(chain.strong_count(), 0);
         assert_eq!(accounting.bytes.get(), 0);
-    }
-
-    #[rstest]
-    fn invocation_work_keeps_callback_root() {
-        clear().unwrap();
-        let root = reserve(0).unwrap();
-        let chain = root.slot.chain.clone();
-        root.slot.chain.delivered.set(MAX_CHAIN - 1);
-        root.commit((), |()| {
-            super::super::invocation::run(
-                |batch| batch.reserve(0).unwrap().commit(()),
-                |()| {
-                    reserve(0)
-                        .unwrap()
-                        .commit((), |()| panic!("invocation must inherit exhausted root"));
-                },
-            );
-
-            true
-        });
-
-        assert_eq!(
-            drain(1),
-            Ok(DrainResult {
-                delivered: 1,
-                pending: true
-            })
-        );
-        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(&state.pending[0].1.chain, &chain)));
-        assert_eq!(chain.delivered.get(), MAX_CHAIN);
-        assert_eq!(drain(1), Err(DispatchError::Runaway));
-        drop(chain);
-        clear().unwrap();
-    }
-
-    #[rstest]
-    fn invocation_restores_root_after_preparation_scope_ends() {
-        clear().unwrap();
-        super::super::invocation::run(
-            |batch| {
-                let _publication = PublicationScope::enter();
-                batch.reserve(0).unwrap().commit(());
-                DISPATCH
-                    .with_borrow(|state| state.current.as_ref().unwrap().delivered.set(MAX_CHAIN));
-            },
-            |()| {
-                reserve(0)
-                    .unwrap()
-                    .commit((), |()| panic!("invocation must restore preparation root"));
-            },
-        );
-
-        assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
-        assert_eq!(drain(1), Err(DispatchError::Runaway));
-        clear().unwrap();
-        assert!(!has_pending());
-    }
-
-    #[rstest]
-    fn uninvoked_capture_destruction_preserves_root() {
-        struct Capture(bool);
-
-        impl Drop for Capture {
-            fn drop(&mut self) {
-                if self.0 {
-                    reserve(0)
-                        .unwrap()
-                        .commit((), |()| panic!("exhausted cleanup must not run"));
-                }
-            }
-        }
-
-        clear().unwrap();
-
-        let result = std::panic::catch_unwind(|| {
-            super::super::invocation::run(
-                |batch| {
-                    let _publication = PublicationScope::enter();
-                    batch.reserve(0).unwrap().commit(Capture(false));
-                    batch.reserve(0).unwrap().commit(Capture(true));
-                    DISPATCH.with_borrow(|state| {
-                        state.current.as_ref().unwrap().delivered.set(MAX_CHAIN);
-                    });
-                },
-                |_| panic!("invocation failed"),
-            );
-        });
-
-        assert!(result.is_err());
-        assert_eq!(failure(), None);
-        assert_eq!(DISPATCH.with_borrow(|state| state.pending.len()), 1);
-        assert_eq!(drain(1), Err(DispatchError::Runaway));
-        clear().unwrap();
-        assert!(!has_pending());
     }
 
     #[rstest]
@@ -1415,7 +2734,7 @@ mod tests {
 
         clear().unwrap();
         let admission = reserve(0).unwrap();
-        let chain = Rc::downgrade(&admission.slot.chain);
+        let chain = Rc::downgrade(admission.slot.chain());
         admission.commit((Capture(chain.clone()), unwind), |value| {
             assert!(!value.1, "callback failed");
             true
@@ -1425,7 +2744,7 @@ mod tests {
         assert_eq!(result.is_err(), unwind);
         assert_eq!(failure(), unwind.then_some(DispatchError::DeliveryUnwound));
         assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
-        assert_eq!(chain.strong_count(), if unwind { 2 } else { 1 });
+        assert_eq!(chain.strong_count(), 2 + usize::from(unwind));
         clear().unwrap();
         assert_eq!(chain.strong_count(), 0);
         assert!(!has_pending());
@@ -1439,35 +2758,39 @@ mod tests {
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 0,
-                pending: true
+                status: DrainStatus::BudgetExhausted,
+                delivered: 0
             })
         );
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
     }
 
     #[rstest]
-    fn byte_boundary_includes_inflight_and_variable_payload_storage() {
+    #[case::on_demand(false)]
+    #[case::preallocated(true)]
+    fn byte_boundary_includes_inflight_and_variable_payload_storage(#[case] queued: bool) {
         clear().unwrap();
-        let storage = retain(MAX_KNOWN_BYTES - CHAIN_BYTES).unwrap();
+        let _scope = queued.then(QueuedCallbackScope::enter);
+        let admission = reserve_to_byte_limit(0);
         drop(PublicationScope::enter());
         assert_eq!(failure(), None);
         assert!(reserve::<Vec<u8>>(0).is_none());
         assert_eq!(failure(), Some(DispatchError::Overflow));
-        drop(storage);
+        drop(admission);
         clear().unwrap();
         let payload = Vec::<u8>::with_capacity(137);
         let capacity = payload.capacity();
-        reserve(capacity).unwrap().commit(payload, |payload| {
-            assert!(
-                DISPATCH.with_borrow(|state| state.accounting.bytes.get())
-                    >= payload.capacity() + size_of::<Delivery<Vec<u8>>>()
+        let admission = reserve(capacity).unwrap();
+        admission.commit(payload, |payload| {
+            assert_eq!(
+                DISPATCH.with_borrow(|state| state.accounting.bytes.get()),
+                CHAIN_BYTES + SLOT_BYTES + payload.capacity() + size_of::<Delivery<Vec<u8>>>()
             );
             true
         });
@@ -1475,14 +2798,14 @@ mod tests {
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
-        assert_eq!(
-            DISPATCH.with_borrow(|state| state.accounting.bytes.get()),
-            0
-        );
+        let accounting = DISPATCH.with_borrow(|state| state.accounting.clone());
+        assert_eq!(accounting.bytes.get(), CHAIN_BYTES);
+        clear().unwrap();
+        assert_eq!(accounting.bytes.get(), 0);
     }
 
     #[rstest]
@@ -1517,8 +2840,8 @@ mod tests {
         );
 
         let root = reserve(0).unwrap();
-        root.slot.chain.delivered.set(delivered);
-        let chain = Rc::downgrade(&root.slot.chain);
+        root.slot.chain().delivered.set(delivered);
+        let chain = Rc::downgrade(root.slot.chain());
         let accounting = root.slot.accounting.clone();
         root.commit((), |()| {
             SyncDataCommandSender.execute(data_command(1));
@@ -1528,8 +2851,8 @@ mod tests {
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
         assert_eq!(accounting.contexts.get(), 1);
@@ -1540,8 +2863,8 @@ mod tests {
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
         drain_data_cmd_queue();
@@ -1554,8 +2877,8 @@ mod tests {
                 Err(DispatchError::Runaway)
             } else {
                 Ok(DrainResult {
+                    status: DrainStatus::Empty,
                     delivered: 1,
-                    pending: false,
                 })
             },
         );
@@ -1609,23 +2932,23 @@ mod tests {
                 assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
                 let callback = reserve(0).unwrap();
                 if command == data_command(1) {
-                    callback.slot.chain.delivered.set(MAX_CHAIN - 1);
+                    callback.slot.chain().delivered.set(MAX_CHAIN - 1);
                 } else {
                     assert_eq!(command, data_command(2));
                 }
 
-                observed.borrow_mut().push(callback.slot.chain.clone());
+                observed.borrow_mut().push(callback.slot.chain().clone());
                 callback.commit((), |()| true);
             }),
         );
 
-        let parent = retain(17).unwrap();
+        let parent = rooted_context();
         parent.with_chain(|| {
             drain_data_cmd_queue();
             assert!(
                 DISPATCH.with_borrow(|state| Rc::ptr_eq(
                     state.current.as_ref().unwrap(),
-                    &parent.chain
+                    parent.chain()
                 ))
             );
         });
@@ -1633,19 +2956,102 @@ mod tests {
         assert_eq!(
             drain(2),
             Ok(DrainResult {
-                delivered: 2,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 2
             })
         );
         let roots = roots.borrow();
         assert_eq!(roots.len(), 2);
         assert!(!Rc::ptr_eq(&roots[0], &roots[1]));
-        assert!(!Rc::ptr_eq(&roots[0], &parent.chain));
-        assert!(!Rc::ptr_eq(&roots[1], &parent.chain));
+        assert!(!Rc::ptr_eq(&roots[0], parent.chain()));
+        assert!(!Rc::ptr_eq(&roots[1], parent.chain()));
         assert_eq!(roots[0].delivered.get(), MAX_CHAIN);
         assert_eq!(roots[1].delivered.get(), 1);
-        assert_eq!(parent.chain.delivered.get(), 0);
+        assert_eq!(parent.chain().delivered.get(), 0);
         assert_eq!(failure(), None);
+    }
+
+    #[rstest]
+    #[case::success(false)]
+    #[case::settlement_error(true)]
+    fn data_command_hooks_preserve_settlement_order_and_context(#[case] reject: bool) {
+        clear().unwrap();
+        let first = rooted_context();
+        let second = rooted_context();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let commands = Rc::clone(&trace);
+        let current_root = || DISPATCH.with_borrow(|state| state.current.as_ref().map(Rc::as_ptr));
+        let record = |tag| trace.borrow_mut().push((tag, current_root()));
+
+        msgbus::register_data_command_endpoint(
+            MessagingSwitchboard::data_engine_execute(),
+            TypedIntoHandler::from(move |command| {
+                let tag = if command == data_command(1) {
+                    "first command"
+                } else {
+                    assert_eq!(command, data_command(2));
+                    "second command"
+                };
+
+                commands.borrow_mut().push((tag, current_root()));
+            }),
+        );
+
+        first.with_chain(|| SyncDataCommandSender.execute(data_command(1)));
+        second.with_chain(|| SyncDataCommandSender.execute(data_command(2)));
+
+        let first_root = Some(Rc::as_ptr(first.chain()));
+        let second_root = Some(Rc::as_ptr(second.chain()));
+        assert_ne!(first_root, second_root);
+
+        let result = drain_data_cmd_queue_with(
+            || {
+                record("armed");
+                current_root()
+            },
+            |root| {
+                assert_eq!(root, current_root());
+                record("settled");
+                anyhow::ensure!(!reject, "Settlement failed");
+                Ok(())
+            },
+        );
+
+        if reject {
+            assert_eq!(result.unwrap_err().to_string(), "Settlement failed");
+            assert_eq!(
+                trace.borrow().as_slice(),
+                [
+                    ("armed", first_root),
+                    ("first command", first_root),
+                    ("settled", first_root),
+                ]
+            );
+            assert_eq!(current_root(), None);
+            drain_data_cmd_queue_with(
+                || record("armed"),
+                |()| {
+                    record("settled");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        } else {
+            result.unwrap();
+        }
+
+        assert_eq!(
+            trace.borrow().as_slice(),
+            [
+                ("armed", first_root),
+                ("first command", first_root),
+                ("settled", first_root),
+                ("armed", second_root),
+                ("second command", second_root),
+                ("settled", second_root),
+            ]
+        );
+        assert_eq!(current_root(), None);
     }
 
     #[rstest]
@@ -1689,8 +3095,8 @@ mod tests {
         assert_eq!(
             drain(3),
             Ok(DrainResult {
-                delivered: 3,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 3
             })
         );
         let roots = roots.borrow();
@@ -1700,6 +3106,51 @@ mod tests {
         assert_eq!(roots[0].delivered.get(), 2);
         assert_eq!(roots[1].delivered.get(), 1);
         assert_eq!(failure(), None);
+    }
+
+    #[rstest]
+    fn data_command_batch_stops_at_latched_failure() {
+        clear().unwrap();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let observed = received.clone();
+        msgbus::register_data_command_endpoint(
+            msgbus::MessagingSwitchboard::data_engine_execute(),
+            msgbus::TypedIntoHandler::from(move |command| {
+                if command == data_command(1) {
+                    SyncDataCommandSender.execute(data_command(4));
+                    record_failure(DispatchError::Stalled);
+                }
+
+                observed.borrow_mut().push(command);
+            }),
+        );
+
+        for id in [1, 2, 3] {
+            SyncDataCommandSender.execute(data_command(id));
+        }
+
+        drain_data_cmd_queue();
+        let stopped = received.borrow().clone();
+        drain_data_cmd_queue();
+        let latched = received.borrow().clone();
+
+        // Releasing the latch shows the undispatched batch ahead of the command its handler sent
+        DISPATCH.with_borrow_mut(|state| state.error = None);
+        drain_data_cmd_queue();
+
+        assert_eq!(stopped, vec![data_command(1)]);
+        assert_eq!(latched, vec![data_command(1)]);
+        assert_eq!(
+            *received.borrow(),
+            vec![
+                data_command(1),
+                data_command(2),
+                data_command(3),
+                data_command(4)
+            ]
+        );
+        assert!(data_cmd_queue_is_empty());
+        clear().unwrap();
     }
 
     #[rstest]
@@ -1739,14 +3190,14 @@ mod tests {
             }),
         );
 
-        let parent = retain(17).unwrap();
+        let parent = rooted_context();
         parent.with_chain(|| {
             let result = std::panic::catch_unwind(drain_data_cmd_queue);
             assert!(result.is_err());
             assert!(
                 DISPATCH.with_borrow(|state| Rc::ptr_eq(
                     state.current.as_ref().unwrap(),
-                    &parent.chain
+                    parent.chain()
                 ))
             );
         });
@@ -1781,8 +3232,8 @@ mod tests {
     #[case(true)]
     fn data_command_context_does_not_reserve_callback_storage(#[case] admit_callback: bool) {
         clear().unwrap();
-        let storage = retain(MAX_KNOWN_BYTES - CHAIN_BYTES).unwrap();
-        let accounting = storage.accounting.clone();
+        let admission = reserve_to_byte_limit(0);
+        let accounting = admission.slot.accounting.clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_data_command_endpoint(
@@ -1796,21 +3247,33 @@ mod tests {
             }),
         );
 
-        storage.with_chain(|| SyncDataCommandSender.execute(data_command(1)));
+        {
+            let _scope = ChainScope::enter(Some(admission.slot.chain().clone()));
+            SyncDataCommandSender.execute(data_command(1));
+        }
+
         SyncDataCommandSender.execute(data_command(2));
         assert_eq!(accounting.contexts.get(), 1);
         assert_eq!(accounting.count.get(), 1);
-        assert_eq!(accounting.bytes.get(), MAX_KNOWN_BYTES);
+        assert_eq!(known_bytes(), MAX_KNOWN_BYTES);
         drain_data_cmd_queue();
 
-        assert_eq!(*received.borrow(), vec![data_command(1), data_command(2)]);
+        // The overflow latched by the first command leaves the second queued
+        let mut dispatched = vec![data_command(1)];
+        if !admit_callback {
+            dispatched.push(data_command(2));
+        }
+
+        assert_eq!(*received.borrow(), dispatched);
+        assert_eq!(data_cmd_queue_is_empty(), !admit_callback);
+        clear_command_queues();
         assert_eq!(accounting.contexts.get(), 0);
         assert_eq!(accounting.count.get(), 1);
-        assert_eq!(accounting.bytes.get(), MAX_KNOWN_BYTES);
+        assert_eq!(known_bytes(), MAX_KNOWN_BYTES);
         assert_eq!(failure(), admit_callback.then_some(DispatchError::Overflow));
-        drop(storage);
-        assert_eq!(accounting.bytes.get(), 0);
+        drop(admission);
         clear().unwrap();
+        assert_eq!(accounting.bytes.get(), 0);
     }
 
     #[rstest]
@@ -1819,14 +3282,15 @@ mod tests {
     #[case(CHAIN_BYTES + 1, false)]
     fn data_command_root_allocation_boundary(#[case] remaining: usize, #[case] overflow: bool) {
         clear().unwrap();
-        let storage = retain(MAX_KNOWN_BYTES - CHAIN_BYTES - remaining).unwrap();
-        let accounting = storage.accounting.clone();
+        let admission = reserve_to_byte_limit(remaining);
+        let accounting = admission.slot.accounting.clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_data_command_endpoint(
             msgbus::MessagingSwitchboard::data_engine_execute(),
             msgbus::TypedIntoHandler::from(move |command| observed.borrow_mut().push(command)),
         );
+
         {
             let _publication = PublicationScope::enter();
             SyncDataCommandSender.execute(data_command(1));
@@ -1835,16 +3299,25 @@ mod tests {
         assert_eq!(failure(), overflow.then_some(DispatchError::Overflow));
         assert_eq!(accounting.contexts.get(), usize::from(!overflow));
         assert_eq!(
-            accounting.bytes.get(),
+            known_bytes(),
             MAX_KNOWN_BYTES - remaining + if overflow { 0 } else { CHAIN_BYTES }
         );
         drain_data_cmd_queue();
-        assert_eq!(*received.borrow(), vec![data_command(1)]);
-        assert!(data_cmd_queue_is_empty());
+
+        // An overflow latched by the send leaves the command queued
+        let dispatched = if overflow {
+            Vec::new()
+        } else {
+            vec![data_command(1)]
+        };
+
+        assert_eq!(*received.borrow(), dispatched);
+        assert_eq!(data_cmd_queue_is_empty(), !overflow);
+        clear_command_queues();
         assert_eq!(accounting.contexts.get(), 0);
-        assert_eq!(accounting.bytes.get(), MAX_KNOWN_BYTES - remaining);
+        assert_eq!(known_bytes(), MAX_KNOWN_BYTES - remaining);
         assert_eq!(failure(), overflow.then_some(DispatchError::Overflow));
-        drop(storage);
+        drop(admission);
         clear().unwrap();
         assert_eq!(accounting.bytes.get(), 0);
     }
@@ -1856,10 +3329,10 @@ mod tests {
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
-        let outer = retain(17).unwrap();
-        let inner = retain(29).unwrap();
-        let outer_chain = outer.chain.clone();
-        let inner_chain = inner.chain.clone();
+        let outer = rooted_context();
+        let inner = rooted_context();
+        let outer_chain = outer.chain().clone();
+        let inner_chain = inner.chain().clone();
         msgbus::register_data_command_endpoint(
             msgbus::MessagingSwitchboard::data_engine_execute(),
             msgbus::TypedIntoHandler::from(move |command| {
@@ -1931,16 +3404,16 @@ mod tests {
                     assert!(data_cmd_queue_is_empty());
                 }
 
-                let storage = retain(0).unwrap();
-                storage.with_chain(|| {
+                let context = rooted_context();
+                context.with_chain(|| {
                     SyncDataCommandSender.execute(data_command(1));
                     SyncDataCommandSender.execute(data_command(2));
                 });
 
-                assert_eq!(storage.accounting.contexts.get(), 2);
+                assert_eq!(context.chain().accounting.contexts.get(), 3);
                 *observer = Some(Observe {
-                    accounting: storage.accounting.clone(),
-                    root: Rc::downgrade(&storage.chain),
+                    accounting: context.chain().accounting.clone(),
+                    root: Rc::downgrade(context.chain()),
                     result: observed,
                 });
             });
@@ -1980,7 +3453,7 @@ mod tests {
                             }
                         }
                         let callback = reserve(0).unwrap();
-                        assert!(observed.borrow_mut()[index].replace(callback.slot.chain.clone()).is_none());
+                        assert!(observed.borrow_mut()[index].replace(callback.slot.chain().clone()).is_none());
                         callback.commit((), |()| true);
                         drop(scope);
                     }),
@@ -2019,8 +3492,8 @@ mod tests {
 
         #[rstest]
         fn prop_data_command_drain_scheduling(
-            counts in prop::collection::vec(1usize..5, 1..9),
-            budgets in prop::collection::vec(0usize..8, 1..17),
+            counts in prop::collection::vec(1_usize..5, 1..9),
+            budgets in prop::collection::vec(0_usize..8, 1..17),
         ) {
             std::thread::spawn(move || {
                 let commands: Vec<_> = (1..=counts.len() as u8 * 2).map(data_command).collect();
@@ -2043,7 +3516,7 @@ mod tests {
 
                         for _ in 0..amounts[root] {
                             let admission = reserve(0).unwrap();
-                            chains.borrow_mut().push(admission.slot.chain.clone());
+                            chains.borrow_mut().push(admission.slot.chain().clone());
                             admission.commit((values.clone(), index as u32), record);
                         }
                         observed.borrow_mut().push(command);
@@ -2087,7 +3560,7 @@ mod tests {
 
     fn data_command(id: u8) -> DataCommand {
         DataCommand::Subscribe(SubscribeCommand::Quotes(SubscribeQuotes::new(
-            "AUD/USD.SIM".into(),
+            InstrumentId::from("AUD/USD.SIM"),
             Some("SIM".into()),
             None,
             nautilus_core::UUID4::from(format!("00000000-0000-4000-8000-{id:012}").as_str()),
@@ -2117,35 +3590,11 @@ mod tests {
         }
 
         std::thread::spawn(|| {
-            CONTEXT.with_borrow_mut(|context| {
-                let storage = retain(0).unwrap();
-                let captured = storage.with_chain(ChainContext::capture);
-                context.0 = Some((captured, storage.accounting.clone()));
+            CONTEXT.with_borrow_mut(|holder| {
+                let context = rooted_context();
+                let accounting = context.chain().accounting.clone();
+                holder.0 = Some((context, accounting));
             });
-        })
-        .join()
-        .unwrap();
-    }
-
-    #[rstest]
-    fn retained_storage_rejects_growth_after_dispatcher_teardown() {
-        struct Retained(Option<RetainedStorage>);
-
-        impl Drop for Retained {
-            fn drop(&mut self) {
-                let storage = self.0.as_mut().unwrap();
-                assert!(DISPATCH.try_with(|_| ()).is_err());
-                assert_eq!(storage.grow(29), None);
-                assert_eq!(storage.bytes, 17);
-            }
-        }
-
-        thread_local! {
-            static RETAINED: RefCell<Retained> = const { RefCell::new(Retained(None)) };
-        }
-
-        std::thread::spawn(|| {
-            RETAINED.with_borrow_mut(|retained| retained.0 = Some(retain(17).unwrap()));
         })
         .join()
         .unwrap();
@@ -2154,14 +3603,15 @@ mod tests {
     #[rstest]
     fn thread_teardown_rejects_reentry_into_destroyed_dispatcher() {
         struct Teardown(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
         impl Drop for Teardown {
             fn drop(&mut self) {
                 assert!(reserve::<()>(0).is_none());
                 assert_eq!(
                     drain(1),
                     Ok(DrainResult {
-                        delivered: 0,
-                        pending: false
+                        status: DrainStatus::Deferred,
+                        delivered: 0
                     })
                 );
                 self.0.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2205,8 +3655,8 @@ mod tests {
         );
 
         let root = reserve(0).unwrap();
-        root.slot.chain.delivered.set(delivered);
-        let chain = Rc::downgrade(&root.slot.chain);
+        root.slot.chain().delivered.set(delivered);
+        let chain = Rc::downgrade(root.slot.chain());
         let accounting = root.slot.accounting.clone();
         root.commit((), |()| {
             SyncTradingCommandSender.execute(trading_message(1));
@@ -2216,8 +3666,8 @@ mod tests {
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
         assert_eq!(accounting.contexts.get(), 1);
@@ -2227,8 +3677,8 @@ mod tests {
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
 
@@ -2245,8 +3695,8 @@ mod tests {
                 Err(DispatchError::Runaway)
             } else {
                 Ok(DrainResult {
+                    status: DrainStatus::Empty,
                     delivered: 1,
-                    pending: false,
                 })
             }
         );
@@ -2262,8 +3712,8 @@ mod tests {
     #[rstest]
     fn trading_children_capture_nested_context_and_preserve_depth_first_order() {
         clear().unwrap();
-        let nested = retain(17).unwrap();
-        let nested_chain = nested.chain.clone();
+        let nested = rooted_context();
+        let nested_chain = nested.chain().clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let roots = Rc::new(RefCell::new(Vec::new()));
 
@@ -2292,7 +3742,9 @@ mod tests {
                     }
 
                     let callback = reserve(0).unwrap();
-                    chains.borrow_mut().push((id, callback.slot.chain.clone()));
+                    chains
+                        .borrow_mut()
+                        .push((id, callback.slot.chain().clone()));
                     callback.commit((), |()| true);
                 }),
             );
@@ -2305,7 +3757,7 @@ mod tests {
             assert!(
                 DISPATCH.with_borrow(|state| Rc::ptr_eq(
                     state.current.as_ref().unwrap(),
-                    &nested.chain
+                    nested.chain()
                 ))
             );
         });
@@ -2317,8 +3769,8 @@ mod tests {
         assert_eq!(
             drain(7),
             Ok(DrainResult {
-                delivered: 7,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 7
             })
         );
         let roots = roots.borrow();
@@ -2350,16 +3802,15 @@ mod tests {
     #[case(3)]
     fn trading_command_unwind_releases_children_and_batch(#[case] failing: u8) {
         clear().unwrap();
-        let parent = retain(11).unwrap();
-        let abandoned = retain(23).unwrap();
-        let accounting = parent.accounting.clone();
-        let root = Rc::downgrade(&parent.chain);
-        let abandoned_root = Rc::downgrade(&abandoned.chain);
+        let parent = rooted_context();
+        let abandoned = rooted_context();
+        let accounting = parent.chain().accounting.clone();
+        let root = Rc::downgrade(parent.chain());
+        let abandoned_root = Rc::downgrade(abandoned.chain());
         let child_root = Rc::new(RefCell::new(None::<std::rc::Weak<Chain>>));
         parent.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
         abandoned.with_chain(|| SyncTradingCommandSender.execute(trading_message(2)));
         let received = Rc::new(RefCell::new(Vec::new()));
-
         for endpoint in [
             MessagingSwitchboard::exec_engine_execute(),
             MessagingSwitchboard::risk_engine_execute(),
@@ -2380,8 +3831,8 @@ mod tests {
                     if id == 1 {
                         capture_trading_cmd(trading_message(3));
                         let _scope = ChainScope::enter(None);
-                        let child = retain(0).unwrap();
-                        *child_chain.borrow_mut() = Some(Rc::downgrade(&child.chain));
+                        let child = rooted_context();
+                        *child_chain.borrow_mut() = Some(Rc::downgrade(child.chain()));
                         child.with_chain(|| capture_trading_cmd(trading_message(4)));
                     }
 
@@ -2396,13 +3847,13 @@ mod tests {
 
         drop(parent);
         drop(abandoned);
-        let enclosing = retain(37).unwrap();
+        let enclosing = rooted_context();
         enclosing.with_chain(|| {
             let error = std::panic::catch_unwind(drain_trading_cmd_queue).unwrap_err();
             assert_eq!(*error.downcast::<&str>().unwrap(), "trading handler failed");
             assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
                 state.current.as_ref().unwrap(),
-                &enclosing.chain
+                enclosing.chain()
             )));
         });
 
@@ -2413,8 +3864,8 @@ mod tests {
         assert_eq!(abandoned_root.strong_count(), 0);
         assert_eq!(child_root.borrow().as_ref().unwrap().strong_count(), 0);
         assert_eq!(root.strong_count(), 1);
-        assert_eq!(accounting.contexts.get(), 1);
-        assert_eq!(accounting.bytes.get(), 37 + 2 * CHAIN_BYTES);
+        assert_eq!(accounting.contexts.get(), 2);
+        assert_eq!(accounting.bytes.get(), 2 * CHAIN_BYTES);
         assert!(!trading_cmd_is_dispatching());
         assert!(!trading_cmd_queue_is_empty());
         drain_trading_cmd_queue();
@@ -2428,7 +3879,7 @@ mod tests {
         );
         assert!(trading_cmd_queue_is_empty());
         assert_eq!(root.strong_count(), 0);
-        assert_eq!(accounting.contexts.get(), 0);
+        assert_eq!(accounting.contexts.get(), 1);
         assert_eq!(failure(), None);
         drop(enclosing);
         clear().unwrap();
@@ -2440,10 +3891,10 @@ mod tests {
     #[case(true)]
     fn recursive_trading_drain_restores_context_and_capture_frame(#[case] unwind: bool) {
         clear().unwrap();
-        let outer = retain(13).unwrap();
-        let inner = retain(29).unwrap();
-        let outer_chain = outer.chain.clone();
-        let inner_chain = inner.chain.clone();
+        let outer = rooted_context();
+        let inner = rooted_context();
+        let outer_chain = outer.chain().clone();
+        let inner_chain = inner.chain().clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_trading_command_endpoint(
@@ -2490,16 +3941,50 @@ mod tests {
     }
 
     #[rstest]
+    fn trading_command_batch_stops_at_latched_failure() {
+        clear().unwrap();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let observed = received.clone();
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_execute(),
+            TypedIntoHandler::from(move |command| {
+                let id = command_id(&command);
+                observed.borrow_mut().push(id);
+                if id == 1 {
+                    capture_trading_cmd(trading_message(3));
+                    record_failure(DispatchError::Stalled);
+                    SyncTradingCommandSender.execute(trading_message(7));
+                }
+            }),
+        );
+
+        SyncTradingCommandSender.execute(trading_message(1));
+        SyncTradingCommandSender.execute(trading_message(9));
+        drain_trading_cmd_queue();
+        let stopped = received.borrow().clone();
+        drain_trading_cmd_queue();
+        let latched = received.borrow().clone();
+
+        // Releasing the latch shows the undispatched batch ahead of the command its handler sent
+        DISPATCH.with_borrow_mut(|state| state.error = None);
+        drain_trading_cmd_queue();
+
+        // The deferred child completes its parent command after the failure is latched
+        assert_eq!(stopped, [1, 3]);
+        assert_eq!(latched, [1, 3]);
+        assert_eq!(*received.borrow(), [1, 3, 9, 7]);
+        assert!(trading_cmd_queue_is_empty());
+        clear().unwrap();
+    }
+
+    #[rstest]
     #[case(CHAIN_BYTES - 1, true)]
     #[case(CHAIN_BYTES, false)]
     #[case(CHAIN_BYTES + 1, false)]
-    fn trading_command_root_allocation_does_not_reject_children(
-        #[case] remaining: usize,
-        #[case] overflow: bool,
-    ) {
+    fn trading_command_root_allocation_boundary(#[case] remaining: usize, #[case] overflow: bool) {
         clear().unwrap();
-        let storage = retain(MAX_KNOWN_BYTES - CHAIN_BYTES - remaining).unwrap();
-        let accounting = storage.accounting.clone();
+        let admission = reserve_to_byte_limit(remaining);
+        let accounting = admission.slot.accounting.clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_trading_command_endpoint(
@@ -2523,16 +4008,21 @@ mod tests {
         assert_eq!(accounting.contexts.get(), usize::from(!overflow));
         assert_eq!(accounting.count.get(), 1);
         assert_eq!(
-            accounting.bytes.get(),
+            known_bytes(),
             MAX_KNOWN_BYTES - remaining + if overflow { 0 } else { CHAIN_BYTES }
         );
         drain_trading_cmd_queue();
-        assert_eq!(*received.borrow(), [1, 3, 5]);
+
+        // An overflow latched by the send leaves the command queued
+        let dispatched = if overflow { Vec::new() } else { vec![1, 3, 5] };
+        assert_eq!(*received.borrow(), dispatched);
+        assert_eq!(trading_cmd_queue_is_empty(), !overflow);
+        clear_command_queues();
         assert_eq!(accounting.contexts.get(), 0);
         assert_eq!(accounting.count.get(), 1);
-        assert_eq!(accounting.bytes.get(), MAX_KNOWN_BYTES - remaining);
+        assert_eq!(known_bytes(), MAX_KNOWN_BYTES - remaining);
         assert_eq!(failure(), overflow.then_some(DispatchError::Overflow));
-        drop(storage);
+        drop(admission);
         clear().unwrap();
         assert_eq!(accounting.bytes.get(), 0);
     }
@@ -2543,23 +4033,26 @@ mod tests {
     fn trading_command_admission_ignores_callback_limits(#[case] limit_count: bool) {
         clear().unwrap();
 
-        let storage = retain(if limit_count {
-            0
+        let admission = if limit_count {
+            reserve::<()>(0).unwrap()
         } else {
-            MAX_KNOWN_BYTES - CHAIN_BYTES
-        })
-        .unwrap();
+            reserve_to_byte_limit(0)
+        };
 
-        let units = storage.with_chain(|| {
-            (1..if limit_count { MAX_PENDING } else { 1 })
-                .map(|_| retain(0).unwrap())
-                .collect::<Vec<_>>()
-        });
+        if limit_count {
+            let _scope = ChainScope::enter(Some(admission.slot.chain().clone()));
 
-        let accounting = storage.accounting.clone();
-        let count = accounting.count.get();
+            for _ in 1..MAX_PENDING {
+                drop(reserve::<()>(0).unwrap());
+            }
+        }
+
+        let accounting = admission.slot.accounting.clone();
+
+        let count = if limit_count { MAX_PENDING } else { 1 };
+        assert_eq!(accounting.count.get(), count);
         let bytes = accounting.bytes.get();
-        let root = Rc::downgrade(&storage.chain);
+        let root = Rc::downgrade(admission.slot.chain());
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_trading_command_endpoint(
@@ -2581,19 +4074,25 @@ mod tests {
             }),
         );
 
-        storage.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
+        {
+            let _scope = ChainScope::enter(Some(admission.slot.chain().clone()));
+            SyncTradingCommandSender.execute(trading_message(1));
+        }
+
         drain_trading_cmd_queue();
         assert_eq!(*received.borrow(), [1, 3, 5]);
         assert_eq!(accounting.contexts.get(), 1);
+
+        // The overflow latched by the first command leaves the command it sent queued
         drain_trading_cmd_queue();
-        assert_eq!(*received.borrow(), [1, 3, 5, 7]);
-        assert!(trading_cmd_queue_is_empty());
+        assert_eq!(*received.borrow(), [1, 3, 5]);
+        assert!(!trading_cmd_queue_is_empty());
+        clear_command_queues();
         assert_eq!(accounting.contexts.get(), 0);
         assert_eq!(accounting.count.get(), count);
         assert_eq!(accounting.bytes.get(), bytes);
         assert_eq!(failure(), Some(DispatchError::Overflow));
-        drop(units);
-        drop(storage);
+        drop(admission);
         clear().unwrap();
         assert_eq!(accounting.count.get(), 0);
         assert_eq!(accounting.bytes.get(), 0);
@@ -2625,8 +4124,8 @@ mod tests {
     #[rstest]
     fn trading_and_data_commands_share_originating_root() {
         clear().unwrap();
-        let storage = retain(0).unwrap();
-        let root = storage.chain.clone();
+        let context = rooted_context();
+        let root = context.chain().clone();
         let expected = root.clone();
         msgbus::register_trading_command_endpoint(
             MessagingSwitchboard::exec_engine_execute(),
@@ -2663,21 +4162,21 @@ mod tests {
             TypedIntoHandler::from(move |command| {
                 assert_eq!(command, trading_command(2));
                 let callback = reserve(0).unwrap();
-                assert!(Rc::ptr_eq(&callback.slot.chain, &expected));
+                assert!(Rc::ptr_eq(callback.slot.chain(), &expected));
                 callback.commit((), |()| true);
             }),
         );
 
-        storage.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
-        drop(storage);
+        context.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
+        drop(context);
         drain_trading_cmd_queue();
         drain_data_cmd_queue();
         drain_trading_cmd_queue();
         assert_eq!(
             drain(1),
             Ok(DrainResult {
-                delivered: 1,
-                pending: false
+                status: DrainStatus::Empty,
+                delivered: 1
             })
         );
         assert_eq!(root.delivered.get(), 1);
@@ -2695,6 +4194,7 @@ mod tests {
             root: std::rc::Weak<Chain>,
             result: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, usize)>>>,
         }
+
         impl Drop for Observe {
             fn drop(&mut self) {
                 *self.result.lock().unwrap() = Some((
@@ -2716,16 +4216,16 @@ mod tests {
                     assert!(trading_cmd_queue_is_empty());
                 }
 
-                let storage = retain(0).unwrap();
-                storage.with_chain(|| {
+                let context = rooted_context();
+                context.with_chain(|| {
                     SyncTradingCommandSender.execute(trading_message(1));
                     SyncTradingCommandSender.execute(trading_message(2));
                 });
 
-                assert_eq!(storage.accounting.contexts.get(), 2);
+                assert_eq!(context.chain().accounting.contexts.get(), 3);
                 *observer = Some(Observe {
-                    accounting: storage.accounting.clone(),
-                    root: Rc::downgrade(&storage.chain),
+                    accounting: context.chain().accounting.clone(),
+                    root: Rc::downgrade(context.chain()),
                     result: observed,
                 });
             });
@@ -2740,7 +4240,7 @@ mod tests {
         #[rstest]
         fn prop_trading_command_ancestry_and_order(
             nodes in prop::collection::vec((any::<u8>(), any::<bool>(), any::<bool>(), any::<bool>()), 1..24),
-            budgets in prop::collection::vec(0usize..8, 1..12),
+            budgets in prop::collection::vec(0_usize..8, 1..12),
             panic_at in prop::option::of(any::<u8>()),
         ) {
             std::thread::spawn(move || {
@@ -2786,7 +4286,7 @@ mod tests {
                             }
                         }
                         let callback = reserve(0).unwrap();
-                        assert!(chains.borrow_mut()[index].replace(callback.slot.chain.clone()).is_none());
+                        assert!(chains.borrow_mut()[index].replace(callback.slot.chain().clone()).is_none());
                         observed.borrow_mut().push(index);
                         callback.commit((), |()| true);
                         drop(scope);
@@ -2799,28 +4299,28 @@ mod tests {
                     if i == *parent { SyncTradingCommandSender.execute(trading_message(i as u8 + 1)); }
                 }
                 assert_eq!(DISPATCH.with_borrow(|state| state.accounting.bytes.get()), 0);
-                let enclosing = retain(17).unwrap();
-                let accounting = enclosing.accounting.clone();
+                let enclosing = rooted_context();
+                let accounting = enclosing.chain().accounting.clone();
                 let mut delivered = 0;
 
                 for (i, (visited, queued, panicked)) in drains.iter().enumerate() {
                     enclosing.with_chain(|| {
                         let result = std::panic::catch_unwind(drain_trading_cmd_queue);
                         assert_eq!(result.err().map(|e| *e.downcast::<&str>().unwrap()), panicked.then_some("trading handler failed"));
-                        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), &enclosing.chain)));
+                        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), enclosing.chain())));
                     });
                     assert_eq!(*received.borrow(), *visited);
                     assert_eq!(trading_cmd_queue_is_empty(), *queued == 0);
                     assert!(!trading_cmd_is_dispatching());
                     assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
-                    assert_eq!(accounting.contexts.get(), *queued);
+                    assert_eq!(accounting.contexts.get(), *queued + 1);
                     let remaining = visited.len() - delivered;
                     let count = remaining.min(budgets[i % budgets.len()]);
-                    assert_eq!(drain(budgets[i % budgets.len()]), Ok(DrainResult { delivered: count, pending: remaining > count }));
+                    assert_eq!(drain(budgets[i % budgets.len()]), Ok(DrainResult { status: if remaining > count { DrainStatus::BudgetExhausted } else { DrainStatus::Empty }, delivered: count }));
                     delivered += count;
-                    assert_eq!(accounting.count.get(), 1 + visited.len() - delivered);
+                    assert_eq!(accounting.count.get(), visited.len() - delivered);
                 }
-                assert_eq!(drain(usize::MAX), Ok(DrainResult { delivered: expected.len() - delivered, pending: false }));
+                assert_eq!(drain(usize::MAX), Ok(DrainResult { status: DrainStatus::Empty, delivered: expected.len() - delivered }));
                 let chains = roots.borrow();
                 for (i, root) in chains.iter().enumerate() {
                     assert_eq!(root.is_some(), expected.contains(&i));
@@ -2833,7 +4333,7 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(enclosing.chain.delivered.get(), 0);
+                assert_eq!(enclosing.chain().delivered.get(), 0);
                 assert_eq!(failure(), None);
                 drop(chains);
                 roots.borrow_mut().clear();
@@ -2849,8 +4349,8 @@ mod tests {
     #[case(true)]
     fn public_trading_dispatch_restores_synchronous_capture_frame(#[case] unwind: bool) {
         clear().unwrap();
-        let storage = retain(7).unwrap();
-        let expected = storage.chain.clone();
+        let context = rooted_context();
+        let expected = context.chain().clone();
         let received = Rc::new(RefCell::new(Vec::new()));
         let observed = received.clone();
         msgbus::register_trading_command_endpoint(
@@ -2898,12 +4398,12 @@ mod tests {
             }),
         );
 
-        storage.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
+        context.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
         drain_trading_cmd_queue();
         assert_eq!(*received.borrow(), [1, 3]);
         assert!(trading_cmd_queue_is_empty());
         assert!(!trading_cmd_is_dispatching());
-        assert_eq!(storage.accounting.contexts.get(), 0);
+        assert_eq!(context.chain().accounting.contexts.get(), 1);
         assert_eq!(failure(), None);
     }
 
@@ -3023,10 +4523,18 @@ mod tests {
         );
         id
     }
+
     #[cfg(feature = "live")]
     mod live_commands {
         use super::*;
-        use crate::live::dispatch::CommandMessage;
+        use crate::{
+            live::{
+                dispatch::DispatchMessage,
+                sender::{DispatchSender, EventSender},
+            },
+            runner::{TimeEventMessage, register_time_event_callback},
+            timer::{TimeEvent, TimeEventCallback},
+        };
 
         #[rstest]
         fn independent_trading_leaf_allocates_no_root() {
@@ -3043,7 +4551,7 @@ mod tests {
                 }),
             );
 
-            CommandMessage::new(trading_message(1), thread::current().id())
+            DispatchMessage::new(trading_message(1), thread::current().id())
                 .dispatch_trading(|_| {});
             assert!(!has_pending());
             clear().unwrap();
@@ -3057,13 +4565,13 @@ mod tests {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let root = reserve(0).unwrap();
             root.slot
-                .chain
+                .chain()
                 .delivered
                 .set(MAX_CHAIN - if exhausted { 1 } else { 2 });
-            let chain = Rc::downgrade(&root.slot.chain);
+            let chain = Rc::downgrade(root.slot.chain());
             let accounting = root.slot.accounting.clone();
             root.commit(tx, |tx| {
-                tx.send(CommandMessage::new(
+                tx.send(DispatchMessage::new(
                     trading_message(1),
                     thread::current().id(),
                 ))
@@ -3103,8 +4611,8 @@ mod tests {
                     Err(DispatchError::Runaway)
                 } else {
                     Ok(DrainResult {
+                        status: DrainStatus::Empty,
                         delivered: 1,
-                        pending: false,
                     })
                 }
             );
@@ -3119,25 +4627,25 @@ mod tests {
         #[case(true)]
         fn foreign_receiver_drop_releases_on_owner(#[case] closed: bool) {
             clear().unwrap();
-            let storage = retain(0).unwrap();
-            let accounting = storage.accounting.clone();
-            let chain = Rc::downgrade(&storage.chain);
+            let context = rooted_context();
+            let accounting = context.chain().accounting.clone();
+            let chain = Rc::downgrade(context.chain());
             let (tx, rx) = std::sync::mpsc::channel();
             if closed {
                 drop(rx);
-                storage.with_chain(|| {
-                    drop(tx.send(CommandMessage::new(17u32, thread::current().id())));
+                context.with_chain(|| {
+                    drop(tx.send(DispatchMessage::new(17_u32, thread::current().id())));
                 });
             } else {
-                storage.with_chain(|| {
-                    tx.send(CommandMessage::new(17u32, thread::current().id()))
+                context.with_chain(|| {
+                    tx.send(DispatchMessage::new(17_u32, thread::current().id()))
                         .unwrap();
                 });
 
                 thread::spawn(move || drop(rx)).join().unwrap();
             }
 
-            drop(storage);
+            drop(context);
             assert!(!has_pending());
             assert_eq!(accounting.contexts.get(), 0);
             assert_eq!(accounting.bytes.get(), 0);
@@ -3151,21 +4659,21 @@ mod tests {
             let owner = thread::current().id();
 
             let message = thread::spawn(move || {
-                let storage = retain(0).unwrap();
-                let message = storage.with_chain(|| CommandMessage::new(23u32, owner));
-                assert_eq!(storage.accounting.contexts.get(), 0);
+                let context = rooted_context();
+                let message = context.with_chain(|| DispatchMessage::new(23_u32, owner));
+                assert_eq!(context.chain().accounting.contexts.get(), 1);
                 message
             })
             .join()
             .unwrap();
 
-            let enclosing = retain(0).unwrap();
+            let enclosing = rooted_context();
             enclosing.with_chain(|| {
                 message.dispatch(|command| {
                     assert_eq!(command, 23);
                     assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
                     let next = reserve::<()>(0).unwrap();
-                    assert!(!Rc::ptr_eq(&next.slot.chain, &enclosing.chain));
+                    assert!(!Rc::ptr_eq(next.slot.chain(), enclosing.chain()));
                 });
             });
 
@@ -3176,17 +4684,19 @@ mod tests {
         #[rstest]
         fn foreign_dispatch_panics_and_releases_context() {
             clear().unwrap();
-            let storage = retain(0).unwrap();
-            let accounting = storage.accounting.clone();
-            let message = storage.with_chain(|| CommandMessage::new(31u32, thread::current().id()));
+            let context = rooted_context();
+            let accounting = context.chain().accounting.clone();
+            let message =
+                context.with_chain(|| DispatchMessage::new(31_u32, thread::current().id()));
             let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let observed = called.clone();
             let result = thread::spawn(move || {
                 message.dispatch(|_| observed.store(true, std::sync::atomic::Ordering::SeqCst));
             })
             .join();
+
             assert!(result.is_err());
-            drop(storage);
+            drop(context);
             assert!(!has_pending());
             assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
             assert_eq!(accounting.contexts.get(), 0);
@@ -3197,12 +4707,12 @@ mod tests {
         fn data_channel_resumes_root_and_nested_send() {
             clear().unwrap();
             let owner = thread::current().id();
-            let root = retain(0).unwrap();
-            let chain = root.chain.clone();
-            let accounting = root.accounting.clone();
+            let root = rooted_context();
+            let chain = root.chain().clone();
+            let accounting = root.chain().accounting.clone();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             root.with_chain(|| {
-                tx.send(CommandMessage::new(data_command(3), owner))
+                tx.send(DispatchMessage::new(data_command(3), owner))
                     .unwrap();
             });
 
@@ -3217,7 +4727,7 @@ mod tests {
                     );
 
                     if command == data_command(3) {
-                        tx.send(CommandMessage::new(data_command(5), owner))
+                        tx.send(DispatchMessage::new(data_command(5), owner))
                             .unwrap();
                     } else {
                         assert_eq!(command, data_command(5));
@@ -3252,26 +4762,27 @@ mod tests {
                 chain: Rc<Chain>,
                 dropped: Rc<Cell<bool>>,
             }
+
             impl Drop for Payload {
                 fn drop(&mut self) {
                     assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
                         state.current.as_ref().unwrap(),
                         &self.chain
                     )));
-                    let nested = CommandMessage::new(17u32, thread::current().id());
+                    let nested = DispatchMessage::new(17_u32, thread::current().id());
                     drop(nested);
                     self.dropped.set(true);
                 }
             }
             clear().unwrap();
-            let root = retain(0).unwrap();
-            let accounting = root.accounting.clone();
+            let root = rooted_context();
+            let accounting = root.chain().accounting.clone();
             let dropped = Rc::new(Cell::new(false));
 
             let message = root.with_chain(|| {
-                CommandMessage::new(
+                DispatchMessage::new(
                     Payload {
-                        chain: root.chain.clone(),
+                        chain: root.chain().clone(),
                         dropped: dropped.clone(),
                     },
                     thread::current().id(),
@@ -3304,8 +4815,8 @@ mod tests {
                     collect_command_contexts();
                 }
 
-                let root = retain(0).unwrap();
-                root.with_chain(|| CommandMessage::new(29u32, thread::current().id()))
+                let root = rooted_context();
+                root.with_chain(|| DispatchMessage::new(29_u32, thread::current().id()))
             })
             .join()
             .unwrap();
@@ -3315,11 +4826,12 @@ mod tests {
 
         #[rstest]
         fn thread_teardown_can_capture_after_command_registry_drops() {
-            struct Retained(Option<RetainedStorage>);
+            struct Retained(Option<ChainContext>);
+
             impl Drop for Retained {
                 fn drop(&mut self) {
                     self.0.as_ref().unwrap().with_chain(|| {
-                        drop(CommandMessage::new(41u32, thread::current().id()));
+                        drop(DispatchMessage::new(41_u32, thread::current().id()));
                     });
                 }
             }
@@ -3328,55 +4840,403 @@ mod tests {
             }
 
             thread::spawn(|| {
-                let storage = retain(0).unwrap();
-                RETAINED.with_borrow_mut(|retained| retained.0 = Some(storage));
+                let context = rooted_context();
+                RETAINED.with_borrow_mut(|retained| retained.0 = Some(context));
                 RETAINED.with_borrow(|retained| {
                     retained
                         .0
                         .as_ref()
                         .unwrap()
-                        .with_chain(|| drop(CommandMessage::new(43u32, thread::current().id())));
+                        .with_chain(|| drop(DispatchMessage::new(43_u32, thread::current().id())));
                 });
             })
             .join()
             .unwrap();
         }
 
+        #[rstest]
+        fn time_event_dispatch_preserves_root_and_budget() {
+            clear().unwrap();
+            let root = rooted_context();
+            let chain = root.chain().clone();
+            chain.delivered.set(37);
+            let expected = chain.clone();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let sender = DispatchSender::new(tx);
+            let event = TimeEvent::new("rooted-time".into(), UUID4::new(), 17.into(), 19.into());
+            let expected_event = event.clone();
+
+            let callback = TimeEventCallback::RustLocal(Rc::new(move |received| {
+                assert_eq!(received, expected_event);
+                DISPATCH.with_borrow(|state| {
+                    assert!(Rc::ptr_eq(state.current.as_ref().unwrap(), &expected));
+                    assert_eq!(expected.delivered.get(), 37);
+                });
+            }));
+
+            root.with_chain(|| sender.send(TimeEventMessage::new(event, callback)).unwrap());
+            let enclosing = rooted_context();
+            enclosing.with_chain(|| {
+                assert!(rx.try_recv().unwrap().dispatch(TimeEventMessage::dispatch));
+                DISPATCH.with_borrow(|state| {
+                    assert!(Rc::ptr_eq(
+                        state.current.as_ref().unwrap(),
+                        enclosing.chain()
+                    ));
+                });
+            });
+
+            assert_eq!(chain.delivered.get(), 37);
+            assert_eq!(root.chain().accounting.contexts.get(), 2);
+            drop(enclosing);
+            drop(root);
+            drop(chain);
+            clear().unwrap();
+        }
+
+        #[rstest]
+        fn repeated_time_events_start_independent_roots() {
+            clear().unwrap();
+            let enclosing = rooted_context();
+            enclosing.chain().delivered.set(MAX_CHAIN);
+            let roots = Rc::new(RefCell::new(Vec::new()));
+            let observed = roots.clone();
+            let received = Rc::new(RefCell::new(Vec::new()));
+            let delivered = received.clone();
+
+            let callback = TimeEventCallback::RustLocal(Rc::new(move |event| {
+                let context = rooted_context();
+                observed.borrow_mut().push(context.chain().clone());
+                reserve(0)
+                    .unwrap()
+                    .commit((delivered.clone(), event), |(received, event)| {
+                        received.borrow_mut().push(event.clone());
+                        true
+                    });
+            }));
+
+            let token = enclosing.with_chain(|| register_time_event_callback(callback));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let sender = DispatchSender::new(tx);
+            let mut expected = Vec::new();
+
+            for timestamp in [17, 23] {
+                let event = TimeEvent::new(
+                    "repeated-time".into(),
+                    UUID4::new(),
+                    timestamp.into(),
+                    29.into(),
+                );
+
+                expected.push(event.clone());
+                sender
+                    .send(TimeEventMessage::registered(
+                        event,
+                        token.acquire().unwrap(),
+                    ))
+                    .unwrap();
+                enclosing.with_chain(|| {
+                    let message = rx.try_recv().unwrap();
+                    assert!(!message.is_rooted());
+                    assert!(message.dispatch(TimeEventMessage::dispatch));
+                    assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
+                        state.current.as_ref().unwrap(),
+                        enclosing.chain(),
+                    )));
+                });
+
+                assert_eq!(
+                    drain(1),
+                    Ok(DrainResult {
+                        status: DrainStatus::Empty,
+                        delivered: 1
+                    })
+                );
+            }
+
+            token.close();
+
+            let captured = roots.borrow();
+            assert_eq!(captured.len(), 2);
+            assert!(!Rc::ptr_eq(&captured[0], &captured[1]));
+
+            for root in captured.iter() {
+                assert!(!Rc::ptr_eq(root, enclosing.chain()));
+                assert_eq!(root.delivered.get(), 1);
+            }
+
+            assert_eq!(*received.borrow(), expected);
+            assert_eq!(enclosing.chain().delivered.get(), MAX_CHAIN);
+            assert!(rx.is_empty());
+            drop(captured);
+            roots.borrow_mut().clear();
+            drop(enclosing);
+            assert!(!has_pending());
+            clear().unwrap();
+        }
+
+        #[rstest]
+        #[case(false)]
+        #[case(true)]
+        fn event_sender_keeps_command_budget(#[case] exhausted: bool) {
+            clear().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let sender = EventSender::new(tx);
+            let root = reserve(0).unwrap();
+            root.slot
+                .chain()
+                .delivered
+                .set(MAX_CHAIN - if exhausted { 1 } else { 2 });
+            let chain = Rc::downgrade(root.slot.chain());
+            let accounting = root.slot.accounting.clone();
+            msgbus::register_trading_command_endpoint(
+                MessagingSwitchboard::exec_engine_execute(),
+                TypedIntoHandler::from(move |command| {
+                    assert_eq!(command, trading_command(1));
+                    sender.send(17_u32).unwrap();
+                }),
+            );
+
+            root.commit((), |()| {
+                SyncTradingCommandSender.execute(trading_message(1));
+                true
+            });
+
+            drain(1).unwrap();
+            drain_trading_cmd_queue();
+            assert_eq!(clear(), Err(DispatchError::Active));
+
+            let observed = Rc::new(Cell::new(0));
+            let value = observed.clone();
+            rx.try_recv().unwrap().dispatch(|event| {
+                reserve(0)
+                    .unwrap()
+                    .commit((value, event), |(value, event)| {
+                        value.set(*event);
+                        true
+                    });
+            });
+
+            let result = drain(1);
+
+            assert_eq!(observed.get(), if exhausted { 0 } else { 17 });
+            assert_eq!(
+                result,
+                if exhausted {
+                    Err(DispatchError::Runaway)
+                } else {
+                    Ok(DrainResult {
+                        status: DrainStatus::Empty,
+                        delivered: 1,
+                    })
+                }
+            );
+            assert_eq!(accounting.contexts.get(), 0);
+            clear().unwrap();
+            assert_eq!(chain.strong_count(), 0);
+        }
+
+        #[rstest]
+        fn event_sender_foreign_ingress_is_independent() {
+            clear().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let sender = EventSender::new(tx);
+
+            thread::spawn(move || {
+                let foreign = rooted_context();
+                foreign.with_chain(|| sender.send(23_u32).unwrap());
+                drop(foreign);
+                clear().unwrap();
+            })
+            .join()
+            .unwrap();
+
+            let enclosing = rooted_context();
+            enclosing.with_chain(|| {
+                rx.try_recv().unwrap().dispatch(|event| {
+                    assert_eq!(event, 23);
+                    assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
+                });
+            });
+
+            drop(enclosing);
+            clear().unwrap();
+        }
+
+        #[rstest]
+        #[case(false)]
+        #[case(true)]
+        fn event_sender_releases_abandoned_roots(#[case] closed: bool) {
+            clear().unwrap();
+            let root = rooted_context();
+            let accounting = root.chain().accounting.clone();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let sender = EventSender::new(tx);
+
+            if closed {
+                drop(rx);
+                let error = root.with_chain(|| sender.send(29_u32).unwrap_err());
+                assert!(error.0.is_rooted());
+                assert_eq!(accounting.contexts.get(), 2);
+                error.0.dispatch(|event| {
+                    assert_eq!(event, 29);
+                    assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
+                        state.current.as_ref().unwrap(),
+                        root.chain()
+                    )));
+                });
+            } else {
+                root.with_chain(|| sender.send(29_u32).unwrap());
+                assert_eq!(accounting.contexts.get(), 2);
+
+                thread::spawn(move || drop(rx)).join().unwrap();
+            }
+
+            drop(root);
+            assert!(!has_pending());
+            assert_eq!(accounting.contexts.get(), 0);
+            assert_eq!(accounting.bytes.get(), 0);
+            clear().unwrap();
+        }
+
         proptest::proptest! {
             #[rstest]
-            fn channel_contexts_restore_and_release(actions in proptest::collection::vec((0u8..4, proptest::bool::ANY), 0..64)) {
+            fn prop_mixed_channel_hops_preserve_root(kinds in proptest::collection::vec(proptest::bool::ANY, 1..32)) {
+                clear().unwrap();
+                let root = rooted_context();
+                let chain = Rc::downgrade(root.chain());
+                let accounting = root.chain().accounting.clone();
+                let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+                let sender = EventSender::new(event_tx);
+                let owner = thread::current().id();
+                let mut message = root.with_chain(|| DispatchMessage::new(0_usize, owner));
+                drop(root);
+
+                for (index, event) in kinds.iter().enumerate() {
+                    message = message.dispatch(|value| {
+                        assert_eq!(value, index);
+                        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), &chain.upgrade().unwrap())));
+                        if *event {
+                            sender.send(index + 1).unwrap();
+                            event_rx.try_recv().unwrap()
+                        } else {
+                            DispatchMessage::new(index + 1, owner)
+                        }
+                    });
+                    assert!(DISPATCH.with_borrow(|state| state.current.is_none()));
+                    assert_eq!(accounting.contexts.get(), 1);
+                    assert_eq!(clear(), Err(DispatchError::Active));
+                }
+                assert_eq!(message.dispatch(|value| value), kinds.len());
+                assert_eq!(chain.strong_count(), 0);
+                assert_eq!(accounting.contexts.get(), 0);
+                assert_eq!(accounting.bytes.get(), 0);
+                clear().unwrap();
+            }
+        }
+
+        proptest::proptest! {
+            #[rstest]
+            fn channel_contexts_restore_and_release(actions in proptest::collection::vec(0_usize..3, 0..64)) {
                 clear().unwrap();
                 let owner = thread::current().id();
-                let roots = [retain(0).unwrap(), retain(0).unwrap()];
-                let accounting = roots[0].accounting.clone();
+                let roots = [rooted_context(), rooted_context()];
+                let accounting = roots[0].chain().accounting.clone();
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-                for (i, &(root, _)) in actions.iter().enumerate() {
+                for (i, &root) in actions.iter().enumerate() {
                     let message = if root < 2 {
-                        roots[usize::from(root)].with_chain(|| CommandMessage::new(i, owner))
-                    } else { CommandMessage::from(i) };
+                        roots[root].with_chain(|| DispatchMessage::new(i, owner))
+                    } else { DispatchMessage::from(i) };
                     tx.send(message).unwrap();
                 }
 
-                for (i, &(root, unwind)) in actions.iter().enumerate() {
+                for (i, &root) in actions.iter().enumerate() {
                     let message = rx.try_recv().unwrap();
                     roots[1].with_chain(|| {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| message.dispatch(|value| {
+                        message.dispatch(|value| {
                             assert_eq!(value, i);
                             let current = DISPATCH.with_borrow(|state| state.current.clone());
-                            if root < 2 { assert!(Rc::ptr_eq(current.as_ref().unwrap(), &roots[usize::from(root)].chain)); }
+                            if root < 2 { assert!(Rc::ptr_eq(current.as_ref().unwrap(), roots[root].chain())); }
                             else { assert!(current.is_none()); }
-                            assert!(!unwind, "injected handler panic");
-                        })));
-                        assert_eq!(result.is_err(), unwind);
-                        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), &roots[1].chain)));
+                        });
+                        assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(state.current.as_ref().unwrap(), roots[1].chain())));
                     });
                 }
-                assert_eq!(accounting.contexts.get(), 0);
+                assert_eq!(accounting.contexts.get(), 2);
                 drop(roots);
                 assert_eq!(accounting.bytes.get(), 0);
                 clear().unwrap();
             }
+        }
+
+        #[rstest]
+        #[case(0, false)]
+        #[case(0, true)]
+        #[case(1, false)]
+        #[case(1, true)]
+        #[case(2, false)]
+        #[case(2, true)]
+        fn channel_contexts_restore_and_release_after_handler(
+            #[case] root: usize,
+            #[case] unwind: bool,
+        ) {
+            clear().unwrap();
+            let owner = thread::current().id();
+            let roots = [rooted_context(), rooted_context()];
+            let accounting = roots[0].chain().accounting.clone();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let message = if root < roots.len() {
+                roots[root].with_chain(|| DispatchMessage::new(17_u32, owner))
+            } else {
+                DispatchMessage::from(17_u32)
+            };
+
+            tx.send(message).unwrap();
+
+            roots[1].with_chain(|| {
+                let mut received = None;
+                let mut current = None;
+                let panic_message = "injected handler panic";
+                let message = rx.try_recv().unwrap();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    message.dispatch(|value| {
+                        received = Some(value);
+                        current = DISPATCH.with_borrow(|state| state.current.clone());
+
+                        if unwind {
+                            std::panic::panic_any(panic_message);
+                        }
+                    });
+                }));
+
+                assert_eq!(received, Some(17));
+
+                if root < roots.len() {
+                    assert!(Rc::ptr_eq(current.as_ref().unwrap(), roots[root].chain()));
+                } else {
+                    assert!(current.is_none());
+                }
+
+                if unwind {
+                    let e = result.unwrap_err();
+                    assert_eq!(e.downcast_ref::<&str>(), Some(&panic_message));
+                } else {
+                    result.unwrap();
+                }
+
+                assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
+                    state.current.as_ref().unwrap(),
+                    roots[1].chain()
+                )));
+                assert_eq!(accounting.contexts.get(), 2);
+            });
+
+            drop(roots);
+
+            assert_eq!(accounting.bytes.get(), 0);
+            clear().unwrap();
         }
     }
 }

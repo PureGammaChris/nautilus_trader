@@ -13,6 +13,17 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-mod manager;
+mod account;
+#[path = "../common/dispatch.rs"]
+mod dispatch_fixtures;
+mod execution;
+mod external_account;
+#[path = "../common/external_msgbus.rs"]
+mod external_msgbus_fixtures;
 mod node;
+#[path = "../common/startup.rs"]
+mod startup;
 mod stress;
+
+#[cfg(feature = "streaming")]
+mod streaming;

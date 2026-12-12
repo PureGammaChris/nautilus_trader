@@ -25,20 +25,24 @@ use std::{
 
 use derive_builder::Builder;
 use indexmap::IndexMap;
-use jiff::{SignedDuration, Timestamp, civil::Date, tz::Offset};
+use jiff::{
+    SignedDuration, Span, Timestamp,
+    civil::Date,
+    tz::{Offset, TimeZone},
+};
 use nautilus_core::{
     DurationNanos, UnixNanos,
     correctness::{FAILED, check_predicate_true},
-    datetime::{add_n_months, subtract_n_months},
     serialization::Serializable,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::HasTsInit;
+use super::{ARROW_TIMESTAMP_NANOSECOND, HasTsInit};
 use crate::{
+    deserialization::StringInput,
     enums::{AggregationSource, BarAggregation, PriceType},
     identifiers::InstrumentId,
-    types::{Price, Quantity, fixed::FIXED_SIZE_BINARY},
+    types::{Price, Quantity, fixed::FIXED_DECIMAL},
 };
 
 pub const BAR_SPEC_1_SECOND_LAST: BarSpecification = BarSpecification {
@@ -171,7 +175,6 @@ pub const BAR_SPEC_12_MONTH_LAST: BarSpecification = BarSpecification {
 pub fn get_bar_interval(bar_type: &BarType) -> SignedDuration {
     let spec = bar_type.spec();
     let step = step_to_i64(spec.step);
-
     match spec.aggregation {
         BarAggregation::Millisecond => SignedDuration::from_millis(step),
         BarAggregation::Second => SignedDuration::from_secs(step),
@@ -193,7 +196,7 @@ pub fn get_bar_interval(bar_type: &BarType) -> SignedDuration {
     }
 }
 
-/// Returns the bar interval as [`DurationNanos`].
+/// Returns the bar interval as `UnixNanos`.
 ///
 /// # Panics
 ///
@@ -216,113 +219,166 @@ pub fn get_time_bar_start(
     bar_type: &BarType,
     time_bars_origin: Option<SignedDuration>,
 ) -> Timestamp {
+    get_time_bar_bounds(now, bar_type, time_bars_origin, &TimeZone::UTC, None).1
+}
+
+/// Returns the previous, current, and next time bar boundaries in UTC.
+///
+/// Days and longer periods follow local calendar boundaries in `time_zone`. The origin offset
+/// shifts the nominal civil boundary before resolving DST gaps and folds. Shorter periods retain
+/// UTC alignment. Gaps shift forward; folds use the first occurrence.
+/// `calendar_origin` keeps the recurrence grid anchored to a timer's starting local date;
+/// `None` uses the current local date.
+///
+/// # Panics
+///
+/// Panics if the aggregation is unsupported or calendar arithmetic exceeds the supported range.
+#[must_use]
+pub fn get_time_bar_bounds(
+    now: Timestamp,
+    bar_type: &BarType,
+    time_bars_origin: Option<SignedDuration>,
+    time_zone: &TimeZone,
+    calendar_origin: Option<Date>,
+) -> (Timestamp, Timestamp, Timestamp) {
     let spec = bar_type.spec();
     let step = step_to_i64(spec.step);
-    let origin_offset = time_bars_origin.unwrap_or(SignedDuration::ZERO);
+    let origin = time_bars_origin.unwrap_or(SignedDuration::ZERO);
+    let local_date = time_zone.to_datetime(now).date();
+    let reference_date = calendar_origin.unwrap_or(local_date);
+
+    let start = |date: Date| {
+        let civil = date
+            .at(0, 0, 0, 0)
+            .checked_add(origin)
+            .expect("valid bar origin");
+        time_zone
+            .to_timestamp(civil)
+            .expect("valid time bar boundary")
+    };
 
     match spec.aggregation {
-        BarAggregation::Millisecond => {
-            find_closest_smaller_time(now, origin_offset, SignedDuration::from_millis(step))
-        }
-        BarAggregation::Second => {
-            find_closest_smaller_time(now, origin_offset, SignedDuration::from_secs(step))
-        }
-        BarAggregation::Minute => {
-            find_closest_smaller_time(now, origin_offset, SignedDuration::from_mins(step))
-        }
-        BarAggregation::Hour => {
-            find_closest_smaller_time(now, origin_offset, SignedDuration::from_hours(step))
-        }
-        BarAggregation::Day => find_closest_smaller_time(now, origin_offset, duration_days(step)),
-        BarAggregation::Week => {
-            let now_civil = Offset::UTC.to_datetime(now);
-            let days_from_monday = i64::from(now_civil.weekday().to_monday_zero_offset());
-            let week_start_date = now_civil
-                .date()
-                .checked_sub(jiff::Span::new().days(days_from_monday))
-                .expect("valid week start");
-            let mut start_time = Offset::UTC
-                .to_timestamp(week_start_date.at(0, 0, 0, 0))
-                .expect("valid UTC week start");
-            start_time += origin_offset;
-
-            if now < start_time {
-                start_time -=
-                    duration_days(step.checked_mul(7).expect("`step` overflows i64 days"));
-            }
-
-            start_time
-        }
-        BarAggregation::Month => {
-            // Set to the first day of the year
-            let now_civil = Offset::UTC.to_datetime(now);
-            let mut start_time = Offset::UTC
-                .to_timestamp(
-                    Date::new(now_civil.year(), 1, 1)
-                        .expect("valid year start date")
-                        .at(0, 0, 0, 0),
+        BarAggregation::Day | BarAggregation::Week => {
+            let (span, days_per_period) = if spec.aggregation == BarAggregation::Day {
+                (Span::new().try_days(step).expect("valid day step"), step)
+            } else {
+                (
+                    Span::new().try_weeks(step).expect("valid week step"),
+                    step * 7,
                 )
-                .expect("valid UTC year start");
-            start_time += origin_offset;
-
-            if now < start_time {
-                start_time =
-                    subtract_n_months(start_time, 12).expect("Failed to subtract 12 months");
-            }
-
-            let months_step =
-                u32::try_from(step).expect("`step` exceeds u32 range for month arithmetic");
-
-            while start_time <= now {
-                start_time =
-                    add_n_months(start_time, months_step).expect("Failed to add months in loop");
-            }
-
-            start_time =
-                subtract_n_months(start_time, months_step).expect("Failed to subtract months_step");
-            start_time
-        }
-        BarAggregation::Year => {
-            let step_i32 =
-                i32::try_from(step).expect("`step` exceeds i32 range for year arithmetic");
-
-            // Reconstruct from Jan 1 + origin each time to avoid leap-day drift
-            let year_start = |year: i32| {
-                let year = i16::try_from(year).expect("year exceeds Jiff supported range");
-                Offset::UTC
-                    .to_timestamp(
-                        Date::new(year, 1, 1)
-                            .expect("valid year start date")
-                            .at(0, 0, 0, 0),
-                    )
-                    .expect("valid UTC year start")
-                    + origin_offset
             };
 
-            let mut year = i32::from(Offset::UTC.to_datetime(now).year());
-            if year_start(year) > now {
-                year = year
-                    .checked_sub(step_i32)
-                    .expect("year arithmetic underflow");
-            }
+            let date = if spec.aggregation == BarAggregation::Week {
+                reference_date
+                    .checked_sub(
+                        Span::new()
+                            .days(i64::from(reference_date.weekday().to_monday_zero_offset())),
+                    )
+                    .expect("valid week start")
+            } else {
+                reference_date
+            };
 
-            loop {
-                let next_year = year
-                    .checked_add(step_i32)
-                    .expect("year arithmetic overflow");
-
-                if year_start(next_year) > now {
-                    break;
-                }
-                year = next_year;
-            }
-
-            year_start(year)
+            let days = date
+                .until(local_date)
+                .expect("valid date difference")
+                .get_days();
+            let index = i64::from(days).div_euclid(days_per_period);
+            find_calendar_bounds(now, index, 1, |index| {
+                start(
+                    date.checked_add(span.checked_mul(index).expect("valid day offset"))
+                        .expect("valid bar date"),
+                )
+            })
         }
-        _ => panic!(
-            "Aggregation type {} not supported for time bars",
-            spec.aggregation
-        ),
+        BarAggregation::Month => {
+            let step = i64::from(
+                u32::try_from(step).expect("`step` exceeds u32 range for month arithmetic"),
+            );
+            let origin_year = reference_date.year();
+            let base = Date::new(origin_year, 1, 1)
+                .expect("valid year start")
+                .at(0, 0, 0, 0)
+                .checked_add(origin)
+                .expect("valid month origin");
+
+            let boundary = |months: i64| {
+                let civil = base
+                    .checked_add(Span::new().try_months(months).expect("valid month step"))
+                    .expect("valid month boundary");
+                time_zone.to_timestamp(civil).expect("valid month boundary")
+            };
+
+            let index = (i64::from(local_date.year()) - i64::from(origin_year)) * 12;
+            find_calendar_bounds(now, index, step, boundary)
+        }
+        BarAggregation::Year => {
+            let step = i32::try_from(step).expect("`step` exceeds i32 range for year arithmetic");
+
+            let boundary = |year: i64| {
+                start(
+                    Date::new(
+                        i16::try_from(year).expect("year exceeds Jiff supported range"),
+                        1,
+                        1,
+                    )
+                    .expect("valid year start date"),
+                )
+            };
+
+            let step = i64::from(step);
+            let origin_year = i64::from(reference_date.year());
+            let years = i64::from(local_date.year()) - origin_year;
+            let index = origin_year + years.div_euclid(step) * step;
+            find_calendar_bounds(now, index, step, boundary)
+        }
+        _ => {
+            let origin_offset = origin;
+
+            let start = match spec.aggregation {
+                BarAggregation::Millisecond => {
+                    find_closest_smaller_time(now, origin_offset, SignedDuration::from_millis(step))
+                }
+                BarAggregation::Second => {
+                    find_closest_smaller_time(now, origin_offset, SignedDuration::from_secs(step))
+                }
+                BarAggregation::Minute => {
+                    find_closest_smaller_time(now, origin_offset, SignedDuration::from_mins(step))
+                }
+                BarAggregation::Hour => {
+                    find_closest_smaller_time(now, origin_offset, SignedDuration::from_hours(step))
+                }
+                _ => panic!(
+                    "Aggregation type {} not supported for time bars",
+                    spec.aggregation
+                ),
+            };
+
+            let interval = get_bar_interval(bar_type);
+            (start - interval, start, start + interval)
+        }
+    }
+}
+
+fn find_calendar_bounds(
+    now: Timestamp,
+    mut index: i64,
+    step: i64,
+    boundary: impl Fn(i64) -> Timestamp,
+) -> (Timestamp, Timestamp, Timestamp) {
+    while boundary(index) > now {
+        index = index.checked_sub(step).expect("calendar index underflow");
+    }
+
+    loop {
+        let next = index.checked_add(step).expect("calendar index overflow");
+        let close = boundary(next);
+        if close > now {
+            let previous = index.checked_sub(step).expect("calendar index underflow");
+            return (boundary(previous), boundary(index), close);
+        }
+
+        index = next;
     }
 }
 
@@ -367,7 +423,6 @@ fn try_duration_days(days: i64) -> anyhow::Result<SignedDuration> {
 fn try_time_interval(step: usize, aggregation: BarAggregation) -> anyhow::Result<SignedDuration> {
     let step_i64 = i64::try_from(step)
         .map_err(|_| invalid_interval_step(step, aggregation, "step exceeds i64 range"))?;
-
     let duration = match aggregation {
         BarAggregation::Millisecond => SignedDuration::from_millis(step_i64),
         BarAggregation::Second => SignedDuration::from_secs(step_i64),
@@ -421,7 +476,7 @@ fn step_to_i64(step: NonZeroUsize) -> i64 {
 /// method/rule and price type.
 #[repr(C)]
 #[derive(
-    Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize, Builder,
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Builder,
 )]
 #[builder(build_fn(validate = "Self::validate"))]
 #[serde(try_from = "BarSpecificationFields")]
@@ -487,7 +542,7 @@ impl BarSpecification {
         price_type: PriceType,
     ) -> anyhow::Result<Self> {
         let step = NonZeroUsize::new(step)
-            .ok_or(anyhow::anyhow!("Invalid step: {step} (must be non-zero)"))?;
+            .ok_or_else(|| anyhow::anyhow!("Invalid step: {step} (must be non-zero)"))?;
         Self::validate_step(step.get(), aggregation)?;
 
         Ok(Self {
@@ -566,7 +621,6 @@ impl BarSpecification {
     #[must_use]
     pub fn timedelta(&self) -> SignedDuration {
         let step = step_to_i64(self.step);
-
         match self.aggregation {
             BarAggregation::Millisecond => SignedDuration::from_millis(step),
             BarAggregation::Second => SignedDuration::from_secs(step),
@@ -864,7 +918,7 @@ impl BarType {
     }
 }
 
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 #[error("Error parsing `BarType` from '{input}', invalid token: '{token}' at position {position}")]
 pub struct BarTypeParseError {
     input: String,
@@ -875,27 +929,26 @@ pub struct BarTypeParseError {
 impl FromStr for BarType {
     type Err = BarTypeParseError;
 
-    #[expect(clippy::needless_collect)] // Collect needed for .rev() and indexing
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let parts: Vec<&str> = s.split('@').collect();
-        if parts.len() > 2 {
+        let mut parts = s.split('@');
+        let standard = parts.next().expect("split always yields a first field");
+        let composite_str = parts.next();
+        if let Some(extra) = parts.next() {
             return Err(BarTypeParseError {
                 input: s.to_string(),
-                token: parts[2].to_string(),
+                token: extra.to_string(),
                 position: 5,
             });
         }
-        let standard = parts[0];
-        let composite_str = parts.get(1);
 
-        let pieces: Vec<&str> = standard.rsplitn(5, '-').collect();
-        let rev_pieces: Vec<&str> = pieces.into_iter().rev().collect();
-        if rev_pieces.len() != 5 {
-            return Err(BarTypeParseError {
+        let mut pieces = standard.rsplitn(5, '-');
+        let mut rev_pieces = [""; 5];
+        for piece in rev_pieces.iter_mut().rev() {
+            *piece = pieces.next().ok_or_else(|| BarTypeParseError {
                 input: s.to_string(),
                 token: String::new(),
                 position: 0,
-            });
+            })?;
         }
 
         let instrument_id =
@@ -910,23 +963,27 @@ impl FromStr for BarType {
             token: rev_pieces[1].to_string(),
             position: 1,
         })?;
+
         let aggregation =
             BarAggregation::from_str(rev_pieces[2]).map_err(|_| BarTypeParseError {
                 input: s.to_string(),
                 token: rev_pieces[2].to_string(),
                 position: 2,
             })?;
+
         let price_type = PriceType::from_str(rev_pieces[3]).map_err(|_| BarTypeParseError {
             input: s.to_string(),
             token: rev_pieces[3].to_string(),
             position: 3,
         })?;
+
         let aggregation_source =
             AggregationSource::from_str(rev_pieces[4]).map_err(|_| BarTypeParseError {
                 input: s.to_string(),
                 token: rev_pieces[4].to_string(),
                 position: 4,
             })?;
+
         let spec = BarSpecification::new_checked(step, aggregation, price_type).map_err(|_| {
             BarTypeParseError {
                 input: s.to_string(),
@@ -936,14 +993,14 @@ impl FromStr for BarType {
         })?;
 
         if let Some(composite_str) = composite_str {
-            let composite_pieces: Vec<&str> = composite_str.rsplitn(3, '-').collect();
-            let rev_composite_pieces: Vec<&str> = composite_pieces.into_iter().rev().collect();
-            if rev_composite_pieces.len() != 3 {
-                return Err(BarTypeParseError {
+            let mut composite_pieces = composite_str.rsplitn(3, '-');
+            let mut rev_composite_pieces = [""; 3];
+            for piece in rev_composite_pieces.iter_mut().rev() {
+                *piece = composite_pieces.next().ok_or_else(|| BarTypeParseError {
                     input: s.to_string(),
                     token: String::new(),
                     position: 5,
-                });
+                })?;
             }
 
             let composite_step =
@@ -954,6 +1011,7 @@ impl FromStr for BarType {
                         token: rev_composite_pieces[0].to_string(),
                         position: 5,
                     })?;
+
             let composite_aggregation =
                 BarAggregation::from_str(rev_composite_pieces[1]).map_err(|_| {
                     BarTypeParseError {
@@ -962,12 +1020,14 @@ impl FromStr for BarType {
                         position: 6,
                     }
                 })?;
+
             let composite_aggregation_source = AggregationSource::from_str(rev_composite_pieces[2])
                 .map_err(|_| BarTypeParseError {
                     input: s.to_string(),
                     token: rev_composite_pieces[2].to_string(),
                     position: 7,
                 })?;
+
             BarSpecification::new_checked(composite_step, composite_aggregation, price_type)
                 .map_err(|_| BarTypeParseError {
                     input: s.to_string(),
@@ -1047,14 +1107,14 @@ impl<'de> Deserialize<'de> for BarType {
     where
         D: Deserializer<'de>,
     {
-        let s: std::borrow::Cow<'de, str> = Deserialize::deserialize(deserializer)?;
+        let StringInput(s) = Deserialize::deserialize(deserializer)?;
         Self::from_str(s.as_ref()).map_err(serde::de::Error::custom)
     }
 }
 
 /// Represents an aggregated bar.
 #[repr(C)]
-#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", try_from = "BarFields")]
 #[cfg_attr(
     feature = "python",
@@ -1169,7 +1229,7 @@ impl Bar {
     ///
     /// # Panics
     ///
-    /// This function panics if:
+    /// Panics if:
     /// - `high` is not >= `open`.
     /// - `high` is not >= `low`.
     /// - `high` is not >= `close`.
@@ -1216,13 +1276,19 @@ impl Bar {
     #[must_use]
     pub fn get_fields() -> IndexMap<String, String> {
         let mut metadata = IndexMap::new();
-        metadata.insert("open".to_string(), FIXED_SIZE_BINARY.to_string());
-        metadata.insert("high".to_string(), FIXED_SIZE_BINARY.to_string());
-        metadata.insert("low".to_string(), FIXED_SIZE_BINARY.to_string());
-        metadata.insert("close".to_string(), FIXED_SIZE_BINARY.to_string());
-        metadata.insert("volume".to_string(), FIXED_SIZE_BINARY.to_string());
-        metadata.insert("ts_event".to_string(), "UInt64".to_string());
-        metadata.insert("ts_init".to_string(), "UInt64".to_string());
+        metadata.insert("open".to_string(), FIXED_DECIMAL.to_string());
+        metadata.insert("high".to_string(), FIXED_DECIMAL.to_string());
+        metadata.insert("low".to_string(), FIXED_DECIMAL.to_string());
+        metadata.insert("close".to_string(), FIXED_DECIMAL.to_string());
+        metadata.insert("volume".to_string(), FIXED_DECIMAL.to_string());
+        metadata.insert(
+            "ts_event".to_string(),
+            ARROW_TIMESTAMP_NANOSECOND.to_string(),
+        );
+        metadata.insert(
+            "ts_init".to_string(),
+            ARROW_TIMESTAMP_NANOSECOND.to_string(),
+        );
         metadata
     }
 }
@@ -1257,6 +1323,98 @@ mod tests {
 
     fn timestamp(value: &str) -> Timestamp {
         value.parse().unwrap()
+    }
+
+    #[rstest]
+    #[case::spring_gap(
+        BarAggregation::Day,
+        "America/New_York",
+        "2026-03-08T12:00:00Z",
+        9_000,
+        "2026-03-07T07:30:00Z",
+        "2026-03-08T07:30:00Z",
+        "2026-03-09T06:30:00Z"
+    )]
+    #[case::fall_fold(
+        BarAggregation::Day,
+        "America/New_York",
+        "2026-11-01T12:00:00Z",
+        5_400,
+        "2026-10-31T05:30:00Z",
+        "2026-11-01T05:30:00Z",
+        "2026-11-02T06:30:00Z"
+    )]
+    #[case::clamped_month(
+        BarAggregation::Month,
+        "America/New_York",
+        "2026-03-01T12:00:00Z",
+        2_592_000,
+        "2026-01-31T05:00:00Z",
+        "2026-02-28T05:00:00Z",
+        "2026-03-31T04:00:00Z"
+    )]
+    #[case::leap_origin(
+        BarAggregation::Year,
+        "America/New_York",
+        "2024-07-01T12:00:00Z",
+        5_097_600,
+        "2023-03-01T05:00:00Z",
+        "2024-02-29T05:00:00Z",
+        "2025-03-01T05:00:00Z"
+    )]
+    #[case::week(
+        BarAggregation::Week,
+        "America/New_York",
+        "2026-11-01T12:00:00Z",
+        0,
+        "2026-10-19T04:00:00Z",
+        "2026-10-26T04:00:00Z",
+        "2026-11-02T05:00:00Z"
+    )]
+    #[case::month(
+        BarAggregation::Month,
+        "America/New_York",
+        "2026-11-15T12:00:00Z",
+        0,
+        "2026-10-01T04:00:00Z",
+        "2026-11-01T04:00:00Z",
+        "2026-12-01T05:00:00Z"
+    )]
+    #[case::year(
+        BarAggregation::Year,
+        "Australia/Sydney",
+        "2026-06-01T12:00:00Z",
+        0,
+        "2024-12-31T13:00:00Z",
+        "2025-12-31T13:00:00Z",
+        "2026-12-31T13:00:00Z"
+    )]
+    fn test_time_bar_bounds_preserve_local_calendar_origin(
+        #[case] aggregation: BarAggregation,
+        #[case] zone: &str,
+        #[case] now: &str,
+        #[case] origin_secs: i64,
+        #[case] previous: &str,
+        #[case] open: &str,
+        #[case] close: &str,
+    ) {
+        let bar_type = BarType::from(&format!("AAPL.XNAS-1-{aggregation}-LAST-INTERNAL"));
+        let zone = nautilus_core::datetime::get_timezone(zone).unwrap();
+        let bounds = get_time_bar_bounds(
+            now.parse().unwrap(),
+            &bar_type,
+            Some(SignedDuration::from_secs(origin_secs)),
+            &zone,
+            None,
+        );
+        assert_eq!(
+            bounds,
+            (
+                previous.parse::<Timestamp>().unwrap(),
+                open.parse::<Timestamp>().unwrap(),
+                close.parse::<Timestamp>().unwrap()
+            )
+        );
     }
 
     #[rstest]
@@ -1539,24 +1697,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case(BarAggregation::Millisecond, 1, DurationNanos::from_millis(1))]
-    #[case(BarAggregation::Millisecond, 10, DurationNanos::from_millis(10))]
-    #[case(BarAggregation::Second, 1, DurationNanos::from_secs(1))]
-    #[case(BarAggregation::Second, 10, DurationNanos::from_secs(10))]
-    #[case(BarAggregation::Minute, 1, DurationNanos::from_mins(1))]
-    #[case(BarAggregation::Minute, 30, DurationNanos::from_mins(30))]
-    #[case(BarAggregation::Hour, 1, DurationNanos::from_hours(1))]
-    #[case(BarAggregation::Hour, 4, DurationNanos::from_hours(4))]
-    #[case(BarAggregation::Day, 1, DurationNanos::from_days(1))]
-    #[case(BarAggregation::Day, 2, DurationNanos::from_hours(48))]
-    #[case(BarAggregation::Week, 1, DurationNanos::from_hours(168))]
-    #[case(BarAggregation::Week, 2, DurationNanos::from_hours(336))]
-    #[case(BarAggregation::Month, 1, DurationNanos::from_hours(720))]
-    #[case(BarAggregation::Month, 3, DurationNanos::from_hours(2_160))]
-    #[case(BarAggregation::Year, 1, DurationNanos::from_hours(8_760))]
-    #[case(BarAggregation::Year, 2, DurationNanos::from_hours(17_520))]
+    #[case(BarAggregation::Millisecond, 1, DurationNanos::new(1_000_000))]
+    #[case(BarAggregation::Millisecond, 10, DurationNanos::new(10_000_000))]
+    #[case(BarAggregation::Second, 1, DurationNanos::new(1_000_000_000))]
+    #[case(BarAggregation::Second, 10, DurationNanos::new(10_000_000_000))]
+    #[case(BarAggregation::Minute, 1, DurationNanos::new(60_000_000_000))]
+    #[case(BarAggregation::Minute, 30, DurationNanos::new(1_800_000_000_000))]
+    #[case(BarAggregation::Hour, 1, DurationNanos::new(3_600_000_000_000))]
+    #[case(BarAggregation::Hour, 4, DurationNanos::new(14_400_000_000_000))]
+    #[case(BarAggregation::Day, 1, DurationNanos::new(86_400_000_000_000))]
+    #[case(BarAggregation::Day, 2, DurationNanos::new(172_800_000_000_000))]
+    #[case(BarAggregation::Week, 1, DurationNanos::new(604_800_000_000_000))]
+    #[case(BarAggregation::Week, 2, DurationNanos::new(1_209_600_000_000_000))]
+    #[case(BarAggregation::Month, 1, DurationNanos::new(2_592_000_000_000_000))]
+    #[case(BarAggregation::Month, 3, DurationNanos::new(7_776_000_000_000_000))]
+    #[case(BarAggregation::Year, 1, DurationNanos::new(31_536_000_000_000_000))]
+    #[case(BarAggregation::Year, 2, DurationNanos::new(63_072_000_000_000_000))]
     #[should_panic(expected = "Aggregation not time based")]
-    #[case(BarAggregation::Tick, 1, DurationNanos::ZERO)]
+    #[case(BarAggregation::Tick, 1, DurationNanos::new(0))]
     fn test_get_bar_interval_ns(
         #[case] aggregation: BarAggregation,
         #[case] step: usize,
@@ -1579,6 +1737,7 @@ mod tests {
             aggregation,
             price_type: PriceType::Last,
         };
+
         BarType::new(
             InstrumentId::from("BTCUSDT-PERP.BINANCE"),
             spec,
@@ -1979,26 +2138,32 @@ mod tests {
             symbol: Symbol::new("AUD/USD"),
             venue: Venue::new("SIM"),
         };
+
         let instrument_id2 = InstrumentId {
             symbol: Symbol::new("GBP/USD"),
             venue: Venue::new("SIM"),
         };
+
         let bar_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Bid);
+
         let bar_type1 = BarType::Standard {
             instrument_id: instrument_id1,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar_type2 = BarType::Standard {
             instrument_id: instrument_id1,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar_type3 = BarType::Standard {
             instrument_id: instrument_id2,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         assert_eq!(bar_type1, bar_type1);
         assert_eq!(bar_type1, bar_type2);
         assert_ne!(bar_type1, bar_type3);
@@ -2035,23 +2200,28 @@ mod tests {
             symbol: Symbol::new("GBP/USD"),
             venue: Venue::new("SIM"),
         };
+
         let bar_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Bid);
         let bar_spec2 = BarSpecification::new(2, BarAggregation::Minute, PriceType::Bid);
+
         let bar_type1 = BarType::Standard {
             instrument_id: instrument_id1,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar_type2 = BarType::Standard {
             instrument_id: instrument_id1,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar_type3 = BarType::Standard {
             instrument_id: instrument_id2,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar_type4 = BarType::Composite {
             instrument_id: instrument_id2,
             spec: bar_spec2,
@@ -2130,12 +2300,15 @@ mod tests {
             symbol: Symbol::new("AUDUSD"),
             venue: Venue::new("SIM"),
         };
+
         let bar_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Bid);
+
         let bar_type = BarType::Standard {
             instrument_id,
             spec: bar_spec,
             aggregation_source: AggregationSource::External,
         };
+
         let bar1 = Bar {
             bar_type,
             open: Price::from("1.00001"),
@@ -2157,6 +2330,7 @@ mod tests {
             ts_event: UnixNanos::default(),
             ts_init: UnixNanos::from(1),
         };
+
         assert_eq!(bar1, bar1);
         assert_ne!(bar1, bar2);
     }
@@ -2291,25 +2465,25 @@ mod property_tests {
         prop_oneof![
             (
                 Just(BarAggregation::Millisecond),
-                prop::sample::select(vec![1usize, 2, 5, 10, 25, 50, 100, 250, 500]),
+                prop::sample::select(vec![1_usize, 2, 5, 10, 25, 50, 100, 250, 500]),
             ),
             (
                 Just(BarAggregation::Second),
-                prop::sample::select(vec![1usize, 2, 3, 5, 10, 15, 30]),
+                prop::sample::select(vec![1_usize, 2, 3, 5, 10, 15, 30]),
             ),
             (
                 Just(BarAggregation::Minute),
-                prop::sample::select(vec![1usize, 2, 5, 15, 30]),
+                prop::sample::select(vec![1_usize, 2, 5, 15, 30]),
             ),
             (
                 Just(BarAggregation::Hour),
-                prop::sample::select(vec![1usize, 2, 4, 12]),
+                prop::sample::select(vec![1_usize, 2, 4, 12]),
             ),
             (
                 Just(BarAggregation::Day),
-                prop::sample::select(vec![1usize, 2, 3]),
+                prop::sample::select(vec![1_usize, 2, 3]),
             ),
-            (Just(BarAggregation::Week), Just(1usize)),
+            (Just(BarAggregation::Week), Just(1_usize)),
         ]
     }
 
@@ -2320,11 +2494,11 @@ mod property_tests {
             // 30-day proxy interval, which is unsound for calendar months
             (
                 Just(BarAggregation::Month),
-                prop::sample::select(vec![1usize, 2, 3, 4, 6, 12]),
+                prop::sample::select(vec![1_usize, 2, 3, 4, 6, 12]),
             ),
-            (Just(BarAggregation::Tick), 1usize..=10_000),
-            (Just(BarAggregation::Volume), 1usize..=10_000),
-            (Just(BarAggregation::Value), 1usize..=10_000),
+            (Just(BarAggregation::Tick), 1_usize..=10_000),
+            (Just(BarAggregation::Volume), 1_usize..=10_000),
+            (Just(BarAggregation::Value), 1_usize..=10_000),
         ]
     }
 
@@ -2379,8 +2553,8 @@ mod property_tests {
         #[rstest]
         fn prop_get_time_bar_start_alignment(
             (aggregation, step) in time_spec_strategy(),
-            epoch_secs in 946_684_800i64..2_524_608_000i64,
-            subsec_nanos in 0u32..1_000_000_000u32,
+            epoch_secs in 946_684_800_i64..2_524_608_000_i64,
+            subsec_nanos in 0_u32..1_000_000_000_u32,
         ) {
             let instrument_id = InstrumentId::from("AAPL.XNAS");
             let spec = BarSpecification::new(step, aggregation, PriceType::Last);

@@ -24,7 +24,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use indexmap::IndexMap;
+use indexmap::{Equivalent, IndexMap, IndexSet};
 use smallvec::SmallVec;
 use ustr::Ustr;
 
@@ -110,6 +110,12 @@ impl<T: 'static> Hash for TypedSubscription<T> {
     }
 }
 
+impl<T: 'static> Equivalent<TypedSubscription<T>> for (MStr<Pattern>, Ustr) {
+    fn equivalent(&self, other: &TypedSubscription<T>) -> bool {
+        self.0 == other.pattern && self.1 == other.handler_id
+    }
+}
+
 /// Routes messages of type `T` to subscribed handlers based on topic patterns.
 ///
 /// Supports wildcard patterns (`*` and `?`) and priority-based ordering.
@@ -117,7 +123,7 @@ impl<T: 'static> Hash for TypedSubscription<T> {
 #[derive(Debug)]
 pub struct TopicRouter<T: 'static> {
     /// All active subscriptions.
-    pub(crate) subscriptions: Vec<TypedSubscription<T>>,
+    pub(crate) subscriptions: IndexSet<TypedSubscription<T>>,
     /// Cache mapping topics to matching subscription indices (inline for ≤64 handlers).
     topic_cache: IndexMap<MStr<Topic>, SmallVec<[usize; 64]>>,
 }
@@ -133,7 +139,7 @@ impl<T: 'static> TopicRouter<T> {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            subscriptions: Vec::new(),
+            subscriptions: IndexSet::new(),
             topic_cache: IndexMap::new(),
         }
     }
@@ -153,8 +159,8 @@ impl<T: 'static> TopicRouter<T> {
     /// Returns all active subscription patterns.
     #[must_use]
     pub fn patterns(&self) -> Vec<&str> {
-        self.subscriptions
-            .iter()
+        self.ordered_subscriptions()
+            .into_iter()
             .map(|s| s.pattern.as_str())
             .collect()
     }
@@ -162,8 +168,8 @@ impl<T: 'static> TopicRouter<T> {
     /// Returns all subscription handler IDs.
     #[must_use]
     pub fn handler_ids(&self) -> Vec<&str> {
-        self.subscriptions
-            .iter()
+        self.ordered_subscriptions()
+            .into_iter()
             .map(|s| s.handler_id.as_str())
             .collect()
     }
@@ -179,19 +185,14 @@ impl<T: 'static> TopicRouter<T> {
 
         // Re-subscribing the same handler is expected (e.g. book deltas + snapshots
         // share one BookUpdater), so dedup at debug rather than warn.
-        if self.subscriptions.iter().any(|s| s == &sub) {
+        if self.subscriptions.contains(&sub) {
             log::debug!("{sub:?} already exists; skipping duplicate subscription");
             return;
         }
 
         log::debug!("Subscribing {sub:?}");
 
-        self.subscriptions.push(sub);
-
-        // Re-sort by priority descending, pattern ascending, then handler ID ascending.
-        // Clear the index cache since sorting can rearrange all indices.
-        self.subscriptions
-            .sort_by(TypedSubscription::delivery_order);
+        self.subscriptions.insert(sub);
         self.topic_cache.clear();
     }
 
@@ -203,15 +204,8 @@ impl<T: 'static> TopicRouter<T> {
         );
 
         let handler_id = handler.id();
-
-        if let Some(idx) = self
-            .subscriptions
-            .iter()
-            .position(|s| s.pattern == pattern && s.handler_id == handler_id)
-        {
-            self.subscriptions.remove(idx);
-
-            // Must clear entire cache since remove() shifts indices
+        if self.subscriptions.swap_remove(&(pattern, handler_id)) {
+            // Must clear entire cache since swap_remove() can move an index
             self.topic_cache.clear();
 
             log::debug!("Handler for pattern '{pattern}' was removed");
@@ -222,14 +216,8 @@ impl<T: 'static> TopicRouter<T> {
 
     /// Removes a specific handler from a pattern by handler ID.
     pub fn remove_handler(&mut self, pattern: MStr<Pattern>, handler_id: Ustr) {
-        if let Some(idx) = self
-            .subscriptions
-            .iter()
-            .position(|s| s.pattern == pattern && s.handler_id == handler_id)
-        {
-            self.subscriptions.remove(idx);
-
-            // Must clear entire cache since remove() shifts indices
+        if self.subscriptions.swap_remove(&(pattern, handler_id)) {
+            // Must clear entire cache since swap_remove() can move an index
             self.topic_cache.clear();
             log::debug!("Handler {handler_id} for pattern '{pattern}' was removed");
         }
@@ -239,9 +227,7 @@ impl<T: 'static> TopicRouter<T> {
     #[must_use]
     pub fn is_subscribed(&self, pattern: MStr<Pattern>, handler: &TypedHandler<T>) -> bool {
         let handler_id = handler.id();
-        self.subscriptions
-            .iter()
-            .any(|s| s.pattern == pattern && s.handler_id == handler_id)
+        self.subscriptions.contains(&(pattern, handler_id))
     }
 
     /// Returns whether there are subscribers for the topic.
@@ -275,18 +261,8 @@ impl<T: 'static> TopicRouter<T> {
 
     /// Publishes a message to all handlers subscribed to matching patterns.
     pub fn publish(&mut self, topic: MStr<Topic>, message: &T) {
-        // Split borrow to avoid copying indices
-        let Self {
-            subscriptions,
-            topic_cache,
-        } = self;
-
-        let indices = topic_cache
-            .entry(topic)
-            .or_insert_with(|| Self::find_matches(subscriptions, topic));
-
-        for &idx in indices.iter() {
-            subscriptions[idx].handler.handle(message);
+        for handler in self.matching_handlers(topic) {
+            handler.handle(message);
         }
     }
 
@@ -296,33 +272,12 @@ impl<T: 'static> TopicRouter<T> {
     /// Note: Allocates a Vec on each call. For hot paths, prefer the thread-local
     /// buffer pattern used by `publish_*` functions.
     pub fn get_matching_handlers(&mut self, topic: MStr<Topic>) -> Vec<TypedHandler<T>> {
-        let indices: SmallVec<[usize; 64]> = self
-            .get_or_compute_matching_indices(topic)
-            .iter()
-            .copied()
-            .collect();
-        indices
-            .into_iter()
-            .map(|idx| self.subscriptions[idx].handler.clone())
-            .collect()
+        self.matching_handlers(topic).cloned().collect()
     }
 
     /// Gets cached matching indices for a topic, if available.
     fn get_matching_indices(&self, topic: MStr<Topic>) -> Option<&[usize]> {
         self.topic_cache.get(&topic).map(SmallVec::as_slice)
-    }
-
-    /// Gets or computes matching subscription indices for a topic.
-    fn get_or_compute_matching_indices(&mut self, topic: MStr<Topic>) -> &[usize] {
-        let Self {
-            subscriptions,
-            topic_cache,
-        } = self;
-
-        topic_cache
-            .entry(topic)
-            .or_insert_with(|| Self::find_matches(subscriptions, topic))
-            .as_slice()
     }
 
     /// Fills a buffer with handlers matching a topic.
@@ -331,6 +286,14 @@ impl<T: 'static> TopicRouter<T> {
         topic: MStr<Topic>,
         buf: &mut SmallVec<[TypedHandler<T>; 64]>,
     ) {
+        buf.extend(self.matching_handlers(topic).cloned());
+    }
+
+    fn matching_handlers(
+        &mut self,
+        topic: MStr<Topic>,
+    ) -> impl ExactSizeIterator<Item = &TypedHandler<T>> {
+        // Split borrow to avoid copying indices
         let Self {
             subscriptions,
             topic_cache,
@@ -339,22 +302,30 @@ impl<T: 'static> TopicRouter<T> {
         let indices = topic_cache
             .entry(topic)
             .or_insert_with(|| Self::find_matches(subscriptions, topic));
-
-        for &idx in indices.iter() {
-            buf.push(subscriptions[idx].handler.clone());
-        }
+        let subscriptions = subscriptions.as_slice();
+        indices.iter().map(|&idx| &subscriptions[idx].handler)
     }
 
     /// Finds subscription indices matching a topic (without caching).
     fn find_matches(
-        subscriptions: &[TypedSubscription<T>],
+        subscriptions: &IndexSet<TypedSubscription<T>>,
         topic: MStr<Topic>,
     ) -> SmallVec<[usize; 64]> {
-        subscriptions
+        let mut indices: SmallVec<[usize; 64]> = subscriptions
             .iter()
             .enumerate()
             .filter_map(|(idx, sub)| is_matching_backtracking(topic, sub.pattern).then_some(idx))
-            .collect()
+            .collect();
+
+        // Sort only matching subscriptions; registration and removal leave storage unordered
+        indices.sort_by(|&a, &b| subscriptions[a].delivery_order(&subscriptions[b]));
+        indices
+    }
+
+    fn ordered_subscriptions(&self) -> Vec<&TypedSubscription<T>> {
+        let mut subscriptions: Vec<_> = self.subscriptions.iter().collect();
+        subscriptions.sort_by(|a, b| a.delivery_order(b));
+        subscriptions
     }
 
     /// Clears all subscriptions and cache.
@@ -382,11 +353,13 @@ mod tests {
         let handler = TypedHandler::from_with_id("handler-b", |_: &i32| {});
         let base = TypedSubscription::new("pattern-b".into(), handler.clone(), Some(1));
         let different_priority = TypedSubscription::new("pattern-b".into(), handler, Some(2));
+
         let different_pattern = TypedSubscription::new(
             "pattern-a".into(),
             TypedHandler::from_with_id("handler-b", |_: &i32| {}),
             Some(1),
         );
+
         let different_handler = TypedSubscription::new(
             "pattern-b".into(),
             TypedHandler::from_with_id("handler-a", |_: &i32| {}),
@@ -423,7 +396,6 @@ mod tests {
         let mut router = TopicRouter::<String>::new();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |msg: &String| {
             received_clone.borrow_mut().push(msg.clone());
         });
@@ -446,14 +418,17 @@ mod tests {
         let low = TypedHandler::from_with_id("handler-z", move |_: &i32| {
             low_order.borrow_mut().push("low-z");
         });
+
         let exact_b_order = order.clone();
         let exact_b = TypedHandler::from_with_id("handler-b", move |_: &i32| {
             exact_b_order.borrow_mut().push("exact-b");
         });
+
         let exact_a_order = order.clone();
         let exact_a = TypedHandler::from_with_id("handler-a", move |_: &i32| {
             exact_a_order.borrow_mut().push("exact-a");
         });
+
         let wildcard_b_order = order.clone();
         let wildcard_b = TypedHandler::from_with_id("handler-b", move |_: &i32| {
             wildcard_b_order.borrow_mut().push("wildcard-b");
@@ -463,6 +438,11 @@ mod tests {
         router.subscribe("delivery.topic".into(), exact_b, 10);
         router.subscribe("delivery.topic".into(), exact_a, 10);
         router.subscribe("delivery.*".into(), wildcard_b, 10);
+        router.subscribe(
+            "delivery.topic".into(),
+            TypedHandler::from_with_id("handler-b", |_: &i32| panic!("duplicate handler replaced")),
+            100,
+        );
 
         let topic: MStr<Topic> = "delivery.topic".into();
         router.publish(topic, &42);
@@ -471,6 +451,46 @@ mod tests {
             *order.borrow(),
             vec!["wildcard-b", "exact-a", "exact-b", "low-z"]
         );
+
+        router.remove_handler("delivery.*".into(), "handler-z".into());
+        order.borrow_mut().clear();
+        router.publish(topic, &42);
+        assert_eq!(*order.borrow(), vec!["wildcard-b", "exact-a", "exact-b"]);
+    }
+
+    #[rstest]
+    fn test_get_matching_handlers_returns_owned_handlers_in_delivery_order() {
+        let mut router = TopicRouter::<u32>::new();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let exact_received = received.clone();
+        let exact = TypedHandler::from_with_id("exact", move |value: &u32| {
+            exact_received.borrow_mut().push(("exact", *value));
+        });
+
+        let wildcard_received = received.clone();
+        let wildcard = TypedHandler::from_with_id("wildcard", move |value: &u32| {
+            wildcard_received.borrow_mut().push(("wildcard", *value));
+        });
+
+        let unrelated = TypedHandler::from_with_id("unrelated", |_: &u32| unreachable!());
+
+        router.subscribe("data.quotes".into(), exact, 1);
+        router.subscribe("data.other".into(), unrelated, 3);
+        router.subscribe("data.*".into(), wildcard, 2);
+
+        let topic = "data.quotes".into();
+        let handlers = router.get_matching_handlers(topic);
+        router.remove_handler("data.*".into(), "wildcard".into());
+        router.publish(topic, &21);
+
+        for handler in handlers {
+            handler.handle(&42);
+        }
+
+        assert_eq!(
+            *received.borrow(),
+            [("exact", 21), ("wildcard", 42), ("exact", 42)]
+        );
     }
 
     #[rstest]
@@ -478,7 +498,6 @@ mod tests {
         let mut router = TopicRouter::<String>::new();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from_with_id("test-handler", move |msg: &String| {
             received_clone.borrow_mut().push(msg.clone());
         });
@@ -515,7 +534,6 @@ mod tests {
         let mut router = TopicRouter::<String>::new();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |msg: &String| {
             received_clone.borrow_mut().push(msg.clone());
         });
@@ -573,6 +591,7 @@ mod tests {
         let handler2 = TypedHandler::from_with_id("h2", move |_: &i32| {
             *r2.borrow_mut() += 10;
         });
+
         router.subscribe("data.*".into(), handler2, 0);
 
         // Publish again - both handlers should receive
@@ -590,6 +609,7 @@ mod tests {
         let early_handler = TypedHandler::from_with_id("early", move |msg: &String| {
             early_clone.borrow_mut().push(msg.clone());
         });
+
         router.subscribe("data.*.POLYMARKET.*".into(), early_handler, 0);
 
         router.publish(topic, &"ONE".to_string());
@@ -599,6 +619,7 @@ mod tests {
         let late_handler = TypedHandler::from_with_id("late", move |msg: &String| {
             late_clone.borrow_mut().push(msg.clone());
         });
+
         router.subscribe("data.instrument.POLYMARKET.*".into(), late_handler, 0);
 
         router.publish(topic, &"TWO".to_string());
@@ -677,15 +698,10 @@ mod tests {
         let handler2 = TypedHandler::from_with_id("handler-b", |_: &i32| {});
 
         router.subscribe("pattern.one".into(), handler1, 0);
-        router.subscribe("pattern.two".into(), handler2, 0);
+        router.subscribe("pattern.two".into(), handler2, 1);
 
-        let patterns = router.patterns();
-        assert!(patterns.contains(&"pattern.one"));
-        assert!(patterns.contains(&"pattern.two"));
-
-        let ids = router.handler_ids();
-        assert!(ids.contains(&"handler-a"));
-        assert!(ids.contains(&"handler-b"));
+        assert_eq!(router.patterns(), vec!["pattern.two", "pattern.one"]);
+        assert_eq!(router.handler_ids(), vec!["handler-b", "handler-a"]);
     }
 
     #[rstest]
@@ -754,6 +770,7 @@ mod tests {
         let handler_a = TypedHandler::from_with_id("ha", move |_: &i32| {
             *ca.borrow_mut() += 1;
         });
+
         let handler_a_id = Ustr::from("ha");
 
         let cb = count_b.clone();
@@ -792,6 +809,7 @@ mod tests {
         let handler_own = TypedHandler::from_with_id("strategy", move |_: &i32| {
             *co.borrow_mut() += 1;
         });
+
         let own_id = Ustr::from("strategy");
 
         let cother = count_other.clone();

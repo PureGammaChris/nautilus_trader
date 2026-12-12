@@ -25,8 +25,8 @@ use crate::{
     config::{KrakenDataClientConfig, KrakenExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KrakenDataClientConfig {
     /// Configuration for the Kraken data client.
     #[new]
@@ -46,6 +46,8 @@ impl KrakenDataClientConfig {
         ws_idle_timeout_ms = None,
         max_requests_per_second = None,
         transport_backend = None,
+        validate_l2_checksum = None,
+        book_snapshot_timeout_secs = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -64,6 +66,8 @@ impl KrakenDataClientConfig {
         ws_idle_timeout_ms: Option<u64>,
         max_requests_per_second: Option<u32>,
         transport_backend: Option<TransportBackend>,
+        validate_l2_checksum: Option<bool>,
+        book_snapshot_timeout_secs: Option<u64>,
     ) -> Self {
         let defaults = Self::default();
         Self {
@@ -76,6 +80,7 @@ impl KrakenDataClientConfig {
             ws_private_url,
             ws_l3_url,
             validate_l3_checksum: validate_l3_checksum.unwrap_or(defaults.validate_l3_checksum),
+            validate_l2_checksum: validate_l2_checksum.unwrap_or(defaults.validate_l2_checksum),
             proxy_url: proxy_url.map(SecretString::from),
             timeout_secs: timeout_secs.unwrap_or(defaults.timeout_secs),
             heartbeat_interval_secs: heartbeat_interval_secs
@@ -83,6 +88,8 @@ impl KrakenDataClientConfig {
             ws_idle_timeout_ms: ws_idle_timeout_ms.unwrap_or(defaults.ws_idle_timeout_ms),
             max_requests_per_second,
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
+            book_snapshot_timeout_secs: book_snapshot_timeout_secs
+                .unwrap_or(defaults.book_snapshot_timeout_secs),
         }
     }
 
@@ -114,8 +121,8 @@ impl KrakenDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl KrakenExecutionClientConfig {
     /// Configuration for the Kraken execution client.
     #[new]
@@ -215,5 +222,52 @@ impl KrakenExecutionClientConfig {
 
     fn __repr__(&self) -> String {
         stringify!(KrakenExecutionClientConfig).to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::{
+        Python,
+        types::{PyAnyMethods, PyTypeMethods},
+    };
+    use rstest::rstest;
+
+    use super::*;
+
+    /// The checksum option is the last positional parameter, so a positional call binds the proxy
+    /// URL to `proxy_url`.
+    #[rstest]
+    fn data_config_keeps_the_proxy_url_position() {
+        Python::initialize();
+        Python::attach(|py| {
+            let cls = py.get_type::<KrakenDataClientConfig>();
+            let none = py.None();
+            let args = (
+                none.clone_ref(py),
+                none.clone_ref(py),
+                none.clone_ref(py),
+                none.clone_ref(py),
+                none.clone_ref(py),
+                none.clone_ref(py),
+                none.clone_ref(py),
+                none.clone_ref(py),
+                true,
+                "http://proxy.example:8080",
+            );
+
+            let config = cls
+                .call1(args)
+                .unwrap_or_else(|e| panic!("construct {}: {e}", cls.name().unwrap()))
+                .extract::<KrakenDataClientConfig>()
+                .expect("extract KrakenDataClientConfig");
+
+            assert!(config.has_proxy_url());
+            assert!(config.validate_l3_checksum);
+            assert_eq!(
+                config.validate_l2_checksum,
+                KrakenDataClientConfig::default().validate_l2_checksum
+            );
+        });
     }
 }

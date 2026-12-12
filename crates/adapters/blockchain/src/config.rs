@@ -15,7 +15,10 @@
 
 use std::{any::Any, fmt::Debug};
 
-use nautilus_common::factories::ClientConfig;
+use nautilus_common::{
+    config::{ConfigResult, check_unique_values},
+    factories::ClientConfig,
+};
 use nautilus_core::string::secret::{REDACTED, SecretString};
 use nautilus_infrastructure::sql::pg::PostgresConnectOptions;
 use nautilus_model::{
@@ -26,7 +29,7 @@ use nautilus_network::websocket::TransportBackend;
 use serde::{Deserialize, Serialize};
 
 /// Defines filtering criteria for the DEX pool universe that the data client will operate on.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -49,7 +52,7 @@ impl Default for DexPoolFilters {
 }
 
 /// Configuration for blockchain data clients.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -72,16 +75,16 @@ pub struct BlockchainDataClientConfig {
     pub use_hypersync_for_live_data: bool,
     /// The HTTP URL for the blockchain RPC endpoint.
     pub http_rpc_url: SecretString,
+    /// The WebSocket secure URL for the blockchain RPC endpoint.
+    pub wss_rpc_url: Option<SecretString>,
+    /// Optional proxy URL for HTTP and WebSocket transports.
+    pub proxy_url: Option<SecretString>,
     /// The maximum number of RPC requests allowed per second.
     pub rpc_requests_per_second: Option<u32>,
     /// The maximum number of Multicall calls per one RPC request.
     #[builder(default = 200)]
     #[serde(default = "default_multicall_calls_per_rpc_request")]
     pub multicall_calls_per_rpc_request: u32,
-    /// The WebSocket secure URL for the blockchain RPC endpoint.
-    pub wss_rpc_url: Option<SecretString>,
-    /// Optional proxy URL for HTTP and WebSocket transports.
-    pub proxy_url: Option<SecretString>,
     /// The block from which to sync historical data.
     pub from_block: Option<u64>,
     /// Filtering criteria that define which DEX pools to include in the data universe.
@@ -109,7 +112,7 @@ const fn default_multicall_calls_per_rpc_request() -> u32 {
 }
 
 /// Stable local identity for one RPC provider and its failure domains.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -136,7 +139,7 @@ nautilus_core::impl_pyo3_config_getters!(BlockchainProviderIdentity {
 });
 
 /// Configuration for one read-only verification RPC provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -159,7 +162,7 @@ nautilus_core::impl_pyo3_config_getters!(BlockchainVerificationProviderConfig {
 });
 
 /// Locally trusted finalized chain checkpoint and freshness policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -189,7 +192,7 @@ pub struct BlockchainChainAnchorConfig {
 }
 
 /// A role assigned to one reviewed deployment contract.
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockchainContractRole {
     Router,
@@ -202,7 +205,7 @@ pub enum BlockchainContractRole {
 }
 
 /// A reviewed explicit-height call used to prove a contract relationship.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainContractProbe {
     /// ABI-encoded call data.
@@ -212,7 +215,7 @@ pub struct BlockchainContractProbe {
 }
 
 /// A reviewed proxy implementation binding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainProxyManifest {
     /// Reviewed proxy kind: EIP-1967 implementation or Zeppelinos implementation.
@@ -228,7 +231,7 @@ pub struct BlockchainProxyManifest {
 }
 
 /// One code-bearing contract pinned by the deployment manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainContractManifest {
     /// Contract address.
@@ -245,7 +248,7 @@ pub struct BlockchainContractManifest {
 }
 
 /// Locally reviewed token identity and asset orientation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainTokenManifest {
     pub address: String,
@@ -257,7 +260,7 @@ pub struct BlockchainTokenManifest {
 }
 
 /// One supported pool definition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainPoolManifest {
     pub address: String,
@@ -269,7 +272,7 @@ pub struct BlockchainPoolManifest {
 }
 
 /// One permitted internal call edge for a transaction purpose.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainCallEdgeManifest {
     /// `wrap`, `approve`, `swap_sell`, or `swap_buy`.
@@ -281,7 +284,7 @@ pub struct BlockchainCallEdgeManifest {
 }
 
 /// Reviewed deployment and call-graph manifest for one chain.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockchainDeploymentManifest {
     pub version: String,
@@ -354,7 +357,7 @@ nautilus_core::impl_pyo3_config_getters!(BlockchainVerificationConfig {
 });
 
 /// Defines the maximum quote-token spend for a directed BUY swap pair.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -386,7 +389,7 @@ nautilus_core::impl_pyo3_config_getters!(QuoteSpendLimit {
     token_out: String,
 });
 
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -424,7 +427,7 @@ pub struct BlockchainExecutionClientConfig {
     /// Stable identifier bound to this execution database's sealed payloads.
     #[serde(default)]
     pub payload_deployment_id: Option<String>,
-    /// Allowed SwapRouter addresses for approval and swap transactions.
+    /// Allowed `SwapRouter` addresses for approval and swap transactions.
     pub router_addresses: Vec<String>,
     /// Wrapped native token address for wrap operations.
     pub weth_address: String,
@@ -499,11 +502,47 @@ nautilus_core::impl_pyo3_config_getters!(BlockchainExecutionClientConfig {
     weth_address: String,
 });
 
+impl BlockchainDataClientConfig {
+    /// Validates that configured selections contain no duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a selection repeats a value.
+    pub fn validate(&self) -> ConfigResult<()> {
+        check_unique_values("dex_ids", &self.dex_ids)
+    }
+}
+
+impl BlockchainExecutionClientConfig {
+    /// Validates that configured selections contain no duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a selection repeats a value.
+    pub fn validate(&self) -> ConfigResult<()> {
+        if let Some(values) = &self.tokens {
+            check_unique_values("tokens", values)?;
+        }
+
+        check_unique_values("payload_key_retired_env", &self.payload_key_retired_env)?;
+        check_unique_values("router_addresses", &self.router_addresses)?;
+
+        if let Some(values) = &self.allowed_token_pairs {
+            check_unique_values("allowed_token_pairs", values)?;
+        }
+
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use nautilus_common::config::ConfigError;
     use nautilus_model::defi::chain::chains;
+    #[cfg(feature = "hypersync")]
+    use nautilus_model::identifiers::ClientId;
     use rstest::rstest;
 
     use super::*;
@@ -781,5 +820,85 @@ native_currency_decimals = 18
         assert!(!debug.contains(PATH_SECRET));
         assert!(!debug.contains(QUERY_SECRET));
         assert!(!debug.contains(&http_rpc_url));
+    }
+
+    #[rstest]
+    fn test_data_config_rejects_duplicate_dex_ids() {
+        let config = BlockchainDataClientConfig::builder()
+            .chain(Arc::new(chains::ETHEREUM.clone()))
+            .http_rpc_url("https://rpc.example.com".into())
+            .dex_ids(vec![
+                DexType::UniswapV2,
+                DexType::UniswapV3,
+                DexType::UniswapV2,
+            ])
+            .build();
+
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::duplicate("dex_ids", None))
+        );
+    }
+
+    #[rstest]
+    #[case("tokens")]
+    #[case("payload_key_retired_env")]
+    #[case("router_addresses")]
+    #[case("allowed_token_pairs")]
+    fn test_execution_config_rejects_duplicate_selections(#[case] field: &str) {
+        let config = BlockchainExecutionClientConfig::builder()
+            .client_id(AccountId::from("BLOCKCHAIN-001"))
+            .chain(chains::ETHEREUM.clone())
+            .wallet_address("0x0000000000000000000000000000000000000000".to_string())
+            .http_rpc_url("https://rpc.example.com".into())
+            .signer_private_key_env("BLOCKCHAIN_PRIVATE_KEY".to_string())
+            .router_addresses(vec!["router-one".to_string()])
+            .weth_address("wrapped-native".to_string())
+            .max_fee_per_gas_wei(1)
+            .base_fee_buffer_bps(1)
+            .gas_limit(1)
+            .gas_buffer_bps(1)
+            .build();
+        let mut input = serde_json::to_value(config).unwrap();
+
+        input[field] = if field == "allowed_token_pairs" {
+            serde_json::json!([["token-one", "token-two"], ["token-one", "token-two"]])
+        } else {
+            serde_json::json!(["first", "second", "first"])
+        };
+
+        let config: BlockchainExecutionClientConfig = serde_json::from_value(input).unwrap();
+
+        assert_eq!(config.validate(), Err(ConfigError::duplicate(field, None)));
+    }
+
+    #[cfg(feature = "hypersync")]
+    #[rstest]
+    #[case::client(false)]
+    #[case::core(true)]
+    fn test_constructor_rejects_duplicate_dexes(#[case] core: bool) {
+        let config = BlockchainDataClientConfig::builder()
+            .chain(Arc::new(chains::ETHEREUM.clone()))
+            .http_rpc_url("https://rpc.example.com".into())
+            .dex_ids(vec![DexType::UniswapV2, DexType::UniswapV2])
+            .build();
+
+        let error = if core {
+            crate::data::core::BlockchainDataClientCore::new(
+                config,
+                None,
+                None,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .unwrap_err()
+        } else {
+            crate::data::client::BlockchainDataClient::new(ClientId::from("BLOCKCHAIN"), config)
+                .unwrap_err()
+        };
+
+        assert_eq!(
+            error.downcast_ref::<ConfigError>(),
+            Some(&ConfigError::duplicate("dex_ids", None)),
+        );
     }
 }

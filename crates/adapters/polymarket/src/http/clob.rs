@@ -15,13 +15,10 @@
 
 //! Provides the HTTP client for the Polymarket CLOB REST API.
 
-use std::{
-    collections::HashMap, convert::Infallible, result::Result as StdResult, str::from_utf8,
-    sync::Arc,
-};
+use std::{collections::HashMap, result::Result as StdResult, str::from_utf8, sync::Arc};
 
 use nautilus_core::{
-    consts::NAUTILUS_USER_AGENT,
+    UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_model::{
@@ -31,7 +28,9 @@ use nautilus_model::{
     orderbook::OrderBook,
 };
 use nautilus_network::{
-    http::{HttpClient, HttpClientError, Method, USER_AGENT},
+    http::{
+        HttpClient, HttpClientError, HttpRedirectPolicy, Method, create_standard_nautilus_headers,
+    },
     websocket::proxy::ProxyUrl,
 };
 use rust_decimal::Decimal;
@@ -45,8 +44,8 @@ use crate::{
     http::{
         error::{Error, Result, decode_response},
         models::{
-            ClobBookResponse, ClobMarketResponse, FeeRateResponse, PolymarketOpenOrder,
-            PolymarketOrder, PolymarketTradeReport, TickSizeResponse,
+            ClobBookResponse, ClobMarketOrderBook, ClobMarketResponse, FeeRateResponse,
+            PolymarketOpenOrder, PolymarketOrder, PolymarketTradeReport, TickSizeResponse,
         },
         pagination::{CollectAll, Completion, CursorProtocol, FetchOutcome, Paginator},
         query::{
@@ -107,6 +106,13 @@ struct BalanceResponse {
     balance: Decimal,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct ClobBookTick {
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub(crate) tick_size: Decimal,
+    pub(crate) timestamp: String,
+}
+
 /// Outcome from an authenticated CLOB order-safety heartbeat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeartbeatResponse {
@@ -121,7 +127,7 @@ pub enum HeartbeatResponse {
 /// Handles HTTP transport, L2 HMAC-SHA256 auth signing, pagination, and raw
 /// API calls that closely match Polymarket endpoint specifications.
 /// Credential is always present: the CLOB API requires authentication.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketClobHttpClient {
     client: HttpClient,
     rate_limiter: Arc<PolymarketRateLimiter>,
@@ -161,6 +167,7 @@ impl PolymarketClobHttpClient {
         let rate_limiter = PolymarketRateLimiter::for_signer(&address);
         Ok(Self {
             client: HttpClient::builder()
+                .redirect_policy(HttpRedirectPolicy::Reject)
                 .headers(Self::default_headers())
                 .header_keys(RateLimitHeaders::names())
                 .timeout_secs(timeout_secs)
@@ -178,14 +185,19 @@ impl PolymarketClobHttpClient {
     }
 
     fn default_headers() -> HashMap<String, String> {
-        HashMap::from([
-            (USER_AGENT.to_string(), NAUTILUS_USER_AGENT.to_string()),
-            ("Content-Type".to_string(), "application/json".to_string()),
-        ])
+        let mut headers: HashMap<String, String> =
+            create_standard_nautilus_headers().into_iter().collect();
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+        headers
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
+    }
+
+    pub(crate) async fn list_session_keys(&self) -> Result<crate::session::SessionKeysResponse> {
+        self.send_get::<(), _>("/v1/user/session-signers", None, true)
+            .await
     }
 
     fn timestamp(&self) -> String {
@@ -222,6 +234,7 @@ impl PolymarketClobHttpClient {
         } else {
             None
         };
+
         let url = self.url(path);
         let response = self
             .client
@@ -245,6 +258,7 @@ impl PolymarketClobHttpClient {
         } else {
             None
         };
+
         let url = self.url(path);
         let response = self
             .client
@@ -272,6 +286,7 @@ impl PolymarketClobHttpClient {
         path: &'static str,
         body_bytes: Vec<u8>,
         cost: u32,
+        guard: impl Fn() -> Result<()>,
     ) -> Result<T> {
         self.send_trading(
             Method::POST,
@@ -280,6 +295,7 @@ impl PolymarketClobHttpClient {
             TradingBucket::Order,
             cost,
             |_| 0,
+            guard,
         )
         .await
     }
@@ -297,6 +313,7 @@ impl PolymarketClobHttpClient {
             TradingBucket::Cancel,
             cost,
             |_| 0,
+            || Ok(()),
         )
         .await
     }
@@ -313,10 +330,15 @@ impl PolymarketClobHttpClient {
             TradingBucket::Cancel,
             1,
             canceled_count,
+            || Ok(()),
         )
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "trading requests share rate-limit accounting and admission"
+    )]
     async fn send_trading<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -325,7 +347,9 @@ impl PolymarketClobHttpClient {
         bucket: TradingBucket,
         cost: u32,
         post_response_cost: impl FnOnce(&T) -> u32,
+        guard: impl Fn() -> Result<()>,
     ) -> Result<T> {
+        guard()?;
         self.rate_limiter.acquire(path, bucket, cost).await?;
 
         let body_str = body_bytes
@@ -335,13 +359,13 @@ impl PolymarketClobHttpClient {
             .unwrap_or("");
         let headers = Some(self.auth_headers(method.as_str(), path, body_str));
         let url = self.url(path);
+        guard()?;
         let response = self
             .client
             .request(method, url, None, headers, body_bytes, None, None)
             .await
             .map_err(Error::from_http_client)?;
         let rate_limit_headers = RateLimitHeaders::parse(&response.headers);
-
         if response.status.is_success() {
             let decoded = serde_json::from_slice(&response.body);
             let post_response_cost = decoded.as_ref().map_or(0, post_response_cost);
@@ -379,9 +403,14 @@ impl PolymarketClobHttpClient {
         }
     }
 
-    /// Returns the CLOB protocol version reported by the venue.
+    /// Returns the CLOB service version reported by the venue.
     pub async fn get_version(&self) -> Result<ClobVersionResponse> {
         self.send_get::<(), _>(PATH_VERSION, None, false).await
+    }
+
+    pub(crate) async fn get_market(&self, condition_id: &str) -> Result<ClobMarketResponse> {
+        let path = format!("/markets/{condition_id}");
+        self.send_get::<(), _>(&path, None, false).await
     }
 
     /// Sends an authenticated order-safety heartbeat.
@@ -417,6 +446,7 @@ impl PolymarketClobHttpClient {
         }
 
         let wire = serde_json::from_slice::<HeartbeatWireResponse>(&response.body);
+
         let next_id = |wire: HeartbeatWireResponse| {
             wire.heartbeat_id
                 .filter(|heartbeat_id| !heartbeat_id.is_empty())
@@ -449,18 +479,20 @@ impl PolymarketClobHttpClient {
             .next_cursor
             .clone()
             .unwrap_or_else(|| CURSOR_START.to_string());
-        let protocol = CursorProtocol::<Infallible>::clob(PATH_ORDERS, initial_cursor, CURSOR_END);
+        let protocol = CursorProtocol::clob(PATH_ORDERS, initial_cursor, CURSOR_END);
         let paginator = Paginator::new(PATH_ORDERS, protocol, CollectAll::new());
+
         let completed = paginator
             .run(
                 |position| {
                     let mut request = params.clone();
                     request.next_cursor =
                         position.as_ref().map(|cursor| cursor.as_ref().to_string());
+
                     async move {
                         let page: PaginatedResponse<PolymarketOpenOrder> =
                             self.send_get(PATH_ORDERS, Some(&request), true).await?;
-                        Ok(FetchOutcome::Page {
+                        Ok(FetchOutcome {
                             rows: page.data,
                             wire: page.next_cursor,
                         })
@@ -498,18 +530,20 @@ impl PolymarketClobHttpClient {
             .next_cursor
             .clone()
             .unwrap_or_else(|| CURSOR_START.to_string());
-        let protocol = CursorProtocol::<Infallible>::clob(PATH_TRADES, initial_cursor, CURSOR_END);
+        let protocol = CursorProtocol::clob(PATH_TRADES, initial_cursor, CURSOR_END);
         let paginator = Paginator::new(PATH_TRADES, protocol, CollectAll::new());
+
         let completed = paginator
             .run(
                 |position| {
                     let mut request = params.clone();
                     request.next_cursor =
                         position.as_ref().map(|cursor| cursor.as_ref().to_string());
+
                     async move {
                         let page: PaginatedResponse<PolymarketTradeReport> =
                             self.send_get(PATH_TRADES, Some(&request), true).await?;
-                        Ok(FetchOutcome::Page {
+                        Ok(FetchOutcome {
                             rows: page.data,
                             wire: page.next_cursor,
                         })
@@ -568,14 +602,26 @@ impl PolymarketClobHttpClient {
         order_type: PolymarketOrderType,
         post_only: bool,
     ) -> Result<OrderResponse> {
+        self.post_order_guarded(order, order_type, post_only, || Ok(()))
+            .await
+    }
+
+    pub(crate) async fn post_order_guarded(
+        &self,
+        order: &PolymarketOrder,
+        order_type: PolymarketOrderType,
+        post_only: bool,
+        guard: impl Fn() -> Result<()>,
+    ) -> Result<OrderResponse> {
         let body = PostOrderBody {
             order,
             owner: self.credential.api_key_str(),
             order_type,
             post_only,
         };
+
         let body_bytes = serde_json::to_vec(&body).map_err(Error::Serde)?;
-        self.send_post(PATH_POST_ORDER, body_bytes, 1).await
+        self.send_post(PATH_POST_ORDER, body_bytes, 1, guard).await
     }
 
     /// Submits a batch of signed orders to the exchange.
@@ -585,7 +631,16 @@ impl PolymarketClobHttpClient {
         &self,
         orders: &[(&PolymarketOrder, PolymarketOrderType, bool)],
     ) -> Result<Vec<OrderResponse>> {
+        self.post_orders_guarded(orders, || Ok(())).await
+    }
+
+    pub(crate) async fn post_orders_guarded(
+        &self,
+        orders: &[(&PolymarketOrder, PolymarketOrderType, bool)],
+        guard: impl Fn() -> Result<()>,
+    ) -> Result<Vec<OrderResponse>> {
         let owner = self.credential.api_key_str();
+
         let entries: Vec<PostOrderBody<'_>> = orders
             .iter()
             .map(|(order, order_type, post_only)| PostOrderBody {
@@ -595,9 +650,11 @@ impl PolymarketClobHttpClient {
                 post_only: *post_only,
             })
             .collect();
+
         let body_bytes = serde_json::to_vec(&entries).map_err(Error::Serde)?;
         let cost = batch_cost(PATH_POST_ORDERS, entries.len())?;
-        self.send_post(PATH_POST_ORDERS, body_bytes, cost).await
+        self.send_post(PATH_POST_ORDERS, body_bytes, cost, guard)
+            .await
     }
 
     /// Cancels a single order by ID.
@@ -641,7 +698,7 @@ impl PolymarketClobHttpClient {
         self.send_get("/tick-size", Some(&params), false).await
     }
 
-    /// Fetches the fee rate (in basis points) for a token from the CLOB API.
+    /// Fetches the legacy base fee in basis points, distinct from the effective taker rate.
     pub async fn get_fee_rate(&self, token_id: &str) -> Result<FeeRateResponse> {
         let params = [("token_id", token_id)];
         self.send_get("/fee-rate", Some(&params), false).await
@@ -649,6 +706,17 @@ impl PolymarketClobHttpClient {
 
     /// Fetches the order book for a token from the CLOB API (public endpoint).
     pub async fn get_book(&self, token_id: &str) -> Result<ClobBookResponse> {
+        self.fetch_book(token_id).await
+    }
+
+    pub(crate) async fn get_market_order_book(
+        &self,
+        token_id: &str,
+    ) -> Result<ClobMarketOrderBook> {
+        self.fetch_book(token_id).await
+    }
+
+    async fn fetch_book<T: DeserializeOwned>(&self, token_id: &str) -> Result<T> {
         let params = [("token_id", token_id)];
         self.send_get("/book", Some(&params), false).await
     }
@@ -658,7 +726,7 @@ impl PolymarketClobHttpClient {
 ///
 /// Unlike [`PolymarketClobHttpClient`], this client does not require credentials
 /// and is suitable for the data client which only needs public market data.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketClobPublicClient {
     client: HttpClient,
     base_url: String,
@@ -684,12 +752,13 @@ impl PolymarketClobPublicClient {
         timeout_secs: u64,
         proxy_url: Option<ProxyUrl>,
     ) -> StdResult<Self, HttpClientError> {
+        let mut headers: HashMap<String, String> =
+            create_standard_nautilus_headers().into_iter().collect();
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+
         Ok(Self {
             client: HttpClient::builder()
-                .headers(HashMap::from([
-                    (USER_AGENT.to_string(), NAUTILUS_USER_AGENT.to_string()),
-                    ("Content-Type".to_string(), "application/json".to_string()),
-                ]))
+                .headers(headers)
                 .timeout_secs(timeout_secs)
                 .maybe_proxy_url(proxy_url.map(|url| url.expose().to_string()))
                 .build()?,
@@ -702,6 +771,14 @@ impl PolymarketClobPublicClient {
 
     /// Fetches the order book for a token from the CLOB API.
     pub async fn get_book(&self, token_id: &str) -> Result<ClobBookResponse> {
+        self.fetch_book(token_id).await
+    }
+
+    pub(crate) async fn get_book_tick(&self, token_id: &str) -> Result<ClobBookTick> {
+        self.fetch_book(token_id).await
+    }
+
+    async fn fetch_book<T: DeserializeOwned>(&self, token_id: &str) -> Result<T> {
         let params = [("token_id", token_id)];
         let url = format!("{}/book", self.base_url);
         let response = self
@@ -719,6 +796,19 @@ impl PolymarketClobPublicClient {
         let response = self
             .client
             .request_with_params(Method::GET, url, None::<&()>, None, None, None, None)
+            .await
+            .map_err(Error::from_http_client)?;
+
+        decode_response(&response)
+    }
+
+    /// Fetches the legacy base fee in basis points, distinct from the effective taker rate.
+    pub async fn get_fee_rate(&self, token_id: &str) -> Result<FeeRateResponse> {
+        let params = [("token_id", token_id)];
+        let url = format!("{}/fee-rate", self.base_url);
+        let response = self
+            .client
+            .request_with_params(Method::GET, url, Some(&params), None, None, None, None)
             .await
             .map_err(Error::from_http_client)?;
 
@@ -744,7 +834,7 @@ impl PolymarketClobPublicClient {
             let price = parse_price(&level.price, price_precision)?;
             let size = parse_quantity(&level.size, size_precision)?;
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
-            book.add(order, 0, i as u64, Default::default());
+            book.add(order, 0, i as u64, UnixNanos::default());
         }
 
         let bids_len = resp.bids.len();
@@ -752,7 +842,7 @@ impl PolymarketClobPublicClient {
             let price = parse_price(&level.price, price_precision)?;
             let size = parse_quantity(&level.size, size_precision)?;
             let order = BookOrder::new(OrderSide::Sell, price, size, (bids_len + i) as u64);
-            book.add(order, 0, (bids_len + i) as u64, Default::default());
+            book.add(order, 0, (bids_len + i) as u64, UnixNanos::default());
         }
 
         log::debug!(
@@ -769,11 +859,13 @@ impl PolymarketClobPublicClient {
 fn batch_cost(endpoint: &'static str, len: usize) -> Result<u32> {
     let cost = u32::try_from(len)
         .map_err(|_| Error::bad_request(format!("{endpoint} batch length exceeds u32")))?;
+
     if cost == 0 {
         return Err(Error::bad_request(format!(
             "{endpoint} batch must not be empty"
         )));
     }
+
     Ok(cost)
 }
 
@@ -789,6 +881,7 @@ fn canceled_count(response: &BatchCancelResponse) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_core::UnixNanos;
     use nautilus_model::{
         enums::{BookType, OrderSide},
         identifiers::InstrumentId,
@@ -801,15 +894,15 @@ mod tests {
 
     fn build_book_from_response(resp: &ClobBookResponse) -> OrderBook {
         let instrument_id = InstrumentId::from("TEST.POLYMARKET");
-        let price_precision = 2u8;
-        let size_precision = 2u8;
+        let price_precision = 2_u8;
+        let size_precision = 2_u8;
         let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
 
         for (i, level) in resp.bids.iter().enumerate() {
             let price = parse_price(&level.price, price_precision).unwrap();
             let size = parse_quantity(&level.size, size_precision).unwrap();
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
-            book.add(order, 0, i as u64, Default::default());
+            book.add(order, 0, i as u64, UnixNanos::default());
         }
 
         let bids_len = resp.bids.len();
@@ -817,7 +910,7 @@ mod tests {
             let price = parse_price(&level.price, price_precision).unwrap();
             let size = parse_quantity(&level.size, size_precision).unwrap();
             let order = BookOrder::new(OrderSide::Sell, price, size, (bids_len + i) as u64);
-            book.add(order, 0, (bids_len + i) as u64, Default::default());
+            book.add(order, 0, (bids_len + i) as u64, UnixNanos::default());
         }
 
         book

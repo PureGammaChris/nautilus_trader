@@ -17,7 +17,7 @@
 //!
 //! Centralizes all order construction logic:
 //! - Limit and market order building
-//! - Order validation (side, TIF, quote_quantity)
+//! - Order validation (side, TIF, `quote_quantity`)
 //! - EIP-712 signing
 //! - Maker/taker amount computation
 //!
@@ -42,11 +42,14 @@ use ustr::Ustr;
 
 use crate::{
     common::{
-        consts::{LOT_SIZE_SCALE, POLYMARKET_NAUTILUS_BUILDER_CODE, USDC_DECIMALS},
-        enums::{PolymarketOrderSide, PolymarketOrderType, SignatureType},
+        consts::{
+            LOT_SIZE_SCALE, POLYMARKET_NAUTILUS_BUILDER_CODE, POLYMARKET_PRICE_PRECISION,
+            USDC_DECIMALS,
+        },
+        enums::{PolymarketOrderSide, PolymarketOrderType, PolymarketSignatureType},
     },
     http::models::PolymarketOrder,
-    signing::eip712::{OrderSigner, order_hash},
+    signing::eip712::{OrderSigner, OrderSigningContext, order_hash_with_context},
 };
 
 /// Zero `bytes32` used for the `metadata` field (reserved for future use).
@@ -65,7 +68,7 @@ pub struct PolymarketOrderBuilder {
     order_signer: OrderSigner,
     signer_address: String,
     maker_address: String,
-    signature_type: SignatureType,
+    signature_type: PolymarketSignatureType,
     last_timestamp_ms: AtomicU64,
 }
 
@@ -75,7 +78,7 @@ impl PolymarketOrderBuilder {
         order_signer: OrderSigner,
         signer_address: String,
         maker_address: String,
-        signature_type: SignatureType,
+        signature_type: PolymarketSignatureType,
     ) -> Self {
         Self {
             order_signer,
@@ -94,7 +97,6 @@ impl PolymarketOrderBuilder {
         loop {
             let prev = self.last_timestamp_ms.load(Ordering::Relaxed);
             let candidate = prev.saturating_add(1).max(now_ms);
-
             if self
                 .last_timestamp_ms
                 .compare_exchange_weak(prev, candidate, Ordering::Relaxed, Ordering::Relaxed)
@@ -107,12 +109,14 @@ impl PolymarketOrderBuilder {
 
     /// Builds and signs a limit order for submission.
     ///
-    /// Immediate BUYs must have an exact cent-denominated maker amount. The builder rejects
-    /// quantities that cannot satisfy that constraint without changing the signed price/amount
-    /// ratio.
+    /// Immediate BUYs spend a cent-denominated maker budget. When `quantity * price` is not an
+    /// exact cent amount, the builder truncates that budget to cents and signs the share quantity
+    /// derived from it, rounded down to the market amount precision so the order can cross at
+    /// the limit price. The signed ratio must remain below the next supported price tick.
     ///
-    /// `expiration` is a unix-seconds timestamp (`"0"` for non-GTD orders).
-    /// It is carried in the wire body but excluded from the EIP-712 signed hash.
+    /// `expiration` is the GTD expiry, or `None` for no expiry. It is serialized as whole Unix
+    /// seconds (`"0"` when absent), truncating subsecond precision, and excluded from the signed
+    /// hash.
     #[expect(clippy::too_many_arguments)]
     pub fn build_limit_order(
         &self,
@@ -121,21 +125,44 @@ impl PolymarketOrderBuilder {
         price: Decimal,
         quantity: Decimal,
         order_type: PolymarketOrderType,
-        expiration: &str,
+        expiration: Option<UnixNanos>,
         neg_risk: bool,
         tick_decimals: u32,
     ) -> anyhow::Result<PolymarketOrder> {
-        validate_immediate_buy_maker_amount(price, quantity, side, order_type)
-            .map_err(anyhow::Error::msg)?;
+        self.build_limit_order_with_context(
+            token_id,
+            side,
+            price,
+            quantity,
+            order_type,
+            expiration,
+            OrderSigningContext::ctf(neg_risk),
+            tick_decimals,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn build_limit_order_with_context(
+        &self,
+        token_id: &str,
+        side: PolymarketOrderSide,
+        price: Decimal,
+        quantity: Decimal,
+        order_type: PolymarketOrderType,
+        expiration: Option<UnixNanos>,
+        context: OrderSigningContext,
+        tick_decimals: u32,
+    ) -> anyhow::Result<PolymarketOrder> {
         let (maker_amount, taker_amount) =
-            compute_maker_taker_amounts(price, quantity, side, tick_decimals);
+            limit_order_maker_taker_amounts(side, price, quantity, order_type, tick_decimals)
+                .map_err(anyhow::Error::msg)?;
         self.build_and_sign(
             token_id,
             side,
             maker_amount,
             taker_amount,
             expiration,
-            neg_risk,
+            context,
         )
     }
 
@@ -149,8 +176,8 @@ impl PolymarketOrderBuilder {
         token_id: &str,
         price: Decimal,
         amount: Decimal,
-        expiration: &str,
-        neg_risk: bool,
+        expiration: Option<UnixNanos>,
+        context: OrderSigningContext,
         tick_decimals: u32,
     ) -> anyhow::Result<PolymarketOrder> {
         anyhow::ensure!(
@@ -182,7 +209,7 @@ impl PolymarketOrderBuilder {
             maker_amount,
             taker_amount,
             expiration,
-            neg_risk,
+            context,
         )
     }
 
@@ -202,6 +229,25 @@ impl PolymarketOrderBuilder {
         neg_risk: bool,
         tick_decimals: u32,
     ) -> anyhow::Result<PolymarketOrder> {
+        self.build_market_order_with_context(
+            token_id,
+            side,
+            price,
+            amount,
+            OrderSigningContext::ctf(neg_risk),
+            tick_decimals,
+        )
+    }
+
+    pub(crate) fn build_market_order_with_context(
+        &self,
+        token_id: &str,
+        side: PolymarketOrderSide,
+        price: Decimal,
+        amount: Decimal,
+        context: OrderSigningContext,
+        tick_decimals: u32,
+    ) -> anyhow::Result<PolymarketOrder> {
         if side == PolymarketOrderSide::Buy && amount.trunc_with_scale(LOT_SIZE_SCALE).is_zero() {
             anyhow::bail!(
                 "Polymarket market BUY amount {} pUSD truncates to zero at {LOT_SIZE_SCALE} decimal places",
@@ -211,7 +257,12 @@ impl PolymarketOrderBuilder {
 
         let (maker_amount, taker_amount) =
             compute_market_maker_taker_amounts(price, amount, side, tick_decimals);
-        self.build_and_sign(token_id, side, maker_amount, taker_amount, "0", neg_risk)
+        if side == PolymarketOrderSide::Buy {
+            validate_buy_price_rounding(price, maker_amount, taker_amount)
+                .map_err(anyhow::Error::msg)?;
+        }
+
+        self.build_and_sign(token_id, side, maker_amount, taker_amount, None, context)
     }
 
     /// Computes the Polymarket order ID for a signed CLOB V2 order.
@@ -220,7 +271,15 @@ impl PolymarketOrderBuilder {
         order: &PolymarketOrder,
         neg_risk: bool,
     ) -> anyhow::Result<VenueOrderId> {
-        let hash = order_hash(order, neg_risk)
+        self.expected_order_id_with_context(order, OrderSigningContext::ctf(neg_risk))
+    }
+
+    pub(crate) fn expected_order_id_with_context(
+        &self,
+        order: &PolymarketOrder,
+        context: OrderSigningContext,
+    ) -> anyhow::Result<VenueOrderId> {
+        let hash = order_hash_with_context(order, context)
             .map_err(|e| anyhow::anyhow!("Failed to derive order hash: {e}"))?;
         let order_id = format!("{hash:#x}");
         Ok(VenueOrderId::from(order_id.as_str()))
@@ -241,9 +300,7 @@ impl PolymarketOrderBuilder {
         }
 
         if order.is_quote_quantity() && order.order_side() == OrderSide::Sell {
-            return Err(validation_failed(
-                "Limit SELL orders require quote_quantity=false (amount in shares)",
-            ));
+            return Err(OrderDeniedReason::unsupported_quote_quantity());
         }
 
         let quantity = signed_limit_order_quantity(order.quantity().as_decimal());
@@ -253,6 +310,7 @@ impl PolymarketOrderBuilder {
             } else {
                 "shares"
             };
+
             return Err(validation_failed(format!(
                 "Polymarket limit order amount {} {denomination} truncates to zero at {LOT_SIZE_SCALE} decimal places",
                 order.quantity(),
@@ -267,23 +325,26 @@ impl PolymarketOrderBuilder {
             .map_err(|_| OrderDeniedReason::UnsupportedTimeInForce(order.time_in_force()))?;
 
         let side = PolymarketOrderSide::from(order.order_side());
-
         if order.is_post_only()
             && !matches!(order.time_in_force(), TimeInForce::Gtc | TimeInForce::Gtd)
         {
-            return Err(validation_failed(
-                "Post-only orders require GTC or GTD time in force",
-            ));
+            return Err(OrderDeniedReason::unsupported_post_only());
         }
 
-        if !order.is_quote_quantity() {
-            validate_immediate_buy_maker_amount(
-                price.as_decimal(),
-                order.quantity().as_decimal(),
-                side,
+        if !order.is_quote_quantity()
+            && side == PolymarketOrderSide::Buy
+            && matches!(
                 order_type,
+                PolymarketOrderType::FAK | PolymarketOrderType::FOK
             )
-            .map_err(validation_failed)?;
+        {
+            let notional = quantity * price.as_decimal();
+            if notional.trunc_with_scale(LOT_SIZE_SCALE).is_zero() {
+                return Err(validation_failed(format!(
+                    "Polymarket {order_type} BUY maker amount {} pUSD truncates to zero at {LOT_SIZE_SCALE} decimal places",
+                    notional.normalize(),
+                )));
+            }
         }
 
         Ok(())
@@ -325,7 +386,6 @@ impl PolymarketOrderBuilder {
         let now_secs = ts_now.as_seconds();
         let expire_secs = expire_time.as_seconds();
         let minimum_expire_secs = now_secs.saturating_add(GTD_EXPIRATION_BUFFER_SECS);
-
         if expire_secs < minimum_expire_secs {
             return Err(validation_failed(format!(
                 "Polymarket GTD expiry must be at least {GTD_EXPIRATION_BUFFER_SECS} seconds in the future"
@@ -361,9 +421,7 @@ impl PolymarketOrderBuilder {
             }
             OrderSide::Sell => {
                 if order.is_quote_quantity() {
-                    return Err(validation_failed(
-                        "Market SELL orders require quote_quantity=false (amount in shares)",
-                    ));
+                    return Err(OrderDeniedReason::unsupported_quote_quantity());
                 }
             }
         }
@@ -401,8 +459,8 @@ impl PolymarketOrderBuilder {
         side: PolymarketOrderSide,
         maker_amount: Decimal,
         taker_amount: Decimal,
-        expiration: &str,
-        neg_risk: bool,
+        expiration: Option<UnixNanos>,
+        context: OrderSigningContext,
     ) -> anyhow::Result<PolymarketOrder> {
         let salt = generate_salt();
         let timestamp_ms = self.next_timestamp_ms();
@@ -416,7 +474,7 @@ impl PolymarketOrderBuilder {
             taker_amount,
             side,
             signature_type: self.signature_type,
-            expiration: expiration.to_string(),
+            expiration: expiration.map_or(0, |time| time.as_seconds()).to_string(),
             timestamp: timestamp_ms.to_string(),
             metadata: ZERO_BYTES32.to_string(),
             builder: POLYMARKET_NAUTILUS_BUILDER_CODE.to_string(),
@@ -425,7 +483,7 @@ impl PolymarketOrderBuilder {
 
         let signature = self
             .order_signer
-            .sign_order(&poly_order, neg_risk)
+            .sign_order_with_context(&poly_order, context)
             .map_err(|e| anyhow::anyhow!("EIP-712 signing failed: {e}"))?;
         poly_order.signature = SecretString::from(signature);
 
@@ -434,7 +492,7 @@ impl PolymarketOrderBuilder {
 
     fn order_signer_address(&self) -> String {
         match self.signature_type {
-            SignatureType::Poly1271 => self.maker_address.clone(),
+            PolymarketSignatureType::Poly1271 => self.maker_address.clone(),
             _ => self.signer_address.clone(),
         }
     }
@@ -454,7 +512,6 @@ fn validate_price(
 ) -> Result<(), String> {
     let tick = tick.normalize();
     let max_price = Decimal::ONE - tick;
-
     if price < tick || price > max_price {
         return Err(format!(
             "{label} {price_display} outside Polymarket range [{tick}, {max_price}]"
@@ -480,29 +537,68 @@ pub(crate) fn signed_limit_order_quantity(quantity: Decimal) -> Decimal {
     quantity.trunc_with_scale(LOT_SIZE_SCALE)
 }
 
-fn validate_immediate_buy_maker_amount(
+/// Returns the human share quantity [`PolymarketOrderBuilder::build_limit_order`] would sign.
+///
+/// # Errors
+///
+/// Returns an error if an immediate buy cannot derive safe signed amounts.
+pub(crate) fn posted_limit_share_quantity(
+    side: PolymarketOrderSide,
     price: Decimal,
     quantity: Decimal,
-    side: PolymarketOrderSide,
     order_type: PolymarketOrderType,
-) -> Result<(), String> {
-    if side != PolymarketOrderSide::Buy
-        || !matches!(
-            order_type,
-            PolymarketOrderType::FAK | PolymarketOrderType::FOK
-        )
-    {
-        return Ok(());
+    tick_decimals: u32,
+) -> Result<Decimal, String> {
+    let (maker_amount, taker_amount) =
+        limit_order_maker_taker_amounts(side, price, quantity, order_type, tick_decimals)?;
+    Ok(signed_base_quantity(maker_amount, taker_amount, side))
+}
+
+/// Signs an immediate base-sized BUY as a cent budget plus derived shares.
+///
+/// Polymarket treats `FAK` and `FOK` as market orders: the direct maker amount is limited to
+/// two decimal places, and the computed share amount uses the market amount precision. Rounding
+/// the derived shares down allows matching at the limit, provided no higher price tick is reachable.
+fn immediate_buy_maker_taker_amounts(
+    price: Decimal,
+    quantity: Decimal,
+    order_type: PolymarketOrderType,
+    tick_decimals: u32,
+) -> Result<(Decimal, Decimal), String> {
+    let quantity = signed_limit_order_quantity(quantity);
+    let notional = quantity * price;
+    let maker_amount = notional.trunc_with_scale(LOT_SIZE_SCALE);
+    if maker_amount.is_zero() {
+        return Err(format!(
+            "Polymarket {order_type} BUY maker amount {} pUSD truncates to zero at {LOT_SIZE_SCALE} decimal places",
+            notional.normalize(),
+        ));
     }
 
-    let quantity = signed_limit_order_quantity(quantity);
-    let maker_amount = (quantity * price).normalize();
-    if maker_amount.scale() > LOT_SIZE_SCALE {
+    let (maker_amount, taker_amount) =
+        compute_quote_buy_maker_taker_amounts(price, maker_amount, tick_decimals);
+    validate_buy_price_rounding(price, maker_amount, taker_amount)?;
+
+    Ok((maker_amount, taker_amount))
+}
+
+/// Validates a BUY's signed base-unit amounts against the next supported price tick.
+fn validate_buy_price_rounding(
+    price: Decimal,
+    maker_amount: Decimal,
+    taker_amount: Decimal,
+) -> Result<(), String> {
+    if maker_amount <= Decimal::ZERO || taker_amount <= Decimal::ZERO {
+        return Err("Polymarket BUY requires positive signed maker and taker amounts".to_string());
+    }
+
+    // Use the finest supported tick even when cached instrument metadata has a coarser tick,
+    // so a tick-size refinement cannot let the order match above the requested limit.
+    let next_price = price + Decimal::new(1, u32::from(POLYMARKET_PRICE_PRECISION));
+    if maker_amount >= taker_amount * next_price {
         return Err(format!(
-            "Polymarket {order_type} BUY maker amount {} pUSD exceeds 2 decimal places for price {} and quantity {}",
-            maker_amount,
+            "Polymarket BUY signed amounts can match above limit price {} after venue quantization",
             price.normalize(),
-            quantity.normalize(),
         ));
     }
 
@@ -540,6 +636,42 @@ pub fn compute_maker_taker_amounts(
     }
 }
 
+fn limit_order_maker_taker_amounts(
+    side: PolymarketOrderSide,
+    price: Decimal,
+    quantity: Decimal,
+    order_type: PolymarketOrderType,
+    tick_decimals: u32,
+) -> Result<(Decimal, Decimal), String> {
+    if side == PolymarketOrderSide::Buy
+        && matches!(
+            order_type,
+            PolymarketOrderType::FAK | PolymarketOrderType::FOK
+        )
+    {
+        immediate_buy_maker_taker_amounts(price, quantity, order_type, tick_decimals)
+    } else {
+        Ok(compute_maker_taker_amounts(
+            price,
+            quantity,
+            side,
+            tick_decimals,
+        ))
+    }
+}
+
+pub(super) fn signed_base_quantity(
+    maker_amount: Decimal,
+    taker_amount: Decimal,
+    side: PolymarketOrderSide,
+) -> Decimal {
+    let share_scale = Decimal::from(1_000_000_u32);
+    match side {
+        PolymarketOrderSide::Buy => taker_amount / share_scale,
+        PolymarketOrderSide::Sell => maker_amount / share_scale,
+    }
+}
+
 /// Builds maker/taker amounts for a Polymarket market order.
 ///
 /// Same precision constraints as limit orders. The direct amount is truncated to
@@ -555,17 +687,12 @@ pub fn compute_market_maker_taker_amounts(
     side: PolymarketOrderSide,
     tick_decimals: u32,
 ) -> (Decimal, Decimal) {
-    let precision = tick_decimals + LOT_SIZE_SCALE;
-    let amt = amount.trunc_with_scale(LOT_SIZE_SCALE);
-
     match side {
         PolymarketOrderSide::Buy => {
             compute_quote_buy_maker_taker_amounts(price, amount, tick_decimals)
         }
         PolymarketOrderSide::Sell => {
-            let maker_amount = to_fixed_decimal(amt);
-            let taker_amount = to_fixed_decimal((amt * price).trunc_with_scale(precision));
-            (maker_amount, taker_amount)
+            compute_maker_taker_amounts(price, amount, side, tick_decimals)
         }
     }
 }
@@ -578,6 +705,7 @@ fn compute_quote_buy_maker_taker_amounts(
     let precision = tick_decimals + LOT_SIZE_SCALE;
     let maker_amount = amount.trunc_with_scale(LOT_SIZE_SCALE);
     let taker_amount = (maker_amount / price).trunc_with_scale(precision);
+
     (
         to_fixed_decimal(maker_amount),
         to_fixed_decimal(taker_amount),
@@ -586,12 +714,14 @@ fn compute_quote_buy_maker_taker_amounts(
 
 /// Generates a random salt for order construction.
 ///
-/// # Panics
-///
-/// Cannot panic: UUID v4 always produces 16 bytes, so the 8-byte slice conversion is infallible.
+/// UUID v4 always produces 16 bytes, so converting the 8-byte slice cannot panic.
+#[allow(
+    clippy::missing_panics_doc,
+    reason = "a UUID always contains enough bytes for the 8-byte slice"
+)]
 pub fn generate_salt() -> u64 {
     let bytes = uuid::Uuid::new_v4().into_bytes();
-    u64::from_le_bytes(bytes[..8].try_into().unwrap()) & ((1u64 << 53) - 1)
+    u64::from_le_bytes(bytes[..8].try_into().unwrap()) & ((1_u64 << 53) - 1)
 }
 
 #[cfg(test)]
@@ -657,10 +787,11 @@ mod tests {
         price: Price,
     ) -> OrderAny {
         let expire_time = if tif == TimeInForce::Gtd {
-            Some(UnixNanos::from(2_000_000_000_000_000_000u64))
+            Some(UnixNanos::from(2_000_000_000_000_000_000_u64))
         } else {
             None
         };
+
         OrderAny::Limit(LimitOrder::new(
             TraderId::from("TESTER-001"),
             StrategyId::from("S-001"),
@@ -694,6 +825,7 @@ mod tests {
         let OrderAny::Limit(limit) = &mut order else {
             unreachable!("test order is limit")
         };
+
         limit.expire_time = expire_time;
         order
     }
@@ -876,7 +1008,7 @@ mod tests {
             make_limit(false, false, false, TimeInForce::Gtd),
             Some(UnixNanos::from(expire_ns)),
         );
-        let ts_now = UnixNanos::from(1_700_000_000_900_000_000u64);
+        let ts_now = UnixNanos::from(1_700_000_000_900_000_000_u64);
 
         let result = PolymarketOrderBuilder::validate_limit_expiration(&order, ts_now);
 
@@ -902,7 +1034,7 @@ mod tests {
 
         let error = PolymarketOrderBuilder::validate_limit_expiration(
             &order,
-            UnixNanos::from(1_700_000_000_900_000_000u64),
+            UnixNanos::from(1_700_000_000_900_000_000_u64),
         )
         .unwrap_err();
 
@@ -934,10 +1066,7 @@ mod tests {
             Price::from("0.50"),
         );
         let err = PolymarketOrderBuilder::validate_limit_order(&order).unwrap_err();
-        assert_eq!(
-            err,
-            validation_failed("Limit SELL orders require quote_quantity=false (amount in shares)")
-        );
+        assert_eq!(err, OrderDeniedReason::unsupported_quote_quantity());
     }
 
     #[rstest]
@@ -971,7 +1100,7 @@ mod tests {
     fn test_validate_limit_order_post_only_ioc_denied() {
         let order = make_limit(false, false, true, TimeInForce::Ioc);
         let err = PolymarketOrderBuilder::validate_limit_order(&order).unwrap_err();
-        assert!(err.to_string().contains("Post-only"));
+        assert_eq!(err, OrderDeniedReason::unsupported_post_only());
     }
 
     #[rstest]
@@ -1003,7 +1132,7 @@ mod tests {
     fn test_validate_market_order_sell_with_quote_qty_denied() {
         let order = make_market(OrderSide::Sell, true);
         let err = PolymarketOrderBuilder::validate_market_order(&order).unwrap_err();
-        assert!(err.to_string().contains("quote_quantity=false"));
+        assert_eq!(err, OrderDeniedReason::unsupported_quote_quantity());
     }
 
     #[rstest]
@@ -1026,7 +1155,7 @@ mod tests {
         .unwrap();
         let signer = OrderSigner::new(&pk).unwrap();
         let addr = format!("{:#x}", signer.address());
-        PolymarketOrderBuilder::new(signer, addr.clone(), addr, SignatureType::Eoa)
+        PolymarketOrderBuilder::new(signer, addr.clone(), addr, PolymarketSignatureType::Eoa)
     }
 
     #[rstest]
@@ -1056,7 +1185,7 @@ mod tests {
                     dec!(0.50),
                     dec!(10),
                     PolymarketOrderType::GTC,
-                    "0",
+                    None,
                     false,
                     2,
                 )
@@ -1079,7 +1208,7 @@ mod tests {
                 dec!(0.50),
                 dec!(10),
                 PolymarketOrderType::GTC,
-                "0",
+                None,
                 false,
                 2,
             )
@@ -1096,11 +1225,12 @@ mod tests {
         let signer = OrderSigner::new(&pk).unwrap();
         let signer_address = format!("{:#x}", signer.address());
         let deposit_wallet = "0x1111111111111111111111111111111111111111".to_string();
+
         let builder = PolymarketOrderBuilder::new(
             signer,
             signer_address,
             deposit_wallet.clone(),
-            SignatureType::Poly1271,
+            PolymarketSignatureType::Poly1271,
         );
 
         let order = builder
@@ -1110,7 +1240,7 @@ mod tests {
                 dec!(0.50),
                 dec!(10),
                 PolymarketOrderType::GTC,
-                "0",
+                None,
                 false,
                 2,
             )
@@ -1118,26 +1248,51 @@ mod tests {
 
         assert_eq!(order.maker, deposit_wallet);
         assert_eq!(order.signer, deposit_wallet);
-        assert_eq!(order.signature_type, SignatureType::Poly1271);
+        assert_eq!(order.signature_type, PolymarketSignatureType::Poly1271);
         assert_eq!(order.signature.expose_secret().len(), 636);
     }
 
     #[rstest]
-    fn test_build_limit_order_expiration_passthrough() {
+    #[case::none(None, "0")]
+    #[case::zero(Some(UnixNanos::from(0_u64)), "0")]
+    #[case::one_second(Some(UnixNanos::from_seconds(1)), "1")]
+    #[case::subsecond_truncates(Some(UnixNanos::from(1_500_000_000_u64)), "1")]
+    #[case::typical(Some(UnixNanos::from_seconds(1_735_689_600)), "1735689600")]
+    #[case::maximum(Some(UnixNanos::from(u64::MAX)), "18446744073")]
+    fn test_build_limit_order_expiration(
+        #[values("v1", "v2")] version: &str,
+        #[case] expiration: Option<UnixNanos>,
+        #[case] expected: &str,
+    ) {
         let builder = make_test_builder();
+        let context = OrderSigningContext::new(Some(version), false).unwrap();
+        let token_id =
+            "71321045679252212594626385532706912750332728571942532289631379312455583992563";
         let order = builder
-            .build_limit_order(
-                "71321045679252212594626385532706912750332728571942532289631379312455583992563",
+            .build_limit_order_with_context(
+                token_id,
                 PolymarketOrderSide::Buy,
                 dec!(0.50),
                 dec!(10),
                 PolymarketOrderType::GTD,
-                "1735689600",
-                false,
+                expiration,
+                context,
                 2,
             )
             .unwrap();
-        assert_eq!(order.expiration, "1735689600");
+        let collateral_order = builder
+            .build_limit_order_from_collateral(
+                token_id,
+                dec!(0.50),
+                dec!(5),
+                expiration,
+                context,
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(order.expiration, expected);
+        assert_eq!(collateral_order.expiration, expected);
     }
 
     #[rstest]
@@ -1159,12 +1314,15 @@ mod tests {
             4 => (dec!(0.9612), dec!(25), dec!(24_030_000)),
             _ => unreachable!(),
         };
+
         let quantity_amount = to_fixed_decimal(quantity);
+
         let expiration = if order_type == PolymarketOrderType::GTD {
-            "1735689600"
+            Some(UnixNanos::from_seconds(1_735_689_600))
         } else {
-            "0"
+            None
         };
+
         let builder = make_test_builder();
 
         let order = builder
@@ -1184,6 +1342,7 @@ mod tests {
             PolymarketOrderSide::Buy => (notional, quantity_amount),
             PolymarketOrderSide::Sell => (quantity_amount, notional),
         };
+
         assert_eq!((order.maker_amount, order.taker_amount), expected);
     }
 
@@ -1218,8 +1377,8 @@ mod tests {
                 "71321045679252212594626385532706912750332728571942532289631379312455583992563",
                 price,
                 amount,
-                "0",
-                false,
+                None,
+                OrderSigningContext::ctf(false),
                 tick_decimals,
             )
             .unwrap();
@@ -1251,8 +1410,8 @@ mod tests {
                 "71321045679252212594626385532706912750332728571942532289631379312455583992563",
                 price,
                 amount,
-                "0",
-                false,
+                None,
+                OrderSigningContext::ctf(false),
                 tick_decimals,
             )
             .unwrap_err();
@@ -1264,38 +1423,131 @@ mod tests {
     }
 
     #[rstest]
-    fn test_build_limit_order_denies_unrepresentable_immediate_buy(
-        #[values(1, 2, 3, 4)] tick_decimals: u32,
+    #[case::tick_tenth(1, dec!(0.5), dec!(1.01), dec!(500_000), dec!(1_000_000))]
+    #[case::tick_hundredth(2, dec!(0.56), dec!(1.01), dec!(560_000), dec!(1_000_000))]
+    #[case::tick_thousandth(3, dec!(0.961), dec!(5), dec!(4_800_000), dec!(4_994_790))]
+    #[case::tick_ten_thousandth(4, dec!(0.9612), dec!(5), dec!(4_800_000), dec!(4_993_757))]
+    #[case::live_aggressive(3, dec!(0.227), dec!(5), dec!(1_130_000), dec!(4_977_970))]
+    #[case::paris(3, dec!(0.999), dec!(75.82), dec!(75_740_000), dec!(75_815_810))]
+    #[case::half_cent(3, dec!(0.335), dec!(5), dec!(1_670_000), dec!(4_985_070))]
+    #[case::quarter_cent(4, dec!(0.4325), dec!(7), dec!(3_020_000), dec!(6_982_658))]
+    fn test_build_limit_order_quantizes_immediate_buy_to_cent_budget(
+        #[case] tick_decimals: u32,
+        #[case] price: Decimal,
+        #[case] quantity: Decimal,
+        #[case] expected_maker: Decimal,
+        #[case] expected_taker: Decimal,
         #[values(PolymarketOrderType::FAK, PolymarketOrderType::FOK)]
         order_type: PolymarketOrderType,
     ) {
-        let (price, quantity, maker_amount) = match tick_decimals {
-            1 => (dec!(0.5), dec!(1.01), dec!(0.505)),
-            2 => (dec!(0.56), dec!(1.01), dec!(0.5656)),
-            3 => (dec!(0.961), dec!(5), dec!(4.805)),
-            4 => (dec!(0.9612), dec!(5), dec!(4.806)),
-            _ => unreachable!(),
-        };
         let builder = make_test_builder();
 
-        let error = builder
+        let order = builder
             .build_limit_order(
                 "71321045679252212594626385532706912750332728571942532289631379312455583992563",
                 PolymarketOrderSide::Buy,
                 price,
                 quantity,
                 order_type,
-                "0",
+                None,
                 false,
                 tick_decimals,
             )
-            .unwrap_err();
+            .unwrap();
+
+        assert_eq!(order.maker_amount, expected_maker);
+        assert_eq!(order.taker_amount, expected_taker);
+        assert!(order.maker_amount >= price * order.taker_amount);
+        assert!(order.maker_amount < (price + dec!(0.0001)) * order.taker_amount);
+        assert!(order.maker_amount <= to_fixed_decimal(quantity * price));
+        assert!(order.taker_amount <= to_fixed_decimal(signed_limit_order_quantity(quantity)));
+        assert_eq!(
+            posted_limit_share_quantity(
+                PolymarketOrderSide::Buy,
+                price,
+                quantity,
+                order_type,
+                tick_decimals,
+            )
+            .unwrap(),
+            signed_base_quantity(
+                order.maker_amount,
+                order.taker_amount,
+                PolymarketOrderSide::Buy
+            ),
+        );
+    }
+
+    #[rstest]
+    fn test_validate_immediate_buy_denies_zero_cent_budget() {
+        let order = make_limit_with_quantity(
+            OrderSide::Buy,
+            Quantity::from("0.01"),
+            false,
+            false,
+            false,
+            TimeInForce::Fok,
+            Price::from("0.01"),
+        );
+
+        let err = PolymarketOrderBuilder::validate_limit_order(&order).unwrap_err();
 
         assert_eq!(
-            error.to_string(),
-            format!(
-                "Polymarket {order_type} BUY maker amount {maker_amount} pUSD exceeds 2 decimal places for price {price} and quantity {quantity}"
+            err,
+            validation_failed(
+                "Polymarket FOK BUY maker amount 0.0001 pUSD truncates to zero at 2 decimal places"
             )
+        );
+    }
+
+    #[rstest]
+    #[case::gtc_buy(PolymarketOrderSide::Buy, PolymarketOrderType::GTC, dec!(0.40), dec!(10), 2, dec!(10))]
+    #[case::gtc_sell(PolymarketOrderSide::Sell, PolymarketOrderType::GTC, dec!(0.40), dec!(10), 2, dec!(10))]
+    #[case::truncated(PolymarketOrderSide::Buy, PolymarketOrderType::GTC, dec!(0.50), dec!(5.009), 2, dec!(5))]
+    #[case::immediate_thousandth(
+        PolymarketOrderSide::Buy,
+        PolymarketOrderType::FAK,
+        dec!(0.961),
+        dec!(5),
+        3,
+        dec!(4.99479)
+    )]
+    #[case::immediate_live(
+        PolymarketOrderSide::Buy,
+        PolymarketOrderType::FOK,
+        dec!(0.227),
+        dec!(5),
+        3,
+        dec!(4.977970)
+    )]
+    fn test_posted_limit_share_quantity_matches_signed_amounts(
+        #[case] side: PolymarketOrderSide,
+        #[case] order_type: PolymarketOrderType,
+        #[case] price: Decimal,
+        #[case] quantity: Decimal,
+        #[case] tick_decimals: u32,
+        #[case] expected: Decimal,
+    ) {
+        let shares = posted_limit_share_quantity(side, price, quantity, order_type, tick_decimals)
+            .expect("share quantity is representable");
+
+        assert_eq!(shares, expected);
+    }
+
+    #[rstest]
+    fn test_posted_limit_share_quantity_rejects_zero_immediate_buy_budget() {
+        let error = posted_limit_share_quantity(
+            PolymarketOrderSide::Buy,
+            dec!(0.01),
+            dec!(0.01),
+            PolymarketOrderType::FAK,
+            2,
+        )
+        .expect_err("cent budget truncates to zero");
+
+        assert_eq!(
+            error,
+            "Polymarket FAK BUY maker amount 0.0001 pUSD truncates to zero at 2 decimal places"
         );
     }
 
@@ -1339,7 +1591,7 @@ mod tests {
                 dec!(0.961),
                 dec!(5),
                 order_type,
-                "0",
+                None,
                 false,
                 3,
             )
@@ -1421,6 +1673,101 @@ mod tests {
     }
 
     #[rstest]
+    #[case::below_next_tick(dec!(700_099), dec!(1_000_000), true)]
+    #[case::at_next_tick(dec!(700_100), dec!(1_000_000), false)]
+    #[case::above_next_tick(dec!(700_101), dec!(1_000_000), false)]
+    #[case::zero_shares(dec!(700_000), dec!(0), false)]
+    #[case::zero_budget(dec!(0), dec!(1_000_000), false)]
+    fn test_validate_buy_price_rounding(
+        #[case] maker: Decimal,
+        #[case] taker: Decimal,
+        #[case] accepted: bool,
+    ) {
+        assert_eq!(
+            validate_buy_price_rounding(dec!(0.7), maker, taker).is_ok(),
+            accepted
+        );
+    }
+
+    #[rstest]
+    #[case::paris(dec!(0.999), dec!(75.74), 3, dec!(75_815_810))]
+    #[case::tenth(dec!(0.7), dec!(5), 1, dec!(7_142_000))]
+    #[case::cent(dec!(0.07), dec!(1), 2, dec!(14_285_700))]
+    #[case::half_cent(dec!(0.335), dec!(1.5), 3, dec!(4_477_610))]
+    #[case::quarter_cent(dec!(0.4325), dec!(3), 4, dec!(6_936_416))]
+    #[case::ten_thousandth(dec!(0.4275), dec!(100), 4, dec!(233_918_128))]
+    fn test_build_market_buy_rounding_preserves_limit_tick(
+        #[case] price: Decimal,
+        #[case] amount: Decimal,
+        #[case] tick_decimals: u32,
+        #[case] expected_taker: Decimal,
+    ) {
+        let order = make_test_builder()
+            .build_market_order(
+                "1",
+                PolymarketOrderSide::Buy,
+                price,
+                amount,
+                false,
+                tick_decimals,
+            )
+            .unwrap();
+
+        assert_eq!(order.maker_amount, to_fixed_decimal(amount));
+        assert_eq!(order.taker_amount, expected_taker);
+        assert!(order.maker_amount >= price * order.taker_amount);
+        assert!(order.maker_amount < (price + dec!(0.0001)) * order.taker_amount);
+    }
+
+    #[rstest]
+    fn test_build_market_buy_rejects_rounding_across_finer_tick() {
+        let builder = make_test_builder();
+
+        let error = builder
+            .build_market_order("1", PolymarketOrderSide::Buy, dec!(0.7), dec!(1), false, 1)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("can match above limit price"));
+        assert_eq!(builder.last_timestamp_ms.load(Ordering::Relaxed), 0);
+    }
+
+    #[rstest]
+    fn test_build_immediate_buy_rejects_rounding_across_finer_tick(
+        #[values(PolymarketOrderType::FAK, PolymarketOrderType::FOK)]
+        order_type: PolymarketOrderType,
+    ) {
+        let builder = make_test_builder();
+
+        // The coarse tick permits three share decimals, but 0.7 can refine to 0.0001,
+        // 1 / 1.428 is above 0.7001 even though it is below the cached next tick of 0.8.
+        let error = builder
+            .build_limit_order(
+                "1",
+                PolymarketOrderSide::Buy,
+                dec!(0.7),
+                dec!(1.43),
+                order_type,
+                None,
+                false,
+                1,
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("can match above limit price"));
+        assert!(
+            posted_limit_share_quantity(
+                PolymarketOrderSide::Buy,
+                dec!(0.7),
+                dec!(1.43),
+                order_type,
+                1,
+            )
+            .is_err()
+        );
+        assert_eq!(builder.last_timestamp_ms.load(Ordering::Relaxed), 0);
+    }
+
+    #[rstest]
     fn test_build_market_sell_order_wire_shape() {
         // Market SELL: `amount` is shares, so maker_amount = shares
         // and taker_amount = computed pUSD proceeds.
@@ -1454,7 +1801,7 @@ mod tests {
     fn test_generate_salt_within_53_bits() {
         for _ in 0..100 {
             let s = generate_salt();
-            assert!(s < (1u64 << 53));
+            assert!(s < (1_u64 << 53));
         }
     }
 
@@ -1557,6 +1904,8 @@ mod tests {
     #[case(dec!(0.96), dec!(5.208), PolymarketOrderSide::Sell, 2, dec!(5_200_000), dec!(4_992_000))]
     // amt=23.696681 → trunc(2)=23.69, taker=(23.69*0.211).trunc(5)=4.99859→4_998_590
     #[case(dec!(0.211), dec!(23.696681), PolymarketOrderSide::Sell, 3, dec!(23_690_000), dec!(4_998_590))]
+    // Captured 5 pUSD BUY at 0.66 signs 7.5757 shares; the venue filled 7.575758
+    #[case(dec!(0.66), dec!(5), PolymarketOrderSide::Buy, 2, dec!(5_000_000), dec!(7_575_700))]
     fn test_compute_market_maker_taker_amounts(
         #[case] price: Decimal,
         #[case] amount: Decimal,

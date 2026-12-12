@@ -76,16 +76,16 @@ impl CVec {
 
     /// Reconstructs and consumes the Rust vector represented by this value.
     ///
+    /// # Panics
+    ///
+    /// Panics if `len > cap`, `len != 0` when `cap == 0`, or a non-empty allocation has a null
+    /// pointer.
+    ///
     /// # Safety
     ///
     /// For non-zero capacity, `ptr`, `len`, and `cap` must describe exactly one live allocation
     /// originally created by `Vec<T>` with `len` initialized elements. The allocation must not be
     /// accessed or reconstructed again after this call.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `len > cap`, `len != 0` when `cap == 0`, or a non-empty allocation has a null
-    /// pointer.
     #[must_use]
     pub unsafe fn into_vec<T>(self) -> Vec<T> {
         assert!(
@@ -121,14 +121,14 @@ impl CVec {
 
     /// Borrows the initialized elements represented by this value.
     ///
+    /// # Panics
+    ///
+    /// Panics if `len > cap` or a non-empty slice has a null pointer.
+    ///
     /// # Safety
     ///
     /// For non-zero length, `ptr` must point to `len` initialized, properly aligned `T` values
     /// that remain valid and are not mutated for the returned slice's lifetime.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `len > cap` or a non-empty slice has a null pointer.
     #[must_use]
     pub unsafe fn as_slice<T>(&self) -> &[T] {
         assert!(
@@ -164,18 +164,12 @@ impl CVec {
 /// Note: drop the memory by reconstructing the vec using `from_raw_parts` method
 /// as shown in the test below.
 impl<T> From<Vec<T>> for CVec {
-    fn from(mut data: Vec<T>) -> Self {
+    fn from(data: Vec<T>) -> Self {
         if data.is_empty() {
             Self::empty()
         } else {
-            let len = data.len();
-            let cap = data.capacity();
-            let ptr = data.as_mut_ptr();
-            #[allow(
-                clippy::mem_forget,
-                reason = "intentional ownership transfer to C; matching CVec::drop reclaims via Vec::from_raw_parts"
-            )]
-            std::mem::forget(data);
+            let (ptr, len, cap) = data.into_raw_parts();
+
             Self {
                 ptr: ptr.cast::<std::ffi::c_void>(),
                 len,
@@ -200,7 +194,6 @@ impl Display for CVec {
 ////////////////////////////////////////////////////////////////////////////////
 
 /// Construct a new *empty* [`CVec`] value for use as initialiser/sentinel in foreign code.
-#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub extern "C" fn cvec_new() -> CVec {
     abort_on_panic(CVec::empty)
@@ -224,6 +217,7 @@ mod tests {
         let test_data = vec![1_u64, 2, 3];
         let mut vec_len = 0;
         let mut vec_cap = 0;
+
         let cvec: CVec = {
             let data = test_data.clone();
             vec_len = data.len();
@@ -304,6 +298,7 @@ mod tests {
     #[rstest]
     fn as_slice_borrows_without_consuming_caller_storage() {
         let values = vec![1_u64, 2, 3];
+
         let cvec = CVec {
             ptr: values.as_ptr().cast_mut().cast(),
             len: values.len(),

@@ -13,65 +13,89 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Integration tests for LiveNode lifecycle and handle control.
+//! Integration tests for `LiveNode` lifecycle and handle control.
 //!
 //! These tests use global logging state (one logger per process).
 //! Run with cargo-nextest for process isolation, or use --test-threads=1.
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     collections::VecDeque,
     fmt::Debug,
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use nautilus_common::{
-    actor::{DataActor, DataActorCore, data_actor::DataActorConfig, registry::get_actor_unchecked},
+    actor::{
+        self, CallbackDispatchError, DataActor, DataActorCore,
+        data_actor::DataActorConfig,
+        registry::{ActorEntry, get_actor_unchecked},
+    },
     cache::CacheView,
-    clients::{DataClient, ExecutionClient},
+    clients::{DataClient, ExecutionClient, ExecutionReportTask},
     clock::Clock,
-    component::Component,
-    enums::Environment,
+    component::{Component, component_state},
+    enums::{ComponentState, Environment},
     factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
-    live::{dst, runner::get_exec_event_sender},
+    live::{
+        LiveClock, dst,
+        runner::{get_data_event_sender, get_exec_event_sender},
+    },
     logging::{logger::LoggerConfig, logging_sync_to_disk, writer::FileWriterConfig},
     messages::{
-        ExecutionEvent,
+        DataEvent, ExecutionEvent,
+        data::DataResponseEnvelope,
         execution::{
-            CancelOrder, GenerateFillReports, GenerateOrderStatusReport,
-            GenerateOrderStatusReports, GeneratePositionStatusReports, QueryOrder,
+            GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+            GenerateOrderStatusReportsBuilder, GeneratePositionStatusReports, QueryOrder,
+            TradingCommand,
         },
         system::{QueueStateChanged, ShutdownSystem},
     },
-    msgbus::{self, MessagingSwitchboard, ShareableMessageHandler, switchboard},
+    msgbus::{
+        self, BusMessage, InstrumentSubscription, MessageBusExternalIngress, MessagingSwitchboard,
+        ShareableMessageHandler, TypedHandler, switchboard, switchboard::get_instruments_pattern,
+    },
     nautilus_actor,
+    runner::{TimeEventMessage, TimeEventSender, get_time_event_sender},
     testing::{wait_until, wait_until_async},
+    timer::{TimeEvent, TimeEventCallback},
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::{
     builder::LiveNodeBuilder,
     config::{LiveExecutionEngineConfig, LiveNodeConfig},
     node::{LiveNode, LiveNodeHandle, NodeRunMode, NodeState},
+    runner::{AsyncRunner, AsyncTimeEventSender},
 };
 use nautilus_model::{
-    accounts::{AccountAny, MarginAccount},
-    enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::{OrderEventAny, account::state::AccountState},
-    identifiers::{
-        AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, StrategyId,
-        TradeId, TraderId, Venue, VenueOrderId,
+    accounts::AccountAny,
+    enums::{
+        AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
+        TimeInForce,
     },
-    instruments::{Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
+    events::{OrderEventAny, PositionEvent, account::state::AccountState},
+    identifiers::{
+        AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId,
+        StrategyId, TradeId, TraderId, Venue, VenueOrderId,
+    },
+    instruments::{
+        Instrument, InstrumentAny,
+        stubs::{crypto_perpetual_ethusdt, currency_pair_btcusdt},
+    },
     orders::{
         Order, OrderAny, OrderTestBuilder,
         stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
     },
+    position::Position,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
@@ -87,6 +111,12 @@ use proptest::{
 };
 use rstest::rstest;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+
+mod dispatch;
+mod external_msgbus;
+mod lifecycle;
+mod routing;
 
 #[derive(Debug)]
 struct TestActor {
@@ -108,19 +138,49 @@ nautilus_actor!(TestActor);
 #[derive(Debug)]
 struct TestStrategy {
     core: StrategyCore,
+    stop_count: Rc<Cell<usize>>,
 }
 
 impl TestStrategy {
     fn new(config: StrategyConfig) -> Self {
         Self {
             core: StrategyCore::new(config),
+            stop_count: Rc::default(),
         }
     }
 }
 
-impl DataActor for TestStrategy {}
+impl DataActor for TestStrategy {
+    fn on_stop(&mut self) -> anyhow::Result<()> {
+        self.stop_count.set(self.stop_count.get() + 1);
+        Ok(())
+    }
+}
 
 nautilus_strategy!(TestStrategy);
+
+#[derive(Debug)]
+struct PositionStartupStrategy {
+    core: StrategyCore,
+    handle: LiveNodeHandle,
+    quantity_on_start: Rc<Cell<Option<Decimal>>>,
+}
+
+impl DataActor for PositionStartupStrategy {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let quantity = self
+            .cache()
+            .positions_open(None, None, None, None, None)
+            .iter()
+            .map(|position| position.signed_decimal_qty())
+            .sum();
+        self.quantity_on_start.set(Some(quantity));
+        self.handle.stop();
+        Ok(())
+    }
+}
+
+nautilus_strategy!(PositionStartupStrategy);
 
 #[derive(Debug)]
 struct FailingStartStrategy {
@@ -211,6 +271,141 @@ nautilus_strategy!(ClaimingTestStrategy, {
 });
 
 #[derive(Debug)]
+struct StartupTraceStrategy {
+    core: StrategyCore,
+    external_order_instrument_ids: Vec<InstrumentId>,
+    gtd_order_id: ClientOrderId,
+    trace: Rc<RefCell<Vec<String>>>,
+    hooked: Rc<tokio::sync::Notify>,
+}
+
+impl StartupTraceStrategy {
+    fn new(
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+        gtd_order_id: ClientOrderId,
+        trace: Rc<RefCell<Vec<String>>>,
+    ) -> Self {
+        let external_order_instrument_ids = vec![instrument_id];
+
+        Self {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(strategy_id),
+                external_order_instrument_ids: Some(external_order_instrument_ids.clone()),
+                manage_gtd_expiry: true,
+                ..Default::default()
+            }),
+            external_order_instrument_ids,
+            gtd_order_id,
+            trace,
+            hooked: Rc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl DataActor for StartupTraceStrategy {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let closed = self
+            .cache()
+            .orders_closed_count(None, None, None, None, None);
+        let gtd_order_id = self.gtd_order_id;
+        let gtd_timer = self.has_gtd_expiry_timer(&gtd_order_id);
+        self.trace
+            .borrow_mut()
+            .push(format!("start closed={closed} gtd_timer={gtd_timer}"));
+        Ok(())
+    }
+}
+
+nautilus_strategy!(StartupTraceStrategy, {
+    fn external_order_instrument_ids(&self) -> Option<Vec<InstrumentId>> {
+        Some(self.external_order_instrument_ids.clone())
+    }
+
+    fn on_order_event(&mut self, event: OrderEventAny) {
+        self.trace
+            .borrow_mut()
+            .push(format!("hook {}", order_event_label(&event)));
+        self.hooked.notify_one();
+    }
+});
+
+#[derive(Debug)]
+struct StartupDeliveryStrategy {
+    core: StrategyCore,
+    external_order_instrument_ids: Vec<InstrumentId>,
+    trace: Rc<RefCell<Vec<String>>>,
+}
+
+impl DataActor for StartupDeliveryStrategy {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.trace.borrow_mut().push("start".to_string());
+        Ok(())
+    }
+}
+
+nautilus_strategy!(StartupDeliveryStrategy, {
+    fn external_order_instrument_ids(&self) -> Option<Vec<InstrumentId>> {
+        Some(self.external_order_instrument_ids.clone())
+    }
+
+    // Records a delivery in every state, where the provided handler runs only maintenance
+    fn handle_order_event(&mut self, event: OrderEventAny) {
+        self.trace
+            .borrow_mut()
+            .push(format!("deliver {}", order_event_label(&event)));
+    }
+
+    fn handle_position_event(&mut self, event: PositionEvent) {
+        self.trace
+            .borrow_mut()
+            .push(format!("deliver {}", position_event_label(&event)));
+    }
+});
+
+fn order_event_label(event: &OrderEventAny) -> String {
+    let client_order_id = event.client_order_id();
+
+    // A synthetic reconciliation order has a generated ID
+    let order = if client_order_id.as_str().starts_with("O-") {
+        client_order_id.as_str()
+    } else {
+        "synthetic"
+    };
+
+    format!("{:?} {order}", event.event_type())
+}
+
+fn position_event_label(event: &PositionEvent) -> &'static str {
+    match event {
+        PositionEvent::PositionOpened(_) => "PositionOpened",
+        PositionEvent::PositionChanged(_) => "PositionChanged",
+        PositionEvent::PositionClosed(_) => "PositionClosed",
+        PositionEvent::PositionAdjusted(_) => "PositionAdjusted",
+    }
+}
+
+#[derive(Debug)]
+struct StartupResponseActor {
+    core: DataActorCore,
+    trace: Rc<RefCell<Vec<String>>>,
+}
+
+impl DataActor for StartupResponseActor {
+    fn on_data_response(&mut self, _response: &DataResponseEnvelope) -> anyhow::Result<()> {
+        let orders = self
+            .cache()
+            .orders_total_count(None, None, None, None, None);
+        self.trace
+            .borrow_mut()
+            .push(format!("response orders={orders}"));
+        Ok(())
+    }
+}
+
+nautilus_actor!(StartupResponseActor);
+
+#[derive(Debug)]
 struct TestExecutionAlgorithm {
     core: ExecutionAlgorithmCore,
 }
@@ -231,96 +426,44 @@ nautilus_execution_algorithm!(TestExecutionAlgorithm, {
     }
 });
 
-#[rstest]
-fn test_handle_initial_state() {
-    let handle = LiveNodeHandle::new();
-
-    assert_eq!(handle.state(), NodeState::Idle);
-    assert!(!handle.should_stop());
-    assert!(!handle.is_running());
-}
-
-#[rstest]
-fn test_handle_stop_sets_flag() {
-    let handle = LiveNodeHandle::new();
-
-    handle.stop();
-
-    assert!(handle.should_stop());
-}
-
-#[rstest]
-fn test_handle_clone_shares_state() {
-    let handle1 = LiveNodeHandle::new();
-    let handle2 = handle1.clone();
-
-    handle1.stop();
-
-    assert!(handle2.should_stop());
-}
-
-#[rstest]
-fn test_node_state_values() {
-    assert_eq!(NodeState::Idle.as_u8(), 0);
-    assert_eq!(NodeState::Starting.as_u8(), 1);
-    assert_eq!(NodeState::Running.as_u8(), 2);
-    assert_eq!(NodeState::ShuttingDown.as_u8(), 3);
-    assert_eq!(NodeState::Stopped.as_u8(), 4);
-}
-
-#[rstest]
-fn test_node_state_is_running() {
-    assert!(!NodeState::Idle.is_running());
-    assert!(!NodeState::Starting.is_running());
-    assert!(NodeState::Running.is_running());
-    assert!(!NodeState::ShuttingDown.is_running());
-    assert!(!NodeState::Stopped.is_running());
-}
-
-#[rstest]
-fn test_builder_rejects_backtest_environment() {
-    let result = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Backtest);
-
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("Backtest"),
-        "Expected Backtest error, was: {err}"
-    );
-}
-
-#[rstest]
-fn test_builder_accepts_sandbox() {
-    let result = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox);
-
-    assert!(result.is_ok());
-}
-
-#[rstest]
-fn test_builder_accepts_live() {
-    let result = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Live);
-
-    assert!(result.is_ok());
-}
-
 // -- LiveNode construction tests (require process isolation via nextest) --------------------------
 // These tests initialize global logging state and require isolated processes.
 // Run with: cargo nextest run -p nautilus-live --test integration node::
 
 pub(crate) mod serial_tests {
-    use super::*;
+    use super::{
+        super::startup::{
+            StartupActor, StartupMassStatusBehavior, StartupMassStatusClientState,
+            StartupMassStatusExecutionClient, StartupMassStatusExecutionClientConfig,
+            StartupMassStatusExecutionClientFactory, add_reconciliation_test_account,
+        },
+        *,
+    };
 
-    #[derive(Clone, Debug, Default)]
-    struct StartupMassStatusClientState {
-        connected: Arc<AtomicBool>,
-        disconnect_attempted: Arc<AtomicBool>,
-        factory_trader_id: Arc<Mutex<Option<TraderId>>>,
-        factory_clock_id: Arc<Mutex<Option<usize>>>,
-        mass_status_requested: Arc<AtomicBool>,
-        mass_status: Arc<Mutex<Option<ExecutionMassStatus>>>,
-        registered_external_orders: Arc<Mutex<Vec<ClientOrderId>>>,
-        cancel_orders_received: Arc<AtomicUsize>,
-        cancel_orders_while_connected: Arc<AtomicBool>,
+    #[cfg(not(madsim))]
+    mod reconciliation_bench;
+
+    mod lifecycle;
+    mod report_acceptance;
+    mod startup;
+
+    #[derive(Default)]
+    struct FailingIngress {
+        closed: bool,
+    }
+
+    impl MessageBusExternalIngress for FailingIngress {
+        fn is_closed(&self) -> bool {
+            self.closed
+        }
+
+        fn take_receiver(&mut self) -> anyhow::Result<tokio::sync::mpsc::Receiver<BusMessage>> {
+            anyhow::bail!("external ingress receiver unavailable")
+        }
+
+        fn close(&mut self) {
+            self.closed = true;
+        }
     }
 
     #[derive(Clone, Debug, Default)]
@@ -333,11 +476,14 @@ pub(crate) mod serial_tests {
         connected: Arc<AtomicBool>,
         connect_attempted: Arc<AtomicBool>,
         disconnect_attempted: Arc<AtomicBool>,
+        stops: Arc<AtomicUsize>,
+        disconnect_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     }
 
     #[derive(Clone, Copy, Debug)]
     enum LifecycleClientBehavior {
         Connects,
+        ConnectFails(&'static str),
         ConnectPending,
         ReadinessPending,
         ConnectDelayedReadinessPending,
@@ -345,57 +491,21 @@ pub(crate) mod serial_tests {
         DisconnectKeepsConnected,
     }
 
-    #[derive(Clone, Copy, Debug)]
-    enum StartupMassStatusBehavior {
-        Available,
-        Unavailable,
-        Error,
-        Pending,
-    }
-
-    struct StartupMassStatusExecutionClient {
-        state: StartupMassStatusClientState,
-        behavior: StartupMassStatusBehavior,
-        client_id: ClientId,
-        account_id: AccountId,
-        venue: Venue,
-        handles_all_order_venues: bool,
-    }
-
     struct FailingDisconnectDataClient {
         state: FailingDisconnectDataClientState,
     }
 
     struct LifecycleDataClient {
+        client_id: ClientId,
         state: LifecycleClientState,
         behavior: LifecycleClientBehavior,
+        stop_on_connect: Option<LiveNodeHandle>,
     }
 
     struct LifecycleExecutionClient {
+        client_id: ClientId,
         state: LifecycleClientState,
         behavior: LifecycleClientBehavior,
-    }
-
-    impl StartupMassStatusExecutionClient {
-        const CLIENT_ID: &'static str = "STARTUP-MASS-STATUS";
-
-        fn new(
-            state: StartupMassStatusClientState,
-            behavior: StartupMassStatusBehavior,
-            client_id: ClientId,
-            account_id: AccountId,
-            venue: Venue,
-            handles_all_order_venues: bool,
-        ) -> Self {
-            Self {
-                state,
-                behavior,
-                client_id,
-                account_id,
-                venue,
-                handles_all_order_venues,
-            }
-        }
     }
 
     impl FailingDisconnectDataClient {
@@ -407,9 +517,6 @@ pub(crate) mod serial_tests {
     }
 
     #[derive(Debug)]
-    struct StartupMassStatusExecutionClientConfig;
-
-    #[derive(Debug)]
     struct FailingDisconnectDataClientConfig;
 
     #[derive(Debug)]
@@ -417,12 +524,6 @@ pub(crate) mod serial_tests {
 
     #[derive(Debug)]
     struct LifecycleExecutionClientConfig;
-
-    impl ClientConfig for StartupMassStatusExecutionClientConfig {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
 
     impl ClientConfig for FailingDisconnectDataClientConfig {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -443,16 +544,6 @@ pub(crate) mod serial_tests {
     }
 
     #[derive(Debug)]
-    struct StartupMassStatusExecutionClientFactory {
-        state: StartupMassStatusClientState,
-        behavior: StartupMassStatusBehavior,
-        client_id: ClientId,
-        account_id: AccountId,
-        venue: Venue,
-        handles_all_order_venues: bool,
-    }
-
-    #[derive(Debug)]
     struct FailingDisconnectDataClientFactory {
         state: FailingDisconnectDataClientState,
     }
@@ -467,36 +558,6 @@ pub(crate) mod serial_tests {
     struct LifecycleExecutionClientFactory {
         state: LifecycleClientState,
         behavior: LifecycleClientBehavior,
-    }
-
-    impl StartupMassStatusExecutionClientFactory {
-        fn new(state: StartupMassStatusClientState, behavior: StartupMassStatusBehavior) -> Self {
-            Self {
-                state,
-                behavior,
-                client_id: ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID),
-                account_id: AccountId::from("STARTUP-MASS-STATUS-001"),
-                venue: crypto_perpetual_ethusdt().id().venue,
-                handles_all_order_venues: false,
-            }
-        }
-
-        fn with_identity(
-            mut self,
-            client_id: ClientId,
-            account_id: AccountId,
-            venue: Venue,
-        ) -> Self {
-            self.client_id = client_id;
-            self.account_id = account_id;
-            self.venue = venue;
-            self
-        }
-
-        fn with_handles_all_order_venues(mut self) -> Self {
-            self.handles_all_order_venues = true;
-            self
-        }
     }
 
     impl FailingDisconnectDataClientFactory {
@@ -514,36 +575,6 @@ pub(crate) mod serial_tests {
     impl LifecycleExecutionClientFactory {
         fn new(state: LifecycleClientState, behavior: LifecycleClientBehavior) -> Self {
             Self { state, behavior }
-        }
-    }
-
-    impl ExecutionClientFactory for StartupMassStatusExecutionClientFactory {
-        fn create(
-            &self,
-            trader_id: TraderId,
-            _name: &str,
-            _config: &dyn ClientConfig,
-            _cache: CacheView,
-            clock: Rc<RefCell<dyn Clock>>,
-        ) -> anyhow::Result<Box<dyn ExecutionClient>> {
-            *self.state.factory_trader_id.lock() = Some(trader_id);
-            *self.state.factory_clock_id.lock() = Some(Rc::as_ptr(&clock).cast::<()>() as usize);
-            Ok(Box::new(StartupMassStatusExecutionClient::new(
-                self.state.clone(),
-                self.behavior,
-                self.client_id,
-                self.account_id,
-                self.venue,
-                self.handles_all_order_venues,
-            )))
-        }
-
-        fn name(&self) -> &'static str {
-            "startup-mass-status"
-        }
-
-        fn config_type(&self) -> &'static str {
-            stringify!(StartupMassStatusExecutionClientConfig)
         }
     }
 
@@ -578,8 +609,10 @@ pub(crate) mod serial_tests {
             _clock: Rc<RefCell<dyn Clock>>,
         ) -> anyhow::Result<Box<dyn DataClient>> {
             Ok(Box::new(LifecycleDataClient {
+                client_id: ClientId::from("LIFECYCLE-DATA"),
                 state: self.state.clone(),
                 behavior: self.behavior,
+                stop_on_connect: None,
             }))
         }
 
@@ -602,6 +635,7 @@ pub(crate) mod serial_tests {
             _clock: Rc<RefCell<dyn Clock>>,
         ) -> anyhow::Result<Box<dyn ExecutionClient>> {
             Ok(Box::new(LifecycleExecutionClient {
+                client_id: ClientId::from("LIFECYCLE-EXEC"),
                 state: self.state.clone(),
                 behavior: self.behavior,
             }))
@@ -661,7 +695,7 @@ pub(crate) mod serial_tests {
     #[async_trait(?Send)]
     impl DataClient for LifecycleDataClient {
         fn client_id(&self) -> ClientId {
-            ClientId::from("LIFECYCLE-DATA")
+            self.client_id
         }
 
         fn venue(&self) -> Option<Venue> {
@@ -673,6 +707,7 @@ pub(crate) mod serial_tests {
         }
 
         fn stop(&mut self) -> anyhow::Result<()> {
+            self.state.stops.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -696,6 +731,7 @@ pub(crate) mod serial_tests {
             self.state.connect_attempted.store(true, Ordering::Relaxed);
 
             match self.behavior {
+                LifecycleClientBehavior::ConnectFails(error) => anyhow::bail!("{error}"),
                 LifecycleClientBehavior::ConnectPending => {
                     std::future::pending::<anyhow::Result<()>>().await
                 }
@@ -708,6 +744,11 @@ pub(crate) mod serial_tests {
                 | LifecycleClientBehavior::DisconnectPending
                 | LifecycleClientBehavior::DisconnectKeepsConnected => {
                     self.state.connected.store(true, Ordering::Relaxed);
+
+                    if let Some(handle) = &self.stop_on_connect {
+                        handle.stop();
+                    }
+
                     Ok(())
                 }
             }
@@ -717,6 +758,11 @@ pub(crate) mod serial_tests {
             self.state
                 .disconnect_attempted
                 .store(true, Ordering::Relaxed);
+
+            let gate = self.state.disconnect_gate.lock().take();
+            if let Some(gate) = gate {
+                gate.await?;
+            }
 
             if matches!(self.behavior, LifecycleClientBehavior::DisconnectPending) {
                 return std::future::pending::<anyhow::Result<()>>().await;
@@ -780,119 +826,13 @@ pub(crate) mod serial_tests {
     }
 
     #[async_trait(?Send)]
-    impl ExecutionClient for StartupMassStatusExecutionClient {
-        fn is_connected(&self) -> bool {
-            self.state.connected.load(Ordering::Relaxed)
-        }
-
-        fn client_id(&self) -> ClientId {
-            self.client_id
-        }
-
-        fn account_id(&self) -> AccountId {
-            self.account_id
-        }
-
-        fn venue(&self) -> Venue {
-            self.venue
-        }
-
-        fn handles_order_venue(&self, venue: Venue) -> bool {
-            self.handles_all_order_venues || self.venue == venue
-        }
-
-        fn oms_type(&self) -> OmsType {
-            OmsType::Hedging
-        }
-
-        fn get_account(&self) -> Option<AccountAny> {
-            None
-        }
-
-        fn generate_account_state(
-            &self,
-            _balances: Vec<AccountBalance>,
-            _margins: Vec<MarginBalance>,
-            _reported: bool,
-            _ts_event: UnixNanos,
-            _info: Option<Params>,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        fn start(&mut self) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        fn stop(&mut self) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        fn cancel_order(&self, _cmd: CancelOrder) -> anyhow::Result<()> {
-            self.state
-                .cancel_orders_received
-                .fetch_add(1, Ordering::Relaxed);
-            self.state.cancel_orders_while_connected.store(
-                self.state.connected.load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            Ok(())
-        }
-
-        async fn connect(&mut self) -> anyhow::Result<()> {
-            self.state.connected.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-
-        async fn disconnect(&mut self) -> anyhow::Result<()> {
-            self.state
-                .disconnect_attempted
-                .store(true, Ordering::Relaxed);
-            self.state.connected.store(false, Ordering::Relaxed);
-            Ok(())
-        }
-
-        async fn generate_mass_status(
-            &self,
-            _lookback_mins: Option<u64>,
-        ) -> anyhow::Result<Option<ExecutionMassStatus>> {
-            self.state
-                .mass_status_requested
-                .store(true, Ordering::Relaxed);
-
-            match self.behavior {
-                StartupMassStatusBehavior::Available => Ok(self.state.mass_status.lock().clone()),
-                StartupMassStatusBehavior::Unavailable => Ok(None),
-                StartupMassStatusBehavior::Error => Err(anyhow::anyhow!("mass status failed")),
-                StartupMassStatusBehavior::Pending => {
-                    std::future::pending::<anyhow::Result<Option<ExecutionMassStatus>>>().await
-                }
-            }
-        }
-
-        fn register_external_order(
-            &self,
-            client_order_id: ClientOrderId,
-            _venue_order_id: VenueOrderId,
-            _instrument_id: InstrumentId,
-            _strategy_id: StrategyId,
-            _ts_init: UnixNanos,
-        ) {
-            self.state
-                .registered_external_orders
-                .lock()
-                .push(client_order_id);
-        }
-    }
-
-    #[async_trait(?Send)]
     impl ExecutionClient for LifecycleExecutionClient {
         fn is_connected(&self) -> bool {
             self.state.connected.load(Ordering::Relaxed)
         }
 
         fn client_id(&self) -> ClientId {
-            ClientId::from("LIFECYCLE-EXEC")
+            self.client_id
         }
 
         fn account_id(&self) -> AccountId {
@@ -927,6 +867,7 @@ pub(crate) mod serial_tests {
         }
 
         fn stop(&mut self) -> anyhow::Result<()> {
+            self.state.stops.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -934,6 +875,7 @@ pub(crate) mod serial_tests {
             self.state.connect_attempted.store(true, Ordering::Relaxed);
 
             match self.behavior {
+                LifecycleClientBehavior::ConnectFails(error) => anyhow::bail!("{error}"),
                 LifecycleClientBehavior::ConnectPending => {
                     std::future::pending::<anyhow::Result<()>>().await
                 }
@@ -1033,15 +975,35 @@ pub(crate) mod serial_tests {
 
     #[derive(Clone, Debug, Default)]
     struct BlockingReportClientState {
+        report_worker: Arc<AtomicBool>,
+        report_cpu_ns: Arc<AtomicU64>,
+        report_cpu_repeated: Arc<AtomicBool>,
+        report_cpu_active: Arc<AtomicBool>,
+        report_cpu_count: Arc<AtomicUsize>,
+        report_collections_active: Arc<AtomicUsize>,
+        report_collections_max: Arc<AtomicUsize>,
+        report_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
         query_order_received: Arc<AtomicBool>,
         query_order_ids: Arc<Mutex<Vec<ClientOrderId>>>,
         bulk_order_report_requested: Arc<AtomicBool>,
         bulk_order_report_count: Arc<AtomicUsize>,
         fill_report_count: Arc<AtomicUsize>,
+        fill_report_finish_ns: Arc<AtomicU64>,
+        fill_report_finalizations: Arc<AtomicUsize>,
+        fill_report_finish_busy_ns: Arc<AtomicU64>,
+        fill_reports_finalized: Arc<Mutex<Vec<TradeId>>>,
         targeted_order_report_ids: Arc<Mutex<Vec<ClientOrderId>>>,
+        targeted_order_reports_finalized: Arc<Mutex<Vec<ClientOrderId>>>,
+        fill_report_error: Arc<AtomicBool>,
         position_report_requested: Arc<AtomicBool>,
         position_report_count: Arc<AtomicUsize>,
+        position_reports_finalized: Arc<AtomicUsize>,
+        position_reports_disposed: Arc<AtomicBool>,
         instrument_received: Arc<AtomicBool>,
+        report_response_returned: Arc<AtomicBool>,
+        order_report_finish_ns: Arc<AtomicU64>,
+        order_report_finish_busy_ns: Arc<AtomicU64>,
+        order_reports_finalized: Arc<Mutex<Vec<ClientOrderId>>>,
     }
 
     struct BlockingReportExecutionClient {
@@ -1050,15 +1012,20 @@ pub(crate) mod serial_tests {
         account_id: AccountId,
         venue: Venue,
         state: BlockingReportClientState,
+        instrument_subscription: Option<InstrumentSubscription>,
         fill_report_release: Option<Arc<tokio::sync::Notify>>,
         fill_report_responses: Arc<Mutex<VecDeque<Vec<FillReport>>>>,
+        fill_reports_at_window_end: bool,
         order_reports: Vec<OrderStatusReport>,
         order_reports_complete: bool,
         block_every_second_order_report: bool,
         position_reports_complete: bool,
+        position_reports: Vec<PositionStatusReport>,
         targeted_order_report: Option<OrderStatusReport>,
         block_every_second_targeted_report: bool,
         report_release: Option<Arc<tokio::sync::Notify>>,
+        report_release_once: bool,
+        targeted_report_release: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl BlockingReportExecutionClient {
@@ -1069,15 +1036,20 @@ pub(crate) mod serial_tests {
                 account_id: factory.account_id,
                 venue: factory.venue,
                 state: factory.state.clone(),
+                instrument_subscription: None,
                 fill_report_release: factory.fill_report_release.clone(),
                 fill_report_responses: factory.fill_report_responses.clone(),
+                fill_reports_at_window_end: factory.fill_reports_at_window_end,
                 order_reports: factory.order_reports.clone(),
                 order_reports_complete: factory.order_reports_complete,
                 block_every_second_order_report: factory.block_every_second_order_report,
                 position_reports_complete: factory.position_reports_complete,
+                position_reports: factory.position_reports.clone(),
                 targeted_order_report: factory.targeted_order_report.clone(),
                 block_every_second_targeted_report: factory.block_every_second_targeted_report,
                 report_release: factory.report_release.clone(),
+                report_release_once: factory.report_release_once,
+                targeted_report_release: factory.targeted_report_release.clone(),
             }
         }
     }
@@ -1103,9 +1075,13 @@ pub(crate) mod serial_tests {
         order_reports_complete: bool,
         block_every_second_order_report: bool,
         position_reports_complete: bool,
+        position_reports: Vec<PositionStatusReport>,
         targeted_order_report: Option<OrderStatusReport>,
         block_every_second_targeted_report: bool,
         report_release: Option<Arc<tokio::sync::Notify>>,
+        report_release_once: bool,
+        targeted_report_release: Option<Arc<tokio::sync::Notify>>,
+        fill_reports_at_window_end: bool,
     }
 
     impl BlockingReportExecutionClientFactory {
@@ -1129,13 +1105,17 @@ pub(crate) mod serial_tests {
                 },
                 fill_report_release: None,
                 fill_report_responses: Arc::new(Mutex::new(VecDeque::new())),
+                fill_reports_at_window_end: false,
                 order_reports: Vec::new(),
                 order_reports_complete: false,
                 block_every_second_order_report: false,
                 position_reports_complete: false,
+                position_reports: Vec::new(),
                 targeted_order_report: None,
                 block_every_second_targeted_report: false,
                 report_release,
+                report_release_once: false,
+                targeted_report_release: None,
             }
         }
 
@@ -1151,13 +1131,17 @@ pub(crate) mod serial_tests {
                 state,
                 fill_report_release: None,
                 fill_report_responses: Arc::new(Mutex::new(VecDeque::new())),
+                fill_reports_at_window_end: false,
                 order_reports: Vec::new(),
                 order_reports_complete: false,
                 block_every_second_order_report: false,
                 position_reports_complete: false,
+                position_reports: Vec::new(),
                 targeted_order_report: None,
                 block_every_second_targeted_report: false,
                 report_release: None,
+                report_release_once: false,
+                targeted_report_release: None,
             }
         }
 
@@ -1177,8 +1161,24 @@ pub(crate) mod serial_tests {
             self
         }
 
+        fn with_fill_reports_at_window_end(mut self) -> Self {
+            self.fill_reports_at_window_end = true;
+            self
+        }
+
         fn with_targeted_order_report(mut self, report: OrderStatusReport) -> Self {
             self.targeted_order_report = Some(report);
+            self
+        }
+
+        fn with_targeted_report_release(mut self, release: Arc<tokio::sync::Notify>) -> Self {
+            self.targeted_report_release = Some(release);
+            self
+        }
+
+        fn with_position_reports(mut self, reports: Vec<PositionStatusReport>) -> Self {
+            self.position_reports = reports;
+            self.position_reports_complete = true;
             self
         }
 
@@ -1292,10 +1292,20 @@ pub(crate) mod serial_tests {
         }
 
         fn start(&mut self) -> anyhow::Result<()> {
+            let state = self.state.clone();
+            let handler = TypedHandler::from(move |_: &InstrumentAny| {
+                state.instrument_received.store(true, Ordering::Relaxed);
+            });
+
+            self.instrument_subscription = Some(InstrumentSubscription::new(
+                get_instruments_pattern(self.venue),
+                handler,
+            ));
             Ok(())
         }
 
         fn stop(&mut self) -> anyhow::Result<()> {
+            self.instrument_subscription.take();
             Ok(())
         }
 
@@ -1305,12 +1315,6 @@ pub(crate) mod serial_tests {
                 .store(true, Ordering::Relaxed);
             self.state.query_order_ids.lock().push(cmd.client_order_id);
             Ok(())
-        }
-
-        fn on_instrument(&mut self, _instrument: InstrumentAny) {
-            self.state
-                .instrument_received
-                .store(true, Ordering::Relaxed);
         }
 
         async fn connect(&mut self) -> anyhow::Result<()> {
@@ -1323,62 +1327,59 @@ pub(crate) mod serial_tests {
             Ok(())
         }
 
+        fn generate_order_status_reports_task(
+            &self,
+            _cmd: &GenerateOrderStatusReports,
+        ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
+            self.state
+                .report_worker
+                .load(Ordering::Relaxed)
+                .then(|| self.order_report_task())
+        }
+
         async fn generate_order_status_reports(
             &self,
             _cmd: &GenerateOrderStatusReports,
         ) -> anyhow::Result<Vec<OrderStatusReport>> {
+            let task = self.order_report_task();
+            task.collection.await;
+            (task.finish)()
+        }
+
+        fn generate_order_status_report_task(
+            &self,
+            cmd: &GenerateOrderStatusReport,
+        ) -> Option<ExecutionReportTask<Option<OrderStatusReport>>> {
             self.state
-                .bulk_order_report_requested
-                .store(true, Ordering::Relaxed);
-            let request_count = self
-                .state
-                .bulk_order_report_count
-                .fetch_add(1, Ordering::Relaxed)
-                + 1;
-
-            if self.block_every_second_order_report && request_count.is_multiple_of(2) {
-                return std::future::pending::<anyhow::Result<Vec<OrderStatusReport>>>().await;
-            }
-
-            if self.order_reports_complete {
-                return Ok(self.order_reports.clone());
-            }
-
-            if let Some(release) = &self.report_release {
-                release.notified().await;
-                Ok(Vec::new())
-            } else {
-                std::future::pending::<anyhow::Result<Vec<OrderStatusReport>>>().await
-            }
+                .report_worker
+                .load(Ordering::Relaxed)
+                .then(|| self.targeted_order_report_task(cmd))
         }
 
         async fn generate_order_status_report(
             &self,
             cmd: &GenerateOrderStatusReport,
         ) -> anyhow::Result<Option<OrderStatusReport>> {
-            let client_order_id = cmd
-                .client_order_id
-                .expect("targeted report command must carry a client order ID");
+            let task = self.targeted_order_report_task(cmd);
+            task.collection.await;
+            (task.finish)()
+        }
 
-            let request_count = {
-                let mut ids = self.state.targeted_order_report_ids.lock();
-                ids.push(client_order_id);
-                ids.len()
-            };
-
-            if self.block_every_second_targeted_report && request_count.is_multiple_of(2) {
-                return std::future::pending::<anyhow::Result<Option<OrderStatusReport>>>().await;
-            }
-
-            Ok(self.targeted_order_report.clone())
+        fn generate_fill_reports_task(
+            &self,
+            cmd: &GenerateFillReports,
+        ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
+            self.state
+                .report_worker
+                .load(Ordering::Relaxed)
+                .then(|| self.fill_report_task(cmd))
         }
 
         async fn generate_fill_reports(
             &self,
-            _cmd: GenerateFillReports,
+            cmd: GenerateFillReports,
         ) -> anyhow::Result<Vec<FillReport>> {
             let request_count = self.state.fill_report_count.fetch_add(1, Ordering::Relaxed) + 1;
-
             if request_count == 1
                 && let Some(release) = &self.fill_report_release
             {
@@ -1386,37 +1387,337 @@ pub(crate) mod serial_tests {
             }
 
             let mut responses = self.fill_report_responses.lock();
-
-            let reports = if responses.len() > 1 {
+            let mut reports = if responses.len() > 1 {
                 responses.pop_front().unwrap()
             } else {
                 responses.front().cloned().unwrap_or_default()
             };
 
+            // Fills stamped before the query window's start are filtered out by
+            // `fill_report_in_query_window` before any reconciliation runs, so a
+            // test asserting fill application must respond inside the window.
+            if self.fill_reports_at_window_end {
+                let window_end = cmd.end.unwrap_or(cmd.ts_init);
+                for report in &mut reports {
+                    report.ts_event = window_end;
+                    report.ts_init = window_end;
+                }
+            }
+
+            self.state
+                .report_response_returned
+                .store(true, Ordering::Relaxed);
             Ok(reports)
+        }
+
+        fn generate_position_status_reports_task(
+            &self,
+            _cmd: &GeneratePositionStatusReports,
+        ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
+            self.state
+                .report_worker
+                .load(Ordering::Relaxed)
+                .then(|| self.position_report_task())
         }
 
         async fn generate_position_status_reports(
             &self,
             _cmd: &GeneratePositionStatusReports,
         ) -> anyhow::Result<Vec<PositionStatusReport>> {
-            self.state
-                .position_report_requested
-                .store(true, Ordering::Relaxed);
-            self.state
-                .position_report_count
-                .fetch_add(1, Ordering::Relaxed);
+            let task = self.position_report_task();
+            task.collection.await;
+            (task.finish)()
+        }
+    }
 
-            if self.position_reports_complete {
-                return Ok(Vec::new());
-            }
+    impl BlockingReportExecutionClient {
+        fn order_report_task(&self) -> ExecutionReportTask<Vec<OrderStatusReport>> {
+            let state = self.state.clone();
+            let block_every_second_order_report = self.block_every_second_order_report;
+            let report_release = self.report_release.clone();
+            let report_release_once = self.report_release_once;
+            let order_reports_complete = self.order_reports_complete;
+            let order_reports = self.order_reports.clone();
+            let finish_state = self.state.clone();
 
-            if let Some(release) = &self.report_release {
-                release.notified().await;
-                Ok(Vec::new())
-            } else {
-                std::future::pending::<anyhow::Result<Vec<PositionStatusReport>>>().await
+            ExecutionReportTask::new(
+                async move {
+                    let _collection_guard = ReportCollectionGuard::new(state.clone());
+                    state
+                        .bulk_order_report_requested
+                        .store(true, Ordering::Relaxed);
+                    let request_count = state
+                        .bulk_order_report_count
+                        .fetch_add(1, Ordering::Relaxed)
+                        + 1;
+
+                    if block_every_second_order_report && request_count.is_multiple_of(2) {
+                        return std::future::pending::<anyhow::Result<Vec<OrderStatusReport>>>()
+                            .await;
+                    }
+
+                    if let Some(release) = &report_release
+                        && (!report_release_once || request_count == 1)
+                    {
+                        release.notified().await;
+                    }
+
+                    *state.report_thread.lock() = Some(std::thread::current().id());
+                    Self::run_report_cpu(&state, request_count);
+                    if order_reports_complete {
+                        state
+                            .report_response_returned
+                            .store(true, Ordering::Relaxed);
+                        Ok(order_reports.clone())
+                    } else if report_release.is_some() {
+                        state
+                            .report_response_returned
+                            .store(true, Ordering::Relaxed);
+                        Ok(Vec::new())
+                    } else {
+                        std::future::pending::<anyhow::Result<Vec<OrderStatusReport>>>().await
+                    }
+                },
+                move |reports| {
+                    let started = std::time::Instant::now();
+                    let delay = Duration::from_nanos(
+                        finish_state.order_report_finish_ns.load(Ordering::Relaxed),
+                    );
+                    #[cfg(all(feature = "simulation", madsim))]
+                    madsim::time::advance(delay);
+                    #[cfg(not(all(feature = "simulation", madsim)))]
+                    std::thread::sleep(delay);
+                    finish_state
+                        .order_reports_finalized
+                        .lock()
+                        .extend(reports.iter().filter_map(|report| report.client_order_id));
+                    finish_state
+                        .order_report_finish_busy_ns
+                        .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    Ok(reports)
+                },
+            )
+        }
+
+        fn targeted_order_report_task(
+            &self,
+            cmd: &GenerateOrderStatusReport,
+        ) -> ExecutionReportTask<Option<OrderStatusReport>> {
+            let client_order_id = cmd
+                .client_order_id
+                .expect("targeted command carries order ID");
+            let state = self.state.clone();
+            let finish_state = self.state.clone();
+            let release = self.targeted_report_release.clone();
+            let report = self.targeted_order_report.clone();
+            let block_every_second = self.block_every_second_targeted_report;
+
+            ExecutionReportTask::new(
+                async move {
+                    let _guard = ReportCollectionGuard::new(state.clone());
+                    *state.report_thread.lock() = Some(std::thread::current().id());
+
+                    let request_count = {
+                        let mut ids = state.targeted_order_report_ids.lock();
+                        ids.push(client_order_id);
+                        ids.len()
+                    };
+
+                    if state.report_cpu_ns.load(Ordering::Relaxed) != 0 {
+                        Self::run_report_cpu(&state, request_count);
+                    }
+
+                    if block_every_second && request_count.is_multiple_of(2) {
+                        return std::future::pending::<anyhow::Result<Option<OrderStatusReport>>>()
+                            .await;
+                    }
+
+                    if let Some(release) = release {
+                        release.notified().await;
+                    }
+
+                    state
+                        .report_response_returned
+                        .store(true, Ordering::Relaxed);
+                    Ok(report)
+                },
+                move |report| {
+                    finish_state
+                        .targeted_order_reports_finalized
+                        .lock()
+                        .push(client_order_id);
+                    Ok(report)
+                },
+            )
+        }
+
+        fn fill_report_task(
+            &self,
+            cmd: &GenerateFillReports,
+        ) -> ExecutionReportTask<Vec<FillReport>> {
+            let cmd = cmd.clone();
+            let state = self.state.clone();
+            let finish_state = self.state.clone();
+            let release = self.fill_report_release.clone();
+            let responses = self.fill_report_responses.clone();
+            let at_window_end = self.fill_reports_at_window_end;
+
+            ExecutionReportTask::new(
+                async move {
+                    let _guard = ReportCollectionGuard::new(state.clone());
+                    *state.report_thread.lock() = Some(std::thread::current().id());
+                    let count = state.fill_report_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count == 1
+                        && let Some(release) = release
+                    {
+                        release.notified().await;
+                    }
+
+                    if state.fill_report_error.load(Ordering::Relaxed) {
+                        anyhow::bail!("fill query rejected");
+                    }
+
+                    let mut responses = responses.lock();
+                    let mut reports = if responses.len() > 1 {
+                        responses.pop_front().unwrap()
+                    } else {
+                        responses.front().cloned().unwrap_or_default()
+                    };
+
+                    if at_window_end {
+                        for report in &mut reports {
+                            report.ts_event = cmd.end.unwrap_or(cmd.ts_init);
+                            report.ts_init = report.ts_event;
+                        }
+                    }
+
+                    state
+                        .report_response_returned
+                        .store(true, Ordering::Relaxed);
+                    Ok(reports)
+                },
+                move |mut reports| {
+                    let started = std::time::Instant::now();
+                    let delay = Duration::from_nanos(
+                        finish_state.fill_report_finish_ns.load(Ordering::Relaxed),
+                    );
+                    #[cfg(all(feature = "simulation", madsim))]
+                    madsim::time::advance(delay);
+                    #[cfg(not(all(feature = "simulation", madsim)))]
+                    std::thread::sleep(delay);
+                    let mut finalized = finish_state.fill_reports_finalized.lock();
+                    reports.retain(|report| {
+                        if finalized.contains(&report.trade_id) {
+                            false
+                        } else {
+                            finalized.push(report.trade_id);
+                            true
+                        }
+                    });
+
+                    finish_state
+                        .fill_report_finalizations
+                        .fetch_add(1, Ordering::Relaxed);
+                    finish_state.fill_report_finish_busy_ns.fetch_add(
+                        u64::try_from(started.elapsed().as_nanos()).unwrap(),
+                        Ordering::Relaxed,
+                    );
+                    Ok(reports)
+                },
+            )
+        }
+
+        fn position_report_task(&self) -> ExecutionReportTask<Vec<PositionStatusReport>> {
+            let state = self.state.clone();
+            let finish_state = self.state.clone();
+            let release = self.report_release.clone();
+            let release_once = self.report_release_once;
+            let complete = self.position_reports_complete;
+            let reports = self.position_reports.clone();
+            let receipt = PositionReportReceiptGuard(self.state.position_reports_disposed.clone());
+
+            ExecutionReportTask::new(
+                async move {
+                    let _guard = ReportCollectionGuard::new(state.clone());
+                    state
+                        .position_report_requested
+                        .store(true, Ordering::Relaxed);
+                    let count = state.position_report_count.fetch_add(1, Ordering::Relaxed) + 1;
+
+                    if let Some(release) = &release
+                        && (!release_once || count == 1)
+                    {
+                        release.notified().await;
+                    }
+
+                    if complete {
+                        Self::run_report_cpu(&state, count);
+                        state
+                            .report_response_returned
+                            .store(true, Ordering::Relaxed);
+                        Ok(reports)
+                    } else if release.is_some() {
+                        state
+                            .report_response_returned
+                            .store(true, Ordering::Relaxed);
+                        Ok(Vec::new())
+                    } else {
+                        std::future::pending::<anyhow::Result<Vec<PositionStatusReport>>>().await
+                    }
+                },
+                move |reports| {
+                    let _guard = receipt;
+                    finish_state
+                        .position_reports_finalized
+                        .fetch_add(1, Ordering::Relaxed);
+                    Ok(reports)
+                },
+            )
+        }
+
+        fn run_report_cpu(state: &BlockingReportClientState, request_count: usize) {
+            if request_count == 1 || state.report_cpu_repeated.load(Ordering::Relaxed) {
+                let duration = Duration::from_nanos(state.report_cpu_ns.load(Ordering::Relaxed));
+                state.report_cpu_active.store(true, Ordering::Release);
+                state.report_cpu_count.fetch_add(1, Ordering::Relaxed);
+                let started = std::time::Instant::now();
+                while started.elapsed() < duration {
+                    std::hint::spin_loop();
+                }
+
+                state.report_cpu_active.store(false, Ordering::Release);
             }
+        }
+    }
+
+    struct ReportCollectionGuard(BlockingReportClientState);
+
+    impl ReportCollectionGuard {
+        fn new(state: BlockingReportClientState) -> Self {
+            let active = state
+                .report_collections_active
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            state
+                .report_collections_max
+                .fetch_max(active, Ordering::Relaxed);
+            Self(state)
+        }
+    }
+
+    impl Drop for ReportCollectionGuard {
+        fn drop(&mut self) {
+            self.0
+                .report_collections_active
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    struct PositionReportReceiptGuard(Arc<AtomicBool>);
+
+    impl Drop for PositionReportReceiptGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
         }
     }
 
@@ -1460,34 +1761,6 @@ pub(crate) mod serial_tests {
             .cache
             .borrow_mut()
             .update_order(&accepted)
-            .unwrap();
-    }
-
-    fn add_reconciliation_test_account(node: &LiveNode) {
-        let account_id = AccountId::from("BLOCKING-REPORT-001");
-
-        let account = MarginAccount::new(
-            AccountState::new(
-                account_id,
-                AccountType::Margin,
-                vec![AccountBalance::new(
-                    Money::from("1000000 USDT"),
-                    Money::from("0 USDT"),
-                    Money::from("1000000 USDT"),
-                )],
-                Vec::new(),
-                true,
-                UUID4::new(),
-                UnixNanos::default(),
-                UnixNanos::default(),
-                Some(Currency::USDT()),
-            ),
-            true,
-        );
-        node.kernel()
-            .cache()
-            .borrow_mut()
-            .add_account(AccountAny::Margin(account))
             .unwrap();
     }
 
@@ -1605,6 +1878,20 @@ pub(crate) mod serial_tests {
             ts_event,
             ts_event,
             None,
+        )
+    }
+
+    fn reconciliation_position_report(quantity: Quantity) -> PositionStatusReport {
+        PositionStatusReport::new(
+            AccountId::from("BLOCKING-REPORT-001"),
+            crypto_perpetual_ethusdt().id(),
+            PositionSide::Long,
+            quantity,
+            UnixNanos::from(1_000_000),
+            UnixNanos::from(1_000_000),
+            None,
+            None,
+            Some(Decimal::from(100)),
         )
     }
 
@@ -1750,21 +2037,6 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
-    fn test_live_node_config_with_disabled_reconciliation() {
-        let config = LiveNodeConfig {
-            exec_engine: LiveExecutionEngineConfig {
-                reconciliation: false,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let node = LiveNode::build("TestNode".to_string(), Some(config)).unwrap();
-
-        assert_eq!(node.state(), NodeState::Idle);
-    }
-
-    #[rstest]
     fn test_live_node_builds_reject_invalid_exec_interval() {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
@@ -1881,6 +2153,82 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
+    #[case::direct(false)]
+    #[case::builder(true)]
+    fn test_dispose_suppresses_retained_time_sender_error(#[case] builder: bool) {
+        let directory =
+            std::env::temp_dir().join(format!("nautilus-timer-shutdown-{}", UUID4::new()));
+
+        let config = LiveNodeConfig {
+            logging: LoggerConfig {
+                fileout_level: log::LevelFilter::Error,
+                file_config: Some(FileWriterConfig {
+                    directory: Some(directory.to_str().unwrap().to_string()),
+                    file_name: Some("timer-shutdown".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let runner = AsyncRunner::new();
+        runner.bind_senders();
+        drop(runner);
+
+        let retained = Rc::new(RefCell::new(None));
+        let captured = retained.clone();
+
+        let mut node = if builder {
+            LiveNodeBuilder::from_config(config)
+                .unwrap()
+                .with_clock_factory(move || {
+                    *captured.borrow_mut() = Some(get_time_event_sender());
+                    Rc::new(RefCell::new(LiveClock::default()))
+                })
+                .build()
+                .unwrap()
+        } else {
+            LiveNode::build("TimerShutdownNode".to_string(), Some(config)).unwrap()
+        };
+
+        let sender = if builder {
+            retained.borrow_mut().take().unwrap()
+        } else {
+            get_time_event_sender()
+        };
+
+        let received = Arc::new(AtomicUsize::new(0));
+        let observed = received.clone();
+        let callback = TimeEventCallback::from(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let event = TimeEvent::new("shutdown-timer".into(), UUID4::new(), 17.into(), 23.into());
+
+        node.dispose();
+        sender.send(TimeEventMessage::new(event.clone(), callback.clone()));
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        AsyncTimeEventSender::new(tx).send(TimeEventMessage::new(event, callback));
+        logging_sync_to_disk().unwrap();
+        let output = std::fs::read_to_string(directory.join("timer-shutdown.log")).unwrap();
+        let state = node.state();
+        drop(node);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert_eq!(state, NodeState::Stopped);
+        assert_eq!(received.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            output
+                .matches("Failed to send time event message: channel closed")
+                .count(),
+            1,
+        );
+    }
+
+    #[rstest]
     fn test_add_actor() {
         let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
 
@@ -1924,22 +2272,6 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
-    fn test_add_exec_algorithm() {
-        let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
-
-        let config = ExecutionAlgorithmConfig {
-            exec_algorithm_id: Some(ExecAlgorithmId::from("TEST_ALGO")),
-            ..Default::default()
-        };
-
-        let algo = TestExecutionAlgorithm::new(config);
-
-        let result = node.add_exec_algorithm(algo);
-
-        assert!(result.is_ok());
-    }
-
-    #[rstest]
     fn test_add_exec_algorithm_registers_execute_endpoint() {
         let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
 
@@ -1966,26 +2298,12 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
-    fn test_node_starts_in_idle_state() {
-        let node = LiveNode::build("TestNode".to_string(), None).unwrap();
-
-        assert_eq!(node.state(), NodeState::Idle);
-    }
-
-    #[rstest]
     fn test_kernel_access() {
         let node = LiveNode::build("TestNode".to_string(), None).unwrap();
 
         let kernel = node.kernel();
 
         assert_eq!(kernel.trader_id(), TraderId::from("TRADER-001"));
-    }
-
-    #[rstest]
-    fn test_exec_manager_access() {
-        let node = LiveNode::build("TestNode".to_string(), None).unwrap();
-
-        let _manager = node.exec_manager();
     }
 
     #[rstest]
@@ -2501,10 +2819,10 @@ pub(crate) mod serial_tests {
             stop_handle.stop();
         });
 
-        // With no clients, run() completes startup immediately and waits for stop signal
-        let result = node.run().await;
-
-        assert!(result.is_ok());
+        tokio::time::timeout(Duration::from_secs(5), node.run())
+            .await
+            .expect("run should complete after a stop request")
+            .unwrap();
         assert_eq!(handle.state(), NodeState::Stopped);
     }
 
@@ -2546,6 +2864,7 @@ pub(crate) mod serial_tests {
                 ts,
                 None, // correlation_id
             );
+
             msgbus::publish_any(
                 MessagingSwitchboard::shutdown_system_topic(),
                 command.as_any(),
@@ -2574,7 +2893,6 @@ pub(crate) mod serial_tests {
         let mut node = LiveNode::build("TestNode".to_string(), Some(config)).unwrap();
         let handle = node.handle();
         let state_handle = handle.clone();
-
         let log_thread = std::thread::spawn(move || {
             wait_until(|| state_handle.is_running(), Duration::from_secs(5));
             log::error!("LiveNode shutdown-on-error smoke test");
@@ -2584,43 +2902,6 @@ pub(crate) mod serial_tests {
         log_thread.join().unwrap();
 
         assert!(result.is_ok());
-        assert_eq!(handle.state(), NodeState::Stopped);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_handle_stop_completes_within_timeout() {
-        let config = LiveNodeConfig {
-            exec_engine: LiveExecutionEngineConfig {
-                reconciliation: false,
-                ..Default::default()
-            },
-            delay_post_stop: Duration::from_millis(50),
-            ..Default::default()
-        };
-
-        let mut node = LiveNode::build("TestNode".to_string(), Some(config)).unwrap();
-        let handle = node.handle();
-
-        let stop_handle = handle.clone();
-
-        tokio::spawn(async move {
-            wait_until_async(
-                || async { stop_handle.is_running() },
-                Duration::from_secs(5),
-            )
-            .await;
-            stop_handle.stop();
-        });
-
-        // The biased select in the event loop prioritizes signals over data,
-        // so stop should complete well within 5 seconds even under load
-        let result = tokio::time::timeout(Duration::from_secs(5), node.run()).await;
-
-        assert!(
-            result.is_ok(),
-            "run() should complete within 5 seconds after stop"
-        );
         assert_eq!(handle.state(), NodeState::Stopped);
     }
 
@@ -2662,6 +2943,643 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
+    #[case::missing_price(Some(PositionSide::Long), None, false, false, true, true)]
+    #[case::missing_price_short(Some(PositionSide::Short), None, false, false, true, true)]
+    #[case::priced_long(
+        Some(PositionSide::Long),
+        Some(Decimal::from(3000)),
+        false,
+        false,
+        true,
+        false
+    )]
+    #[case::priced_short(
+        Some(PositionSide::Short),
+        Some(Decimal::from(3000)),
+        false,
+        false,
+        true,
+        false
+    )]
+    #[case::off_tick_long(
+        Some(PositionSide::Long),
+        Some(Decimal::new(24564, 4)),
+        false,
+        false,
+        true,
+        false
+    )]
+    #[case::off_tick_short(
+        Some(PositionSide::Short),
+        Some(Decimal::new(24564, 4)),
+        false,
+        false,
+        true,
+        false
+    )]
+    #[case::flat(Some(PositionSide::Flat), None, false, false, true, false)]
+    #[case::empty(None, None, false, false, true, false)]
+    #[case::filtered(Some(PositionSide::Long), None, true, false, true, false)]
+    #[case::excluded_instrument(Some(PositionSide::Long), None, false, true, true, false)]
+    #[case::disabled(Some(PositionSide::Long), None, false, false, false, false)]
+    #[tokio::test]
+    async fn test_startup_position_recovery(
+        #[case] side: Option<PositionSide>,
+        #[case] avg_px: Option<Decimal>,
+        #[case] filtered: bool,
+        #[case] excluded: bool,
+        #[case] reconciliation: bool,
+        #[case] fails: bool,
+        #[values(false, true)] run: bool,
+    ) {
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let client_id = ClientId::from("POSITION-STARTUP");
+        let instrument = crypto_perpetual_ethusdt();
+        let instrument_id = instrument.id();
+        let state = StartupMassStatusClientState::default();
+
+        let mut mass_status = ExecutionMassStatus::new(
+            client_id,
+            account_id,
+            instrument_id.venue,
+            UnixNanos::default(),
+            None,
+        );
+
+        if let Some(side) = side {
+            mass_status.add_position_reports(vec![PositionStatusReport::new(
+                account_id,
+                instrument_id,
+                side,
+                if side == PositionSide::Flat {
+                    Quantity::from("0.000")
+                } else {
+                    Quantity::from("5.000")
+                },
+                UnixNanos::from(1_000_000),
+                UnixNanos::from(1_000_000),
+                None,
+                None,
+                avg_px,
+            )]);
+        }
+
+        *state.mass_status.lock() = Some(mass_status);
+
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation,
+                generate_missing_orders: true,
+                filter_position_reports: filtered,
+                reconciliation_instrument_ids: if excluded {
+                    Some(vec!["BTCUSDT.BINANCE".to_string()])
+                } else {
+                    None
+                },
+                ..Default::default()
+            },
+            delay_post_stop: Duration::ZERO,
+            timeout_disconnection: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        let factory = StartupMassStatusExecutionClientFactory::new(
+            state.clone(),
+            StartupMassStatusBehavior::Available,
+        )
+        .with_identity(client_id, account_id, instrument_id.venue);
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("PositionStartupNode")
+            .add_exec_client(
+                Some("position-startup".to_string()),
+                Box::new(factory),
+                Box::new(StartupMassStatusExecutionClientConfig),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        node.kernel()
+            .cache()
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+        add_reconciliation_test_account(&node);
+        let actor_start_count = Rc::new(Cell::new(0));
+        node.add_actor(StartupActor {
+            core: DataActorCore::new(DataActorConfig::default()),
+            starts: actor_start_count.clone(),
+        })
+        .unwrap();
+
+        let quantity_on_start = Rc::new(Cell::new(None));
+        node.add_strategy(PositionStartupStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            handle: node.handle(),
+            quantity_on_start: quantity_on_start.clone(),
+        })
+        .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            if run {
+                node.run().await
+            } else {
+                node.start().await
+            }
+        })
+        .await
+        .expect("startup must complete");
+
+        if fails {
+            let error = result.expect_err("unrecovered position must prevent startup");
+
+            let venue_qty = if side == Some(PositionSide::Short) {
+                -5
+            } else {
+                5
+            };
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Unresolved positions during startup reconciliation for {client_id}: account={account_id}, instrument={instrument_id}, venue_position_id=None, venue_quantity={venue_qty}.000: missing avg_px_open for position recovery"
+                ),
+            );
+            assert_eq!(quantity_on_start.get(), None);
+            assert_eq!(
+                node.kernel()
+                    .cache()
+                    .borrow()
+                    .positions_open_count(None, None, None, None, None),
+                0
+            );
+        } else {
+            result.unwrap();
+
+            let expected_qty = match (side, avg_px) {
+                (Some(PositionSide::Long), Some(_)) => Decimal::from(5),
+                (Some(PositionSide::Short), Some(_)) => Decimal::from(-5),
+                _ => Decimal::ZERO,
+            };
+
+            assert_eq!(quantity_on_start.get(), Some(expected_qty));
+        }
+
+        assert_eq!(actor_start_count.get(), usize::from(!fails));
+        assert_eq!(
+            state.mass_status_requested.load(Ordering::Relaxed),
+            reconciliation
+        );
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert!(!state.connected.load(Ordering::Relaxed));
+        node.dispose();
+    }
+
+    #[rstest]
+    #[case::flat_generated(PositionSide::Flat, true, None)]
+    #[case::flat_generation_disabled(
+        PositionSide::Flat,
+        false,
+        Some("generate_missing_orders is disabled")
+    )]
+    #[case::entry_price_mismatch(
+        PositionSide::Long,
+        true,
+        Some("position recovery did not restore the reported average entry price")
+    )]
+    #[case::entry_price_mismatch_generation_disabled(
+        PositionSide::Long,
+        false,
+        Some("generate_missing_orders is disabled")
+    )]
+    #[tokio::test]
+    async fn test_startup_retained_position_recovery(
+        #[case] side: PositionSide,
+        #[case] generate_missing_orders: bool,
+        #[case] expected_error: Option<&str>,
+        #[values(false, true)] run: bool,
+    ) {
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let client_id = ClientId::from("POSITION-STARTUP");
+        let instrument = crypto_perpetual_ethusdt();
+        let instrument_id = instrument.id();
+        let state = StartupMassStatusClientState::default();
+
+        let mut mass_status = ExecutionMassStatus::new(
+            client_id,
+            account_id,
+            instrument_id.venue,
+            UnixNanos::default(),
+            None,
+        );
+
+        {
+            mass_status.add_position_reports(vec![PositionStatusReport::new(
+                account_id,
+                instrument_id,
+                side,
+                if side == PositionSide::Flat {
+                    Quantity::from("0.000")
+                } else {
+                    Quantity::from("5.000")
+                },
+                UnixNanos::from(1_000_000),
+                UnixNanos::from(1_000_000),
+                None,
+                None,
+                if side == PositionSide::Flat {
+                    None
+                } else {
+                    Some(Decimal::from(3100))
+                },
+            )]);
+        }
+
+        *state.mass_status.lock() = Some(mass_status);
+
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                generate_missing_orders,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::ZERO,
+            timeout_disconnection: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        let factory = StartupMassStatusExecutionClientFactory::new(
+            state.clone(),
+            StartupMassStatusBehavior::Available,
+        )
+        .with_identity(client_id, account_id, instrument_id.venue);
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name("PositionStartupNode")
+            .add_exec_client(
+                Some("position-startup".to_string()),
+                Box::new(factory),
+                Box::new(StartupMassStatusExecutionClientConfig),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        node.kernel()
+            .exec_engine
+            .borrow_mut()
+            .register_oms_type(StrategyId::external(), OmsType::Netting);
+        let instrument = InstrumentAny::CryptoPerpetual(instrument);
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument_id)
+            .strategy_id(StrategyId::external())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("5.000"))
+            .build();
+        let fill = TestOrderEventStubs::filled(
+            &order,
+            &instrument,
+            None,
+            Some(PositionId::from(format!("{instrument_id}-EXTERNAL"))),
+            Some(Price::from("3000.00")),
+            Some(Quantity::from("5.000")),
+            None,
+            None,
+            None,
+            Some(account_id),
+        );
+        let position = Position::new(&instrument, fill.into());
+        node.kernel()
+            .cache()
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+        node.kernel()
+            .cache()
+            .borrow_mut()
+            .add_instrument(instrument)
+            .unwrap();
+        add_reconciliation_test_account(&node);
+        let actor_start_count = Rc::new(Cell::new(0));
+        node.add_actor(StartupActor {
+            core: DataActorCore::new(DataActorConfig::default()),
+            starts: actor_start_count.clone(),
+        })
+        .unwrap();
+
+        let quantity_on_start = Rc::new(Cell::new(None));
+        node.add_strategy(PositionStartupStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            handle: node.handle(),
+            quantity_on_start: quantity_on_start.clone(),
+        })
+        .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            if run {
+                node.run().await
+            } else {
+                node.start().await
+            }
+        })
+        .await
+        .expect("startup must complete");
+
+        if let Some(reason) = expected_error {
+            let error = result.expect_err("unresolved retained position must prevent startup");
+
+            let venue_qty = if side == PositionSide::Flat {
+                "0"
+            } else {
+                "5.000"
+            };
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Unresolved positions during startup reconciliation for {client_id}: account={account_id}, instrument={instrument_id}, venue_position_id=None, venue_quantity={venue_qty}: {reason}"
+                )
+            );
+            assert_eq!(quantity_on_start.get(), None);
+            let cache = node.kernel().cache();
+            let cache = cache.borrow();
+            let positions =
+                cache.positions_open(None, Some(&instrument_id), None, Some(&account_id), None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].signed_decimal_qty(), Decimal::from(5));
+            assert_eq!(positions[0].avg_px_open, dec!(3000.0));
+        } else {
+            result.unwrap();
+            assert_eq!(quantity_on_start.get(), Some(Decimal::ZERO));
+            assert_eq!(
+                node.kernel().cache().borrow().positions_open_count(
+                    None,
+                    Some(&instrument_id),
+                    None,
+                    Some(&account_id),
+                    None
+                ),
+                0
+            );
+        }
+
+        assert_eq!(
+            actor_start_count.get(),
+            usize::from(expected_error.is_none())
+        );
+        assert!(state.mass_status_requested.load(Ordering::Relaxed));
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert!(!state.connected.load(Ordering::Relaxed));
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_startup_mass_status_registers_recovered_instrument_without_engine_borrow() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::ZERO,
+            ..Default::default()
+        };
+
+        let (mut node, state) = live_node_with_startup_mass_status_client(
+            "RecoveredInstrumentStartup",
+            config,
+            StartupMassStatusBehavior::Unavailable,
+        );
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let instrument_id = instrument.id();
+        assert!(
+            node.kernel()
+                .cache()
+                .borrow()
+                .instrument(&instrument_id)
+                .is_none()
+        );
+        *state.recovered_instrument.lock() = Some(instrument.clone());
+
+        node.start().await.unwrap();
+
+        assert_eq!(
+            node.kernel().cache().borrow().instrument(&instrument_id),
+            Some(&instrument)
+        );
+        assert_eq!(state.instrument_updates.load(Ordering::Relaxed), 1);
+        assert!(state.mass_status_requested.load(Ordering::Relaxed));
+        node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_start_registers_account_while_execution_client_connects() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            timeout_connection: Duration::from_millis(250),
+            delay_post_stop: Duration::ZERO,
+            ..Default::default()
+        };
+
+        let (mut node, state) = live_node_with_startup_mass_status_client(
+            "ExecConnectAccountStartup",
+            config,
+            StartupMassStatusBehavior::Unavailable,
+        );
+        let account_id = AccountId::from("STARTUP-MASS-STATUS-001");
+
+        let account = AccountState::new(
+            account_id,
+            AccountType::Margin,
+            Vec::new(),
+            Vec::new(),
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            Some(Currency::USDT()),
+        );
+
+        *state.connect_account.lock() = Some(account.clone());
+
+        node.start().await.unwrap();
+
+        assert_eq!(node.state(), NodeState::Running);
+        assert_eq!(
+            node.kernel()
+                .cache()
+                .borrow()
+                .account(&account_id)
+                .and_then(|account| account.last_event()),
+            Some(account),
+        );
+        assert!(state.mass_status_requested.load(Ordering::Relaxed));
+
+        node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_start_reconciles_order_for_instrument_sent_during_exec_connect() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::ZERO,
+            timeout_disconnection: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        let (mut node, state) = live_node_with_startup_mass_status_client(
+            "ExecConnectInstrumentStartup",
+            config,
+            StartupMassStatusBehavior::Available,
+        );
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let instrument_id = instrument.id();
+        let client_id = ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID);
+        let account_id = AccountId::from("STARTUP-MASS-STATUS-001");
+        let client_order_id = ClientOrderId::from("O-EXEC-CONNECT");
+        let venue_order_id = VenueOrderId::from("V-EXEC-CONNECT");
+        let report = test_order_report(
+            account_id,
+            client_order_id,
+            venue_order_id,
+            OrderStatus::Accepted,
+        );
+
+        let mut mass_status = ExecutionMassStatus::new(
+            client_id,
+            account_id,
+            instrument_id.venue,
+            UnixNanos::default(),
+            None,
+        );
+
+        mass_status.add_order_reports(vec![report]);
+        *state.mass_status.lock() = Some(mass_status);
+        *state.connect_instrument.lock() = Some(instrument.clone());
+
+        node.start().await.unwrap();
+
+        {
+            let cache = node.kernel().cache();
+            let cache = cache.borrow();
+            assert_eq!(cache.instrument(&instrument_id), Some(&instrument));
+            assert_eq!(
+                cache.order(&client_order_id).map(|order| order.status()),
+                Some(OrderStatus::Accepted)
+            );
+            assert_eq!(
+                *state.registered_external_orders.lock(),
+                vec![client_order_id]
+            );
+        }
+
+        node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_start_stop_request_during_exec_connect_flush_skips_reconciliation() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::ZERO,
+            timeout_disconnection: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        let (mut node, state) = live_node_with_startup_mass_status_client(
+            "ExecConnectFlushStop",
+            config,
+            StartupMassStatusBehavior::Unavailable,
+        );
+        let handle = node.handle();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let topic = switchboard::get_instrument_topic(instrument.id());
+
+        let handler = msgbus::TypedHandler::from({
+            let handle = handle.clone();
+            move |_: &InstrumentAny| handle.stop()
+        });
+
+        msgbus::subscribe_instruments(topic.into(), handler, None);
+        *state.connect_instrument.lock() = Some(instrument);
+
+        node.start().await.unwrap();
+
+        assert!(!state.mass_status_requested.load(Ordering::Relaxed));
+        assert_eq!(handle.state(), NodeState::Stopped);
+        assert!(!state.connected.load(Ordering::Relaxed));
+
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_start_leaves_data_sent_during_exec_connect_flush_queued() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::ZERO,
+            timeout_disconnection: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        let (mut node, state) = live_node_with_startup_mass_status_client(
+            "ExecConnectFlushBound",
+            config,
+            StartupMassStatusBehavior::Unavailable,
+        );
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let instrument_id = instrument.id();
+        let follow_up = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let follow_up_id = follow_up.id();
+        let topic = switchboard::get_instrument_topic(instrument_id);
+
+        let handler = msgbus::TypedHandler::from({
+            let follow_up = follow_up.clone();
+            move |_: &InstrumentAny| {
+                let event = DataEvent::Data(follow_up.clone().into());
+                get_data_event_sender().send(event).unwrap();
+            }
+        });
+
+        msgbus::subscribe_instruments(topic.into(), handler, None);
+        *state.connect_instrument.lock() = Some(instrument.clone());
+
+        node.start().await.unwrap();
+
+        {
+            let cache = node.kernel().cache();
+            let cache = cache.borrow();
+            assert_eq!(cache.instrument(&instrument_id), Some(&instrument));
+            assert_eq!(cache.instrument(&follow_up_id), None);
+        }
+
+        node.stop().await.unwrap();
+
+        assert_eq!(
+            node.kernel().cache().borrow().instrument(&follow_up_id),
+            Some(&follow_up)
+        );
+
+        node.dispose();
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_startup_mass_status_registers_external_order_with_source_client() {
         let config = LiveNodeConfig {
@@ -2698,6 +3616,7 @@ pub(crate) mod serial_tests {
             UnixNanos::default(),
             None,
         );
+
         mass_status.add_order_reports(vec![report]);
         *source_state.mass_status.lock() = Some(mass_status);
 
@@ -2785,6 +3704,7 @@ pub(crate) mod serial_tests {
             UnixNanos::default(),
             None,
         );
+
         mass_status.add_order_reports(vec![test_order_report(
             AccountId::from(reported_account_id),
             client_order_id,
@@ -2854,6 +3774,7 @@ pub(crate) mod serial_tests {
             UnixNanos::default(),
             None,
         );
+
         mass_status.add_order_reports(vec![test_order_report(
             source_account_id,
             client_order_id,
@@ -2880,6 +3801,7 @@ pub(crate) mod serial_tests {
             .expect("untrusted cached order origin should warn, not abort startup");
 
         assert!(state.registered_external_orders.lock().is_empty());
+
         {
             let cache = node.kernel().cache();
             let cache = cache.borrow();
@@ -2914,6 +3836,7 @@ pub(crate) mod serial_tests {
             UnixNanos::default(),
             None,
         );
+
         mass_status.add_order_reports(vec![test_order_report(
             source_account_id,
             client_order_id,
@@ -2931,7 +3854,6 @@ pub(crate) mod serial_tests {
         add_accepted_test_order(&node, client_order_id, venue_order_id, source_client_id);
 
         let exec_engine = node.kernel().exec_engine().clone();
-
         let handler = ShareableMessageHandler::from_typed(move |_report: &OrderStatusReport| {
             exec_engine
                 .borrow_mut()
@@ -2968,14 +3890,646 @@ pub(crate) mod serial_tests {
         node.dispose();
     }
 
+    fn startup_claim_node(
+        name: &str,
+        reconciliation: bool,
+        behavior: StartupMassStatusBehavior,
+    ) -> (LiveNode, StartupMassStatusClientState) {
+        let (builder, state) = startup_claim_builder(name, reconciliation, behavior);
+        let node = builder.build().unwrap();
+        add_reconciliation_test_state(&node);
+        (node, state)
+    }
+
+    fn startup_claim_builder(
+        name: &str,
+        reconciliation: bool,
+        behavior: StartupMassStatusBehavior,
+    ) -> (LiveNodeBuilder, StartupMassStatusClientState) {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation,
+                generate_missing_orders: true,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::ZERO,
+            timeout_disconnection: Duration::from_millis(50),
+            logging: LoggerConfig {
+                bypass_logging: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let state = StartupMassStatusClientState::default();
+        let factory = StartupMassStatusExecutionClientFactory::new(state.clone(), behavior)
+            .with_identity(
+                ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID),
+                AccountId::from("BLOCKING-REPORT-001"),
+                crypto_perpetual_ethusdt().id().venue,
+            );
+        let builder = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .with_name(name)
+            .add_exec_client(
+                Some("startup-claim".to_string()),
+                Box::new(factory),
+                Box::new(StartupMassStatusExecutionClientConfig),
+            )
+            .unwrap();
+        (builder, state)
+    }
+
+    fn startup_claim_mass_status(reports: Vec<OrderStatusReport>) -> ExecutionMassStatus {
+        let mut mass_status = ExecutionMassStatus::new(
+            ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID),
+            AccountId::from("BLOCKING-REPORT-001"),
+            crypto_perpetual_ethusdt().id().venue,
+            UnixNanos::default(),
+            None,
+        );
+
+        mass_status.add_order_reports(reports);
+        mass_status
+    }
+
+    // Latches a callback dispatch failure from inside a subscriber
+    fn latch_publication_failure() {
+        let topic = "startup.failure";
+        msgbus::subscribe_any(
+            topic.into(),
+            ShareableMessageHandler::from_any(|_: &dyn Any| panic!("simulated subscriber failure")),
+            None,
+        );
+        let result = std::panic::catch_unwind(|| msgbus::publish_any(topic.into(), &0));
+
+        assert!(result.is_err());
+        assert_eq!(
+            actor::callback_failure(),
+            Some(CallbackDispatchError::PublicationUnwound)
+        );
+    }
+
+    // The limit is 65,536 pending callbacks: three for each order exceed it in the first case,
+    // and the `OrderInitialized` callbacks of the collected orders alone in the second
     #[rstest]
+    #[case::collected_and_applied(21_846)]
+    #[case::collected(65_537)]
+    #[tokio::test(start_paused = true)]
+    async fn test_run_startup_mass_status_bounds_pending_callbacks(#[case] order_count: usize) {
+        let instrument_id = crypto_perpetual_ethusdt().id();
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let strategy_id = StrategyId::from("CLAIM-001");
+        let (mut node, state) = startup_claim_node(
+            "StartupMassStatusBoundNode",
+            true,
+            StartupMassStatusBehavior::Available,
+        );
+
+        let reports = (0..order_count)
+            .map(|index| {
+                test_order_report(
+                    account_id,
+                    ClientOrderId::from(format!("O-EXT-{index}").as_str()),
+                    VenueOrderId::from(format!("V-EXT-{index}").as_str()),
+                    OrderStatus::Canceled,
+                )
+            })
+            .collect();
+
+        *state.mass_status.lock() = Some(startup_claim_mass_status(reports));
+
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        node.add_strategy(StartupTraceStrategy::new(
+            strategy_id,
+            instrument_id,
+            ClientOrderId::from("O-EXT-0"),
+            trace.clone(),
+        ))
+        .unwrap();
+
+        let handle = node.handle();
+
+        let stop = async {
+            wait_until_async(
+                || async { !matches!(handle.state(), NodeState::Idle | NodeState::Starting) },
+                Duration::from_secs(30),
+            )
+            .await;
+            handle.stop();
+        };
+
+        let (result, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), stop);
+
+        let failure = actor::callback_failure();
+        let closed = node.kernel().cache().borrow().orders_closed_count(
+            None,
+            None,
+            Some(&strategy_id),
+            None,
+            None,
+        );
+        node.dispose();
+
+        assert_eq!(result.map_err(|e| e.to_string()), Ok(()));
+        assert_eq!(failure, None);
+        assert_eq!(closed, order_count);
+        assert_eq!(
+            *trace.borrow(),
+            [format!("start closed={order_count} gtd_timer=false")]
+        );
+        assert_eq!(node.state(), NodeState::Stopped);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_run_startup_reconciliation_callback_order() {
+        // One more than a callback pass delivers
+        const RESPONSE_COUNT: usize = 1025;
+        let instrument_id = crypto_perpetual_ethusdt().id();
+        let client_id = ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID);
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let strategy_id = StrategyId::from("CLAIM-001");
+        let actor_id = ActorId::from("RESPONSE-ACTOR");
+        let gtd_order_id = ClientOrderId::from("O-GTD");
+        let gtd_venue_order_id = VenueOrderId::from("V-GTD");
+        let external_order_id = ClientOrderId::from("O-EXT-1");
+        let external_venue_order_id = VenueOrderId::from("V-EXT-1");
+        let (mut node, state) = startup_claim_node(
+            "StartupCallbackOrderNode",
+            true,
+            StartupMassStatusBehavior::Available,
+        );
+
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let strategy =
+            StartupTraceStrategy::new(strategy_id, instrument_id, gtd_order_id, trace.clone());
+        let hooked = strategy.hooked.clone();
+        node.add_strategy(strategy).unwrap();
+        node.add_actor(StartupResponseActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(actor_id),
+                ..Default::default()
+            }),
+            trace: trace.clone(),
+        })
+        .unwrap();
+
+        // A cached GTD order with an armed expiry timer, which the venue reports as canceled
+        let expire_time =
+            UnixNanos::from(node.kernel().generate_timestamp_ns().as_u64() + 3_600_000_000_000);
+        let gtd_order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(node.trader_id())
+            .strategy_id(strategy_id)
+            .client_order_id(gtd_order_id)
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from("10.0"))
+            .price(Price::from("100.0"))
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(expire_time)
+            .build();
+
+        {
+            let cache = node.kernel().cache();
+            let mut cache = cache.borrow_mut();
+            cache
+                .add_order(gtd_order.clone(), None, Some(client_id), false)
+                .unwrap();
+            cache
+                .update_order(&TestOrderEventStubs::submitted(&gtd_order, account_id))
+                .unwrap();
+            cache
+                .update_order(&TestOrderEventStubs::accepted(
+                    &gtd_order,
+                    account_id,
+                    gtd_venue_order_id,
+                ))
+                .unwrap();
+        }
+
+        get_actor_unchecked::<StartupTraceStrategy>(&strategy_id.inner())
+            .set_gtd_expiry(&gtd_order)
+            .unwrap();
+
+        let mut gtd_report = test_order_report(
+            account_id,
+            gtd_order_id,
+            gtd_venue_order_id,
+            OrderStatus::Canceled,
+        );
+        gtd_report.time_in_force = TimeInForce::Gtd;
+        gtd_report.expire_time = Some(expire_time);
+        let external_report = test_order_report(
+            account_id,
+            external_order_id,
+            external_venue_order_id,
+            OrderStatus::Accepted,
+        );
+        let later_external_report = test_order_report(
+            account_id,
+            ClientOrderId::from("O-EXT-2"),
+            VenueOrderId::from("V-EXT-2"),
+            OrderStatus::Accepted,
+        );
+        *state.mass_status.lock() = Some(startup_claim_mass_status(vec![
+            external_report,
+            gtd_report,
+            later_external_report,
+        ]));
+
+        // No data client serves the requests, so each terminal response queues during connection
+        for _ in 0..RESPONSE_COUNT {
+            get_actor_unchecked::<StartupResponseActor>(&actor_id.inner())
+                .request_instrument(instrument_id, None, None, None, None)
+                .unwrap();
+        }
+
+        let topic = switchboard::get_event_order_topic(strategy_id);
+        let publications = trace.clone();
+
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            let gtd_timer = ActorEntry::<StartupTraceStrategy>::find(&strategy_id.inner())
+                .unwrap()
+                .step(|strategy| strategy.has_gtd_expiry_timer(&gtd_order_id))
+                .unwrap();
+            publications.borrow_mut().push(format!(
+                "publish {} gtd_timer={gtd_timer}",
+                order_event_label(event)
+            ));
+        });
+
+        msgbus::subscribe_order_events(topic.into(), handler.clone(), None);
+
+        let handle = node.handle();
+        let cache = node.kernel().cache();
+
+        let drive = async {
+            wait_until_async(|| async { handle.is_running() }, Duration::from_secs(30)).await;
+            let order = cache
+                .borrow()
+                .order(&external_order_id)
+                .map(|order| order.clone())
+                .unwrap();
+            let canceled =
+                TestOrderEventStubs::canceled(&order, account_id, Some(external_venue_order_id));
+            get_exec_event_sender()
+                .send(ExecutionEvent::Order(canceled))
+                .unwrap();
+            hooked.notified().await;
+            handle.stop();
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(node.run_with_mode(NodeRunMode::Hosted), drive)
+        })
+        .await
+        .unwrap();
+
+        msgbus::unsubscribe_order_events(topic.into(), &handler);
+        let failure = actor::callback_failure();
+        node.dispose();
+
+        // The responses settle before reconciliation, then each step's callbacks before the next
+        let mut expected = vec!["response orders=1".to_string(); RESPONSE_COUNT];
+        expected.extend(
+            [
+                "publish Initialized O-EXT-1 gtd_timer=true",
+                "publish Initialized O-EXT-2 gtd_timer=true",
+                "publish Accepted O-EXT-1 gtd_timer=true",
+                "publish Canceled O-GTD gtd_timer=true",
+                "publish Accepted O-EXT-2 gtd_timer=false",
+                "start closed=1 gtd_timer=false",
+                "publish Canceled O-EXT-1 gtd_timer=false",
+                "hook Canceled O-EXT-1",
+            ]
+            .map(String::from),
+        );
+
+        assert_eq!(result.map_err(|e| e.to_string()), Ok(()));
+        assert_eq!(failure, None);
+        assert_eq!(*trace.borrow(), expected);
+        assert_eq!(node.state(), NodeState::Stopped);
+    }
+
+    // Each delivery follows its own publication and precedes the next step's publication
+    #[rstest]
+    #[case::orders_and_fills(
+        true,
+        &[
+            "publish Initialized O-EXT",
+            "deliver Initialized O-EXT",
+            "publish Initialized O-ORPHAN",
+            "deliver Initialized O-ORPHAN",
+            "publish Accepted O-EXT",
+            "deliver Accepted O-EXT",
+            "publish Accepted O-ORPHAN",
+            "deliver Accepted O-ORPHAN",
+            "publish Filled O-ORPHAN",
+            "publish PositionOpened",
+            "deliver Filled O-ORPHAN",
+            "deliver PositionOpened",
+            "start",
+        ]
+    )]
+    #[case::position(
+        false,
+        &[
+            "publish Initialized synthetic",
+            "publish Accepted synthetic",
+            "deliver Initialized synthetic",
+            "deliver Accepted synthetic",
+            "publish Filled synthetic",
+            "publish PositionOpened",
+            "deliver Filled synthetic",
+            "deliver PositionOpened",
+            "start",
+        ]
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn test_run_startup_mass_status_delivers_callbacks_after_each_step(
+        #[case] orders_and_fills: bool,
+        #[case] expected: &[&str],
+    ) {
+        let instrument_id = crypto_perpetual_ethusdt().id();
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let strategy_id = StrategyId::from("CLAIM-001");
+        let (mut node, state) = startup_claim_node(
+            "StartupCallbackPassNode",
+            true,
+            StartupMassStatusBehavior::Available,
+        );
+
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let external_order_instrument_ids = vec![instrument_id];
+        node.add_strategy(StartupDeliveryStrategy {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(strategy_id),
+                external_order_instrument_ids: Some(external_order_instrument_ids.clone()),
+                ..Default::default()
+            }),
+            external_order_instrument_ids,
+            trace: trace.clone(),
+        })
+        .unwrap();
+
+        // An external order and a fill with no order report, or a position with no fill
+        let mut mass_status = startup_claim_mass_status(Vec::new());
+
+        if orders_and_fills {
+            let mut orphan_fill = reconciliation_fill_report(
+                ClientOrderId::from("O-ORPHAN"),
+                VenueOrderId::from("V-ORPHAN"),
+                TradeId::from("T-ORPHAN"),
+                Price::from("100.0"),
+                Money::from("0 USDT"),
+                UnixNanos::from(2_000_000),
+            );
+            orphan_fill.venue_position_id = Some(PositionId::from("P-ORPHAN"));
+            mass_status.add_order_reports(vec![test_order_report(
+                account_id,
+                ClientOrderId::from("O-EXT"),
+                VenueOrderId::from("V-EXT"),
+                OrderStatus::Accepted,
+            )]);
+            mass_status.add_fill_reports(vec![orphan_fill]);
+        } else {
+            let position_report = reconciliation_position_report(Quantity::from("5.000"));
+            mass_status.add_position_reports(vec![position_report]);
+        }
+
+        *state.mass_status.lock() = Some(mass_status);
+
+        let order_topic = switchboard::get_event_order_topic(strategy_id);
+        let order_publications = trace.clone();
+        let order_handler = TypedHandler::from(move |event: &OrderEventAny| {
+            order_publications
+                .borrow_mut()
+                .push(format!("publish {}", order_event_label(event)));
+        });
+
+        msgbus::subscribe_order_events(order_topic.into(), order_handler.clone(), None);
+        let position_topic = switchboard::get_event_position_topic(strategy_id);
+        let position_publications = trace.clone();
+        let position_handler = TypedHandler::from(move |event: &PositionEvent| {
+            position_publications
+                .borrow_mut()
+                .push(format!("publish {}", position_event_label(event)));
+        });
+
+        msgbus::subscribe_position_events(position_topic.into(), position_handler.clone(), None);
+
+        let handle = node.handle();
+
+        let stop = async {
+            wait_until_async(
+                || async { !matches!(handle.state(), NodeState::Idle | NodeState::Starting) },
+                Duration::from_secs(30),
+            )
+            .await;
+            handle.stop();
+        };
+
+        let (result, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), stop);
+
+        msgbus::unsubscribe_order_events(order_topic.into(), &order_handler);
+        msgbus::unsubscribe_position_events(position_topic.into(), &position_handler);
+        let failure = actor::callback_failure();
+        node.dispose();
+
+        assert_eq!(result.map_err(|e| e.to_string()), Ok(()));
+        assert_eq!(failure, None);
+        assert_eq!(*trace.borrow(), expected);
+        assert_eq!(node.state(), NodeState::Stopped);
+    }
+
+    #[rstest]
+    #[case::during_reconciliation(true, StartupMassStatusBehavior::Available)]
+    #[case::no_mass_status(true, StartupMassStatusBehavior::Unavailable)]
+    #[case::reconciliation_disabled(false, StartupMassStatusBehavior::Unavailable)]
+    #[tokio::test(start_paused = true)]
+    async fn test_run_startup_callback_failure_prevents_trader_start(
+        #[case] reconciliation: bool,
+        #[case] behavior: StartupMassStatusBehavior,
+    ) {
+        let instrument = crypto_perpetual_ethusdt();
+        let instrument_id = instrument.id();
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let strategy_id = StrategyId::from("CLAIM-001");
+        let client_order_id = ClientOrderId::from("O-EXT");
+        let (mut node, state) =
+            startup_claim_node("StartupCallbackFailureNode", reconciliation, behavior);
+
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        node.add_strategy(StartupTraceStrategy::new(
+            strategy_id,
+            instrument_id,
+            client_order_id,
+            trace.clone(),
+        ))
+        .unwrap();
+        *state.mass_status.lock() = Some(startup_claim_mass_status(vec![test_order_report(
+            account_id,
+            client_order_id,
+            VenueOrderId::from("V-EXT"),
+            OrderStatus::Accepted,
+        )]));
+
+        // The failure latches as reconciliation publishes its raw reports, or else during connection
+        let reconciles = matches!(behavior, StartupMassStatusBehavior::Available);
+        let raw_pattern: msgbus::MStr<msgbus::Pattern> =
+            MessagingSwitchboard::reconciliation_raw_order_status_report_topic().into();
+
+        let raw_handler = ShareableMessageHandler::from_typed(|_: &OrderStatusReport| {
+            latch_publication_failure();
+        });
+
+        let instrument_subscription = if reconciles {
+            msgbus::subscribe_any(raw_pattern, raw_handler.clone(), None);
+            None
+        } else {
+            *state.connect_instrument.lock() = Some(InstrumentAny::CryptoPerpetual(instrument));
+            let handler = TypedHandler::from(|_: &InstrumentAny| latch_publication_failure());
+            Some(InstrumentSubscription::new(
+                get_instruments_pattern(instrument_id.venue),
+                handler,
+            ))
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            node.run_with_mode(NodeRunMode::Hosted),
+        )
+        .await
+        .unwrap();
+
+        if reconciles {
+            msgbus::unsubscribe_any(raw_pattern, &raw_handler);
+        }
+
+        drop(instrument_subscription);
+        let error = result.unwrap_err();
+        let failure = actor::callback_failure();
+        let trader_state = node.kernel().trader().borrow().state();
+        let strategy_state = component_state(&strategy_id.inner()).unwrap();
+        let order_status = node
+            .kernel()
+            .cache()
+            .borrow()
+            .order(&client_order_id)
+            .map(|order| order.status());
+        node.dispose();
+
+        assert_eq!(error.to_string(), "Callback publication unwound");
+        assert_eq!(
+            error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert_eq!(failure, Some(CallbackDispatchError::PublicationUnwound));
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert_eq!(trader_state, ComponentState::Ready);
+        assert_eq!(strategy_state, ComponentState::Ready);
+        assert_eq!(*trace.borrow(), Vec::<String>::new());
+        // Reconciliation finishes its correction after the failure latches
+        assert_eq!(order_status, reconciles.then_some(OrderStatus::Accepted));
+        assert_eq!(
+            state.mass_status_requested.load(Ordering::Relaxed),
+            reconciles
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_run_startup_callback_failure_skips_next_mass_status() {
+        let (builder, state) = startup_claim_builder(
+            "StartupCallbackFailureNextClientNode",
+            true,
+            StartupMassStatusBehavior::Available,
+        );
+        let next_client_id = ClientId::from("NEXT");
+        let next_account_id = AccountId::from("NEXT-001");
+        let next_venue = Venue::from("NEXT");
+        let next_state = StartupMassStatusClientState::default();
+        let next_factory = StartupMassStatusExecutionClientFactory::new(
+            next_state.clone(),
+            StartupMassStatusBehavior::Available,
+        )
+        .with_identity(next_client_id, next_account_id, next_venue);
+        let mut node = builder
+            .add_exec_client(
+                Some("next".to_string()),
+                Box::new(next_factory),
+                Box::new(StartupMassStatusExecutionClientConfig),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        add_reconciliation_test_state(&node);
+
+        // The node requests mass status in client registration order, which varies between runs
+        let client_ids = node.kernel().exec_engine().borrow().client_ids();
+        let (first_state, second_state, account_id, venue) = if client_ids[0] == next_client_id {
+            (next_state, state, next_account_id, next_venue)
+        } else {
+            let account_id = AccountId::from("BLOCKING-REPORT-001");
+            let venue = crypto_perpetual_ethusdt().id().venue;
+            (state, next_state, account_id, venue)
+        };
+
+        let report = test_order_report(
+            account_id,
+            ClientOrderId::from("O-EXT"),
+            VenueOrderId::from("V-EXT"),
+            OrderStatus::Accepted,
+        );
+        let mut mass_status =
+            ExecutionMassStatus::new(client_ids[0], account_id, venue, UnixNanos::default(), None);
+        mass_status.add_order_reports(vec![report]);
+        *first_state.mass_status.lock() = Some(mass_status);
+
+        let raw_pattern: msgbus::MStr<msgbus::Pattern> =
+            MessagingSwitchboard::reconciliation_raw_order_status_report_topic().into();
+
+        let raw_handler = ShareableMessageHandler::from_typed(|_: &OrderStatusReport| {
+            latch_publication_failure();
+        });
+
+        msgbus::subscribe_any(raw_pattern, raw_handler.clone(), None);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            node.run_with_mode(NodeRunMode::Hosted),
+        )
+        .await
+        .unwrap();
+
+        msgbus::unsubscribe_any(raw_pattern, &raw_handler);
+        let error = result.unwrap_err();
+        let trader_state = node.kernel().trader().borrow().state();
+        node.dispose();
+
+        assert_eq!(
+            error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert_eq!(client_ids.len(), 2);
+        assert!(first_state.mass_status_requested.load(Ordering::Relaxed));
+        assert!(!second_state.mass_status_requested.load(Ordering::Relaxed));
+        assert_eq!(trader_state, ComponentState::Ready);
+    }
+
+    #[rstest]
+    #[case::manual(None)]
+    #[case::hosted(Some(NodeRunMode::Hosted))]
     #[tokio::test]
-    async fn test_strategy_start_failure_stops_partial_start_and_disposes_resources() {
+    async fn test_strategy_start_failure_stops_partial_start_and_disposes_resources(
+        #[case] mode: Option<NodeRunMode>,
+    ) {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
                 reconciliation: false,
                 ..Default::default()
             },
+            delay_post_stop: Duration::ZERO,
             timeout_disconnection: Duration::from_millis(50),
             ..Default::default()
         };
@@ -2985,12 +4539,15 @@ pub(crate) mod serial_tests {
             config,
             StartupMassStatusBehavior::Unavailable,
         );
-        node.add_strategy(TestStrategy::new(StrategyConfig {
+
+        let strategy = TestStrategy::new(StrategyConfig {
             strategy_id: Some(StrategyId::from("MANAGED-STOP-001")),
             manage_stop: true,
             ..Default::default()
-        }))
-        .unwrap();
+        });
+
+        let stop_count = strategy.stop_count.clone();
+        node.add_strategy(strategy).unwrap();
 
         node.add_strategy(FailingStartStrategy::new(StrategyConfig {
             strategy_id: Some(StrategyId::from("FAILING-START-001")),
@@ -3000,8 +4557,12 @@ pub(crate) mod serial_tests {
         .unwrap();
 
         let handle = node.handle();
+        let result = match mode {
+            Some(mode) => node.run_with_mode(mode).await,
+            None => node.start().await,
+        };
 
-        let err = node.start().await.expect_err("strategy start should fail");
+        let err = result.expect_err("strategy start should fail");
 
         assert!(
             err.to_string()
@@ -3009,6 +4570,8 @@ pub(crate) mod serial_tests {
             "unexpected error: {err:#}"
         );
         assert_eq!(handle.state(), NodeState::Stopped);
+        assert_eq!(stop_count.get(), 1);
+        assert!(state.disconnect_attempted.load(Ordering::Relaxed));
         assert!(!state.connected.load(Ordering::Relaxed));
         assert!(node.kernel().trader().borrow().is_stopped());
         assert_eq!(node.kernel().trader().borrow().component_count(), 2);
@@ -3151,10 +4714,9 @@ pub(crate) mod serial_tests {
             .expect_err("data client disconnect should fail");
         node.dispose();
 
-        assert!(
-            err.to_string()
-                .contains("simulated data client disconnect failure"),
-            "unexpected error: {err:#}"
+        assert_eq!(
+            err.to_string(),
+            "Failed to disconnect data clients: FAILING-DISCONNECT-DATA"
         );
         assert!(data_state.disconnect_attempted.load(Ordering::Relaxed));
         assert!(exec_state.disconnect_attempted.load(Ordering::Relaxed));
@@ -3199,80 +4761,24 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
-    #[tokio::test]
-    async fn test_start_aborts_startup_when_mass_status_errors() {
-        let config = LiveNodeConfig {
-            exec_engine: LiveExecutionEngineConfig {
-                reconciliation: true,
-                ..Default::default()
-            },
-            timeout_disconnection: Duration::from_millis(50),
-            ..Default::default()
-        };
-
-        let (mut node, state) = live_node_with_startup_mass_status_client(
-            "StartStartupMassStatusErrorNode",
-            config,
-            StartupMassStatusBehavior::Error,
-        );
-        let handle = node.handle();
-
-        let err = node.start().await.expect_err("start should fail");
-        let err = format!("{err:#}");
-
-        assert!(
-            err.contains("Failed to get mass status from") && err.contains("mass status failed"),
-            "unexpected error: {err}"
-        );
-        assert!(state.mass_status_requested.load(Ordering::Relaxed));
-        assert_eq!(handle.state(), NodeState::Stopped);
-        assert!(!state.connected.load(Ordering::Relaxed));
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_run_aborts_startup_when_mass_status_errors() {
-        let config = LiveNodeConfig {
-            exec_engine: LiveExecutionEngineConfig {
-                reconciliation: true,
-                ..Default::default()
-            },
-            timeout_disconnection: Duration::from_millis(50),
-            ..Default::default()
-        };
-
-        let (mut node, state) = live_node_with_startup_mass_status_client(
-            "StartupMassStatusErrorNode",
-            config,
-            StartupMassStatusBehavior::Error,
-        );
-        let handle = node.handle();
-
-        let err = node.run().await.expect_err("run should fail");
-        let err = format!("{err:#}");
-
-        assert!(
-            err.contains("Failed to get mass status from") && err.contains("mass status failed"),
-            "unexpected error: {err}"
-        );
-        assert!(state.mass_status_requested.load(Ordering::Relaxed));
-        assert_eq!(handle.state(), NodeState::Stopped);
-        assert!(!state.connected.load(Ordering::Relaxed));
-    }
-
-    #[rstest]
+    #[case::expired(Duration::ZERO, false)]
+    #[case::pending(Duration::from_millis(50), true)]
     #[cfg_attr(
         not(all(feature = "simulation", madsim)),
         tokio::test(flavor = "current_thread")
     )]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
-    async fn test_startup_reconciliation_times_out_waiting_for_mass_status() {
+    async fn test_startup_reconciliation_times_out_waiting_for_mass_status(
+        #[case] timeout: Duration,
+        #[case] requested: bool,
+        #[values(false, true)] run: bool,
+    ) {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
                 reconciliation: true,
                 ..Default::default()
             },
-            timeout_reconciliation: Duration::from_millis(50),
+            timeout_reconciliation: timeout,
             timeout_disconnection: Duration::from_millis(50),
             ..Default::default()
         };
@@ -3284,7 +4790,14 @@ pub(crate) mod serial_tests {
         );
         let handle = node.handle();
 
-        let result = dst::time::timeout(Duration::from_secs(1), node.run()).await;
+        let result = dst::time::timeout(Duration::from_secs(1), async {
+            if run {
+                node.run().await
+            } else {
+                node.start().await
+            }
+        })
+        .await;
 
         assert!(
             result.is_ok(),
@@ -3292,72 +4805,204 @@ pub(crate) mod serial_tests {
         );
         let err = result
             .unwrap()
-            .expect_err("run should fail on startup reconciliation timeout");
+            .expect_err("startup should fail on reconciliation timeout");
         let err = format!("{err:#}");
-        assert!(
-            err.contains("Startup reconciliation timeout reached"),
-            "unexpected error: {err}"
+
+        let expected = if requested {
+            format!(
+                "Startup reconciliation timeout reached while requesting mass status from {}",
+                StartupMassStatusExecutionClient::CLIENT_ID,
+            )
+        } else {
+            "Startup reconciliation timeout reached".to_string()
+        };
+
+        assert_eq!(err, expected);
+        assert_eq!(
+            state.mass_status_requested.load(Ordering::Relaxed),
+            requested
         );
-        assert!(state.mass_status_requested.load(Ordering::Relaxed));
+        assert!(state.disconnect_attempted.load(Ordering::Relaxed));
         assert_eq!(handle.state(), NodeState::Stopped);
         assert!(!state.connected.load(Ordering::Relaxed));
     }
 
-    // The maintenance dispatcher is a single `select!` arm in `LiveNode::run`
-    // that fires up to six periodic tasks. With reconciliation disabled, the
-    // only sub-second-cadenced task that can fire in a short test window is
-    // the own-books audit (interval is `Option<f64>` seconds). Configuring it
-    // at 0.1s and holding the node Running for ~250ms guarantees the
-    // maintenance arm is polled multiple times and dispatches at least one
-    // body. If the dispatcher panics, deadlocks the cache `borrow_mut()`, or
-    // otherwise breaks the loop, `run()` will not return cleanly.
+    #[rstest]
+    #[case::start(false)]
+    #[case::run(true)]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_startup_reconciliation_shares_deadline_across_clients(#[case] run: bool) {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            timeout_reconciliation: Duration::from_millis(100),
+            delay_post_stop: Duration::ZERO,
+            ..Default::default()
+        };
+
+        let mut builder = LiveNodeBuilder::from_config(config).unwrap();
+
+        let states = [("ALPHA", "ALPHA-001"), ("BETA", "BETA-001")].map(|(venue, account_id)| {
+            let state = StartupMassStatusClientState {
+                mass_status_delay: Duration::from_millis(60),
+                ..Default::default()
+            };
+
+            (Venue::from(venue), AccountId::from(account_id), state)
+        });
+
+        for (venue, account_id, state) in &states {
+            let factory = StartupMassStatusExecutionClientFactory::new(
+                state.clone(),
+                StartupMassStatusBehavior::Unavailable,
+            )
+            .with_identity(ClientId::from(venue.as_str()), *account_id, *venue);
+
+            builder = builder
+                .add_exec_client(
+                    Some(venue.to_string()),
+                    Box::new(factory),
+                    Box::new(StartupMassStatusExecutionClientConfig),
+                )
+                .unwrap();
+        }
+
+        let mut node = builder.build().unwrap();
+        let [_, last_client]: [ClientId; 2] = node
+            .kernel()
+            .exec_engine
+            .borrow()
+            .client_ids()
+            .try_into()
+            .unwrap();
+
+        let quantity_on_start = Rc::new(Cell::new(None));
+        node.add_strategy(PositionStartupStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            handle: node.handle(),
+            quantity_on_start: quantity_on_start.clone(),
+        })
+        .unwrap();
+
+        let error = dst::time::timeout(Duration::from_secs(1), async {
+            if run {
+                node.run().await
+            } else {
+                node.start().await
+            }
+        })
+        .await
+        .expect("startup should finish within the test timeout")
+        .expect_err("both requests must share the startup reconciliation deadline");
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Startup reconciliation timeout reached while requesting mass status from {last_client}"
+            )
+        );
+        assert_eq!(quantity_on_start.get(), None);
+        assert_eq!(node.state(), NodeState::Stopped);
+
+        for (_, _, state) in states {
+            assert!(state.mass_status_requested.load(Ordering::Relaxed));
+            assert!(state.disconnect_attempted.load(Ordering::Relaxed));
+            assert!(!state.connected.load(Ordering::Relaxed));
+        }
+    }
+
     #[rstest]
     #[tokio::test(flavor = "current_thread")]
-    async fn test_maintenance_dispatcher_runs_while_running() {
+    async fn test_maintenance_dispatcher_audits_stale_own_book_orders() {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
                 reconciliation: false,
                 own_books_audit_interval_secs: Some(0.1),
                 ..Default::default()
             },
-            delay_post_stop: Duration::from_millis(50),
+            delay_post_stop: Duration::ZERO,
             ..Default::default()
         };
 
         let mut node = LiveNode::build("MaintenanceTestNode".to_string(), Some(config)).unwrap();
         let handle = node.handle();
+        let cache = node.kernel().cache();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let instrument_id = instrument.id();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(ClientOrderId::from("O-STALE-OWN-BOOK"))
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("3000.00"))
+            .build();
+        let client_order_id = order.client_order_id();
 
-        let stop_handle = handle.clone();
+        let driver = async {
+            wait_until_async(|| async { handle.is_running() }, Duration::from_secs(2)).await;
 
-        tokio::spawn(async move {
+            {
+                let mut cache = cache.borrow_mut();
+                cache.add_instrument(instrument).unwrap();
+                // No cached order owns this entry, so the next audit must remove it
+                cache.update_own_order_book(&order);
+                assert!(
+                    cache
+                        .own_order_book(&instrument_id)
+                        .unwrap()
+                        .is_order_in_book(&client_order_id)
+                );
+            }
+
             wait_until_async(
-                || async { stop_handle.is_running() },
-                Duration::from_secs(5),
+                || async {
+                    !cache
+                        .borrow()
+                        .own_order_book(&instrument_id)
+                        .unwrap()
+                        .is_order_in_book(&client_order_id)
+                },
+                Duration::from_secs(2),
             )
             .await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            stop_handle.stop();
-        });
 
-        let result = tokio::time::timeout(Duration::from_secs(5), node.run()).await;
+            handle.stop();
+        };
 
-        assert!(result.is_ok(), "run() should complete within timeout");
-        assert!(
-            result.unwrap().is_ok(),
-            "run() should succeed after maintenance dispatcher fires"
-        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(node.run(), driver)
+        })
+        .await
+        .expect("maintenance removes the stale entry before shutdown");
+
+        result.unwrap();
+
         assert_eq!(handle.state(), NodeState::Stopped);
+        assert_eq!(
+            cache
+                .borrow()
+                .own_order_book(&instrument_id)
+                .unwrap()
+                .bids()
+                .count(),
+            0
+        );
     }
 
     #[rstest]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn test_queue_monitor_unset_does_not_publish() {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
                 reconciliation: false,
                 ..Default::default()
             },
-            delay_post_stop: Duration::from_millis(50),
+            delay_post_stop: Duration::ZERO,
             ..Default::default()
         };
 
@@ -3383,14 +5028,26 @@ pub(crate) mod serial_tests {
                 Duration::from_secs(5),
             )
             .await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            get_data_event_sender()
+                .send(crate::dispatch_fixtures::stub_data_event())
+                .unwrap();
+            wait_until_async(
+                || async {
+                    let snapshot = stop_handle.metrics_snapshot();
+                    snapshot.data_events.dispatched == 1
+                        && snapshot.elapsed_ns > snapshot.data_events.last_dispatch_at_ns
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+
             stop_handle.stop();
         });
 
-        let result = tokio::time::timeout(Duration::from_secs(5), node.run()).await;
-
-        assert!(result.is_ok(), "run() should complete within timeout");
-        assert!(result.unwrap().is_ok(), "run() should succeed");
+        tokio::time::timeout(Duration::from_secs(5), node.run())
+            .await
+            .expect("run should reach the maintenance tick after dispatch")
+            .unwrap();
         assert_eq!(handle.state(), NodeState::Stopped);
         assert!(received.borrow().is_empty());
         msgbus::get_message_bus().borrow_mut().dispose();
@@ -3495,7 +5152,7 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn test_continuous_report_reconciliation_serializes_open_and_position_requests() {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
@@ -3505,7 +5162,7 @@ pub(crate) mod serial_tests {
                 position_check_interval_secs: Some(0.1),
                 ..Default::default()
             },
-            delay_post_stop: Duration::from_millis(50),
+            delay_post_stop: Duration::ZERO,
             ..Default::default()
         };
 
@@ -3538,20 +5195,19 @@ pub(crate) mod serial_tests {
                 Duration::from_secs(5),
             )
             .await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let elapsed_ns = stop_handle.metrics_snapshot().elapsed_ns;
+            wait_until_async(
+                || async { stop_handle.metrics_snapshot().elapsed_ns > elapsed_ns },
+                Duration::from_secs(5),
+            )
+            .await;
             stop_handle.stop();
         });
 
-        let result = tokio::time::timeout(Duration::from_secs(2), node.run()).await;
-
-        assert!(
-            result.is_ok(),
-            "run() should not block while a report request is pending"
-        );
-        assert!(
-            result.unwrap().is_ok(),
-            "run() should stop cleanly after serializing report reconciliation"
-        );
+        tokio::time::timeout(Duration::from_secs(5), node.run())
+            .await
+            .expect("run should reach the next maintenance tick with an open report pending")
+            .unwrap();
         assert!(blocking_order_report_requested.load(Ordering::Relaxed));
         assert!(!position_report_requested.load(Ordering::Relaxed));
         assert!(!query_order_received.load(Ordering::Relaxed));
@@ -3714,13 +5370,8 @@ pub(crate) mod serial_tests {
             let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
             let topic = switchboard::get_instrument_topic(instrument.id());
             msgbus::publish_instrument(topic, &instrument);
+            assert!(instrument_observed.load(Ordering::Relaxed));
             order_report_release.notify_one();
-
-            wait_until_async(
-                || async { instrument_observed.load(Ordering::Relaxed) },
-                Duration::from_secs(5),
-            )
-            .await;
             stop_handle.stop();
         });
 
@@ -3732,7 +5383,7 @@ pub(crate) mod serial_tests {
         );
         assert!(
             result.unwrap().is_ok(),
-            "run() should stop cleanly after flushing deferred instrument updates"
+            "run() should stop cleanly after delivering instrument updates"
         );
         assert!(blocking_order_report_requested.load(Ordering::Relaxed));
         assert!(instrument_received.load(Ordering::Relaxed));
@@ -3790,13 +5441,8 @@ pub(crate) mod serial_tests {
             let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
             let topic = switchboard::get_instrument_topic(instrument.id());
             msgbus::publish_instrument(topic, &instrument);
+            assert!(instrument_observed.load(Ordering::Relaxed));
             position_report_release.notify_one();
-
-            wait_until_async(
-                || async { instrument_observed.load(Ordering::Relaxed) },
-                Duration::from_secs(5),
-            )
-            .await;
             stop_handle.stop();
         });
 
@@ -3808,7 +5454,7 @@ pub(crate) mod serial_tests {
         );
         assert!(
             result.unwrap().is_ok(),
-            "run() should stop cleanly after flushing deferred instrument updates"
+            "run() should stop cleanly after delivering instrument updates"
         );
         assert!(position_report_requested.load(Ordering::Relaxed));
         assert!(instrument_received.load(Ordering::Relaxed));
@@ -3877,6 +5523,741 @@ pub(crate) mod serial_tests {
         assert!(!blocking_order_report_requested.load(Ordering::Relaxed));
         assert!(position_report_requested.load(Ordering::Relaxed));
         assert_eq!(handle.state(), NodeState::Stopped);
+    }
+
+    const REPORT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+    fn shutdown_report_test_config(
+        open_check_interval_secs: Option<f64>,
+        position_check_interval_secs: Option<f64>,
+    ) -> LiveNodeConfig {
+        LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: false,
+                inflight_check_interval_ms: 0,
+                inflight_check_threshold_ms: 0,
+                open_check_interval_secs,
+                open_check_lookback_mins: None,
+                open_check_threshold_ms: 0,
+                open_check_missing_retries: 1,
+                open_check_open_only: false,
+                max_single_order_queries_per_cycle: 1,
+                single_order_query_delay_ms: 0,
+                position_check_interval_secs,
+                ..Default::default()
+            },
+            timeout_reconciliation: Duration::from_secs(10),
+            delay_post_stop: Duration::from_secs(5),
+            logging: LoggerConfig {
+                bypass_logging: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    async fn yield_until(mut condition: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+
+        while !condition() {
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "Timed out waiting for condition"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_open_report_completed_during_shutdown_applies_without_targeted_query() {
+        let state = BlockingReportClientState::default();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let client_order_id = ClientOrderId::from("O-SHUTDOWN-OPEN");
+        let venue_order_id = VenueOrderId::from("V-SHUTDOWN-OPEN");
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            ClientId::from("BLOCKING-REPORT"),
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        )
+        .with_order_reports(vec![canceled_order_report(client_order_id, venue_order_id)]);
+        let mut factory = factory;
+        factory.report_release = Some(release.clone());
+        let mut node = reconciliation_node(
+            "ShutdownOpenReportNode",
+            shutdown_report_test_config(Some(REPORT_CHECK_INTERVAL.as_secs_f64()), None),
+            factory,
+        );
+        add_accepted_test_order(
+            &node,
+            client_order_id,
+            venue_order_id,
+            ClientId::from("BLOCKING-REPORT"),
+        );
+        // Absent from the bulk report: reconciling it would issue a targeted
+        // query, so the empty targeted assertion below pins the follow-up
+        // suppression rather than holding vacuously.
+        let missing_client_order_id = ClientOrderId::from("O-SHUTDOWN-OPEN-MISSING");
+        add_accepted_test_order(
+            &node,
+            missing_client_order_id,
+            VenueOrderId::from("V-SHUTDOWN-OPEN-MISSING"),
+            ClientId::from("BLOCKING-REPORT"),
+        );
+        let strategy_id = node
+            .kernel()
+            .cache()
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .strategy_id();
+        let event_topic = switchboard::get_event_order_topic(strategy_id);
+        let (event_handler, event_saver) =
+            nautilus_common::msgbus::stubs::get_typed_message_saving_handler::<OrderEventAny>(None);
+        msgbus::subscribe_order_events(event_topic.into(), event_handler.clone(), None);
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let requested = state.bulk_order_report_requested.clone();
+        let cache = node.kernel().cache();
+
+        let driver = async move {
+            yield_until(|| driver_handle.is_running()).await;
+            tokio::time::advance(REPORT_CHECK_INTERVAL).await;
+            yield_until(|| requested.load(Ordering::Relaxed)).await;
+            driver_handle.stop();
+            tokio::time::advance(REPORT_CHECK_INTERVAL).await;
+            yield_until(|| driver_handle.state() == NodeState::ShuttingDown).await;
+            release.notify_one();
+            yield_until(|| {
+                cache.borrow().order(&client_order_id).unwrap().status() == OrderStatus::Canceled
+            })
+            .await;
+
+            tokio::time::advance(Duration::from_secs(5)).await;
+        };
+
+        let (result, ()) = tokio::join!(node.run(), driver);
+        msgbus::unsubscribe_order_events(event_topic.into(), &event_handler);
+
+        assert!(result.is_ok());
+        assert_eq!(
+            node.kernel()
+                .cache()
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Canceled,
+        );
+        assert!(!event_saver.get_messages().is_empty());
+        assert!(state.targeted_order_report_ids.lock().is_empty());
+
+        node.exec_manager_mut()
+            .register_inflight(missing_client_order_id, UUID4::new());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let inflight = node.exec_manager_mut().check_inflight_orders();
+        assert!(
+            inflight.queries.iter().any(|cmd| matches!(
+                cmd,
+                TradingCommand::QueryOrder(query)
+                    if query.client_order_id == missing_client_order_id
+            )),
+            "targeted-query marker was not cleaned when the follow-up was suppressed",
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_targeted_report_completed_during_shutdown_is_applied() {
+        let state = BlockingReportClientState::default();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let client_order_id = ClientOrderId::from("O-SHUTDOWN-TARGETED");
+        let venue_order_id = VenueOrderId::from("V-SHUTDOWN-TARGETED");
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            ClientId::from("BLOCKING-REPORT"),
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        )
+        .with_order_reports(Vec::new())
+        .with_targeted_order_report(canceled_order_report(client_order_id, venue_order_id))
+        .with_targeted_report_release(release.clone());
+        let mut node = reconciliation_node(
+            "ShutdownTargetedReportNode",
+            shutdown_report_test_config(Some(REPORT_CHECK_INTERVAL.as_secs_f64()), None),
+            factory,
+        );
+        add_accepted_test_order(
+            &node,
+            client_order_id,
+            venue_order_id,
+            ClientId::from("BLOCKING-REPORT"),
+        );
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let targeted_ids = state.targeted_order_report_ids.clone();
+        let cache = node.kernel().cache();
+
+        let driver = async move {
+            yield_until(|| driver_handle.is_running()).await;
+            tokio::time::advance(REPORT_CHECK_INTERVAL).await;
+            yield_until(|| !targeted_ids.lock().is_empty()).await;
+            driver_handle.stop();
+            tokio::time::advance(REPORT_CHECK_INTERVAL).await;
+            yield_until(|| driver_handle.state() == NodeState::ShuttingDown).await;
+            release.notify_one();
+            yield_until(|| {
+                cache.borrow().order(&client_order_id).unwrap().status() == OrderStatus::Canceled
+            })
+            .await;
+
+            tokio::time::advance(Duration::from_secs(5)).await;
+        };
+
+        let (result, ()) = tokio::join!(node.run(), driver);
+
+        assert!(result.is_ok());
+        assert_eq!(
+            node.kernel()
+                .cache()
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Canceled,
+        );
+        assert_eq!(
+            state.targeted_order_report_ids.lock().as_slice(),
+            &[client_order_id]
+        );
+
+        node.exec_manager_mut()
+            .register_inflight(client_order_id, UUID4::new());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let inflight = node.exec_manager_mut().check_inflight_orders();
+        assert!(
+            inflight.queries.iter().any(|cmd| matches!(
+                cmd,
+                TradingCommand::QueryOrder(query) if query.client_order_id == client_order_id
+            )),
+            "targeted-query marker was not cleaned by reconciliation",
+        );
+    }
+
+    #[rstest]
+    #[case::inline(false, 0)]
+    #[case::worker(true, 0)]
+    #[case::worker_delayed(true, 20_000_000)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_position_report_completed_during_shutdown_does_not_start_fill_report(
+        #[case] worker: bool,
+        #[case] report_cpu_ns: u64,
+    ) {
+        let state = BlockingReportClientState::default();
+        state.report_worker.store(worker, Ordering::Relaxed);
+        state.report_cpu_ns.store(report_cpu_ns, Ordering::Relaxed);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            ClientId::from("BLOCKING-REPORT"),
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        )
+        .with_position_reports(vec![reconciliation_position_report(Quantity::from("1.0"))]);
+        let mut factory = factory;
+        factory.report_release = Some(release.clone());
+        let mut node = reconciliation_node(
+            "ShutdownPositionReportNode",
+            shutdown_report_test_config(None, Some(REPORT_CHECK_INTERVAL.as_secs_f64())),
+            factory,
+        );
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let requested = state.position_report_requested.clone();
+        let disposed = state.position_reports_disposed.clone();
+        let finalized = state.position_reports_finalized.clone();
+
+        let driver = async move {
+            yield_until(|| driver_handle.is_running()).await;
+            tokio::time::advance(REPORT_CHECK_INTERVAL).await;
+            yield_until(|| requested.load(Ordering::Relaxed)).await;
+            driver_handle.stop();
+            tokio::time::advance(REPORT_CHECK_INTERVAL).await;
+            yield_until(|| driver_handle.state() == NodeState::ShuttingDown).await;
+            let shutdown_time = tokio::time::Instant::now();
+            release.notify_one();
+            yield_until(|| {
+                if worker {
+                    disposed.load(Ordering::Acquire)
+                } else {
+                    finalized.load(Ordering::Relaxed) == 1
+                }
+            })
+            .await;
+
+            assert_eq!(tokio::time::Instant::now(), shutdown_time);
+
+            tokio::time::advance(Duration::from_secs(5)).await;
+        };
+
+        let (result, ()) = tokio::join!(node.run(), driver);
+
+        assert!(result.is_ok());
+        assert!(state.report_response_returned.load(Ordering::Relaxed));
+        assert_eq!(state.fill_report_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            state.position_reports_finalized.load(Ordering::Relaxed),
+            usize::from(!worker)
+        );
+        assert!(state.position_reports_disposed.load(Ordering::Acquire));
+        assert_eq!(state.report_collections_active.load(Ordering::Relaxed), 0);
+        assert_eq!(handle.state(), NodeState::Stopped);
+    }
+
+    #[rstest]
+    #[case::inline(false)]
+    #[case::worker(true)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_position_fill_report_completed_during_shutdown_is_applied(#[case] worker: bool) {
+        let state = BlockingReportClientState::default();
+        state.report_worker.store(worker, Ordering::Relaxed);
+        let fill_release = Arc::new(tokio::sync::Notify::new());
+        let client_order_id = ClientOrderId::from("O-SHUTDOWN-FILL");
+        let venue_order_id = VenueOrderId::from("V-SHUTDOWN-FILL");
+        let fill = reconciliation_fill_report(
+            client_order_id,
+            venue_order_id,
+            TradeId::from("T-SHUTDOWN-FILL"),
+            Price::from("100.0"),
+            Money::from("0.25 USDT"),
+            UnixNanos::from(1_000_000),
+        );
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            ClientId::from("BLOCKING-REPORT"),
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        )
+        .with_position_reports(vec![reconciliation_position_report(Quantity::from("1.0"))])
+        .with_fill_report_responses([vec![fill]], Some(fill_release.clone()))
+        .with_fill_reports_at_window_end();
+        let mut node = reconciliation_node(
+            "ShutdownPositionFillReportNode",
+            shutdown_report_test_config(None, Some(REPORT_CHECK_INTERVAL.as_secs_f64())),
+            factory,
+        );
+        add_accepted_test_order(
+            &node,
+            client_order_id,
+            venue_order_id,
+            ClientId::from("BLOCKING-REPORT"),
+        );
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let fill_count = state.fill_report_count.clone();
+        let cache = node.kernel().cache();
+
+        let driver = async move {
+            yield_until(|| driver_handle.is_running()).await;
+            tokio::time::advance(REPORT_CHECK_INTERVAL).await;
+            yield_until(|| fill_count.load(Ordering::Relaxed) == 1).await;
+            driver_handle.stop();
+            tokio::time::advance(REPORT_CHECK_INTERVAL).await;
+            yield_until(|| driver_handle.state() == NodeState::ShuttingDown).await;
+            fill_release.notify_one();
+            yield_until(|| {
+                cache.borrow().order(&client_order_id).unwrap().status()
+                    == OrderStatus::PartiallyFilled
+            })
+            .await;
+
+            tokio::time::advance(Duration::from_secs(5)).await;
+        };
+
+        let (result, ()) = tokio::join!(node.run(), driver);
+
+        assert!(result.is_ok());
+        let cache = node.kernel().cache();
+        let cache = cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.filled_qty(), Quantity::from("1.0"));
+        assert!(matches!(order.last_event(), OrderEventAny::Filled(event)
+            if event.trade_id == TradeId::from("T-SHUTDOWN-FILL") && event.last_qty == Quantity::from("1.0")));
+        assert_eq!(
+            *state.fill_reports_finalized.lock(),
+            if worker {
+                vec![TradeId::from("T-SHUTDOWN-FILL")]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(state.report_collections_active.load(Ordering::Relaxed), 0);
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_position_fill_report_completed_before_shutdown_is_applied() {
+        let state = BlockingReportClientState::default();
+        let fill_release = Arc::new(tokio::sync::Notify::new());
+        let client_order_id = ClientOrderId::from("O-BEFORE-SHUTDOWN-FILL");
+        let venue_order_id = VenueOrderId::from("V-BEFORE-SHUTDOWN-FILL");
+        let fill = reconciliation_fill_report(
+            client_order_id,
+            venue_order_id,
+            TradeId::from("T-BEFORE-SHUTDOWN-FILL"),
+            Price::from("100.0"),
+            Money::from("0.25 USDT"),
+            UnixNanos::from(1_000_000),
+        );
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            ClientId::from("BLOCKING-REPORT"),
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        )
+        .with_position_reports(vec![reconciliation_position_report(Quantity::from("1.0"))])
+        .with_fill_report_responses([vec![fill]], Some(fill_release.clone()))
+        .with_fill_reports_at_window_end();
+        let mut node = reconciliation_node(
+            "BeforeShutdownPositionFillReportNode",
+            shutdown_report_test_config(None, Some(REPORT_CHECK_INTERVAL.as_secs_f64())),
+            factory,
+        );
+        add_accepted_test_order(
+            &node,
+            client_order_id,
+            venue_order_id,
+            ClientId::from("BLOCKING-REPORT"),
+        );
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let fill_count = state.fill_report_count.clone();
+        let cache = node.kernel().cache();
+
+        let driver = async move {
+            yield_until(|| driver_handle.is_running()).await;
+            tokio::time::advance(REPORT_CHECK_INTERVAL).await;
+            yield_until(|| fill_count.load(Ordering::Relaxed) == 1).await;
+            fill_release.notify_one();
+            yield_until(|| {
+                cache.borrow().order(&client_order_id).unwrap().status()
+                    == OrderStatus::PartiallyFilled
+            })
+            .await;
+
+            driver_handle.stop();
+            tokio::time::advance(Duration::from_secs(5)).await;
+        };
+
+        let (result, ()) = tokio::join!(node.run(), driver);
+
+        assert!(result.is_ok());
+        let cache = node.kernel().cache();
+        let cache = cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.filled_qty(), Quantity::from("1.0"));
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_position_fill_report_filtered_external_fill_falls_back_after_grace() {
+        let state = BlockingReportClientState::default();
+        let client_order_id = ClientOrderId::from("O-EXTERNAL-FILL");
+        let fill = reconciliation_fill_report(
+            client_order_id,
+            VenueOrderId::from("V-EXTERNAL-FILL"),
+            TradeId::from("T-EXTERNAL-FILL"),
+            Price::from("100.0"),
+            Money::from("0.25 USDT"),
+            UnixNanos::from(1_000_000),
+        );
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            ClientId::from("BLOCKING-REPORT"),
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        )
+        .with_position_reports(vec![reconciliation_position_report(Quantity::from("1.0"))])
+        .with_fill_report_responses([vec![fill.clone()]], None)
+        .with_fill_reports_at_window_end();
+        let mut config = shutdown_report_test_config(None, Some(0.1));
+        config.exec_engine.filter_unclaimed_external_orders = true;
+        let mut node = reconciliation_node("FilteredExternalFillNode", config, factory);
+        let instrument_id = crypto_perpetual_ethusdt().id();
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let cache = node.kernel().cache();
+        let driver_cache = cache.clone();
+        let driver_handle = node.handle();
+        let fill_count = state.fill_report_count.clone();
+        let converged_fill_count = Arc::new(AtomicUsize::new(0));
+        let driver_converged_fill_count = converged_fill_count.clone();
+
+        let driver = async move {
+            wait_until_async(
+                || async {
+                    driver_cache
+                        .borrow()
+                        .positions_open(None, Some(&instrument_id), None, Some(&account_id), None)
+                        .iter()
+                        .map(|position| position.quantity)
+                        .sum::<Quantity>()
+                        == Quantity::from("1.0")
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+
+            driver_converged_fill_count
+                .store(fill_count.load(Ordering::Relaxed), Ordering::Relaxed);
+            driver_handle.stop();
+            tokio::time::advance(Duration::from_secs(5)).await;
+        };
+
+        let (result, ()) = tokio::join!(node.run(), driver);
+
+        assert!(result.is_ok());
+        assert_eq!(converged_fill_count.load(Ordering::Relaxed), 2);
+        assert!(cache.borrow().order(&client_order_id).is_none());
+        assert!(!node.exec_manager().position_contains_fill_report(&fill));
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_open_report_completed_before_shutdown_is_reconciled() {
+        let state = BlockingReportClientState::default();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let client_order_id = ClientOrderId::from("O-BEFORE-SHUTDOWN");
+        let venue_order_id = VenueOrderId::from("V-BEFORE-SHUTDOWN");
+        let missing_client_order_id = ClientOrderId::from("O-BEFORE-SHUTDOWN-MISSING");
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            ClientId::from("BLOCKING-REPORT"),
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        )
+        .with_order_reports(vec![canceled_order_report(client_order_id, venue_order_id)]);
+        let mut factory = factory;
+        factory.report_release = Some(release.clone());
+        let mut node = reconciliation_node(
+            "BeforeShutdownOpenReportNode",
+            shutdown_report_test_config(Some(0.1), None),
+            factory,
+        );
+        add_accepted_test_order(
+            &node,
+            client_order_id,
+            venue_order_id,
+            ClientId::from("BLOCKING-REPORT"),
+        );
+        add_accepted_test_order(
+            &node,
+            missing_client_order_id,
+            VenueOrderId::from("V-BEFORE-SHUTDOWN-MISSING"),
+            ClientId::from("BLOCKING-REPORT"),
+        );
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let requested = state.bulk_order_report_requested.clone();
+        let targeted_ids = state.targeted_order_report_ids.clone();
+
+        let driver = async move {
+            wait_until_async(
+                || async { requested.load(Ordering::Relaxed) },
+                Duration::from_secs(1),
+            )
+            .await;
+            release.notify_one();
+            wait_until_async(
+                || async { !targeted_ids.lock().is_empty() },
+                Duration::from_secs(1),
+            )
+            .await;
+            driver_handle.stop();
+            tokio::time::advance(Duration::from_secs(5)).await;
+        };
+
+        let (result, ()) = tokio::join!(node.run(), driver);
+
+        assert!(result.is_ok());
+        assert_eq!(
+            node.kernel()
+                .cache()
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Canceled,
+        );
+        assert_eq!(
+            state.targeted_order_report_ids.lock().as_slice(),
+            &[missing_client_order_id],
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_report_timeout_during_shutdown_runs_cancellation_cleanup() {
+        let state = BlockingReportClientState::default();
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            ClientId::from("BLOCKING-REPORT"),
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        );
+        let mut config = shutdown_report_test_config(Some(0.1), None);
+        config.timeout_reconciliation = Duration::from_millis(250);
+        let mut node = reconciliation_node("ShutdownReportTimeoutNode", config, factory);
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let requested = state.bulk_order_report_requested.clone();
+        let instrument_received = state.instrument_received.clone();
+
+        let driver = async move {
+            wait_until_async(
+                || async { requested.load(Ordering::Relaxed) },
+                Duration::from_secs(1),
+            )
+            .await;
+            let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+            msgbus::publish_instrument(
+                switchboard::get_instrument_topic(instrument.id()),
+                &instrument,
+            );
+            driver_handle.stop();
+            wait_until_async(
+                || async { driver_handle.state() == NodeState::ShuttingDown },
+                Duration::from_secs(1),
+            )
+            .await;
+            tokio::time::advance(Duration::from_millis(250)).await;
+            wait_until_async(
+                || async { instrument_received.load(Ordering::Relaxed) },
+                Duration::from_secs(1),
+            )
+            .await;
+            tokio::time::advance(Duration::from_secs(5)).await;
+        };
+
+        let (result, ()) = tokio::join!(node.run(), driver);
+
+        assert!(result.is_ok());
+        assert!(state.instrument_received.load(Ordering::Relaxed));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_dropping_hosted_run_releases_pending_inline_report() {
+        let client_id = ClientId::from("BLOCKING-REPORT");
+        let report = canceled_order_report(
+            ClientOrderId::from("O-ABANDONED"),
+            VenueOrderId::from("V-ABANDONED"),
+        );
+        let state = BlockingReportClientState::default();
+        let mut factory = BlockingReportExecutionClientFactory::configurable(
+            client_id,
+            report.account_id,
+            state.clone(),
+        )
+        .with_order_reports(vec![report.clone()]);
+        factory.report_release = Some(Arc::new(tokio::sync::Notify::new()));
+        factory.report_release_once = true;
+        let mut node = reconciliation_node(
+            "AbandonedReportNode",
+            shutdown_report_test_config(Some(REPORT_CHECK_INTERVAL.as_secs_f64()), None),
+            factory,
+        );
+        let handle = node.handle();
+        let engine = Rc::clone(node.kernel().exec_engine());
+        let command = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(0.into())
+            .open_only(true)
+            .build()
+            .unwrap();
+
+        let collect = || {
+            engine
+                .borrow()
+                .get_client(&client_id)
+                .unwrap()
+                .generate_order_status_reports(&command)
+                .now_or_never()
+                .expect("only the first inline report waits for release")
+        };
+
+        assert!(!actor::callbacks_queued());
+        let mut run = Box::pin(node.run_with_mode(NodeRunMode::Hosted));
+        tokio::select! {
+            result = &mut run => panic!("hosted run ended before its report was held: {result:?}"),
+            () = wait_until_async(
+                || async { state.bulk_order_report_requested.load(Ordering::Relaxed) },
+                Duration::from_secs(5),
+            ) => {}
+        }
+
+        assert!(actor::callbacks_queued());
+        assert_eq!(
+            collect().unwrap_err().to_string(),
+            "BLOCKING-REPORT report collection is already running"
+        );
+        assert_eq!(state.report_collections_active.load(Ordering::Relaxed), 1);
+
+        handle.stop();
+        drop(run);
+        assert!(!actor::callbacks_queued());
+
+        assert_eq!(handle.state(), NodeState::Running);
+        assert_eq!(state.report_collections_active.load(Ordering::Relaxed), 0);
+        assert!(!state.report_response_returned.load(Ordering::Relaxed));
+        assert_eq!(collect().unwrap(), vec![report]);
+
+        {
+            let mut engine = engine.borrow_mut();
+            let client = engine.get_client_adapter_mut(&client_id).unwrap();
+            assert!(client.is_connected());
+            client.disconnect().now_or_never().unwrap().unwrap();
+            assert!(!client.is_connected());
+        }
+
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_report_pending_at_shutdown_deadline_runs_cancellation_cleanup() {
+        let state = BlockingReportClientState::default();
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            ClientId::from("BLOCKING-REPORT"),
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        );
+        let mut node = reconciliation_node(
+            "ShutdownPendingReportNode",
+            shutdown_report_test_config(Some(0.1), None),
+            factory,
+        );
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let requested = state.bulk_order_report_requested.clone();
+
+        let driver = async move {
+            wait_until_async(
+                || async { requested.load(Ordering::Relaxed) },
+                Duration::from_secs(1),
+            )
+            .await;
+            let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+            msgbus::publish_instrument(
+                switchboard::get_instrument_topic(instrument.id()),
+                &instrument,
+            );
+            driver_handle.stop();
+            wait_until_async(
+                || async { driver_handle.state() == NodeState::ShuttingDown },
+                Duration::from_secs(1),
+            )
+            .await;
+            tokio::time::advance(Duration::from_secs(5)).await;
+        };
+
+        let (result, ()) = tokio::join!(node.run(), driver);
+
+        assert!(result.is_ok());
+        assert!(state.instrument_received.load(Ordering::Relaxed));
     }
 
     #[rstest]
@@ -4066,7 +6447,8 @@ pub(crate) mod serial_tests {
             VenueOrderId::from("V-TARGETED-C"),
             client_id,
         );
-        node.exec_manager_mut().register_inflight(order_a);
+        node.exec_manager_mut()
+            .register_inflight(order_a, UUID4::new());
         assert_eq!(
             node.kernel()
                 .cache
@@ -4248,7 +6630,7 @@ pub(crate) mod serial_tests {
 
     #[rstest]
     #[tokio::test(start_paused = true)]
-    async fn test_timed_out_report_task_flushes_deferred_instrument_update() {
+    async fn test_instrument_update_is_delivered_while_report_task_is_pending() {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
                 reconciliation: false,
@@ -4269,7 +6651,7 @@ pub(crate) mod serial_tests {
         );
         let mut node = LiveNodeBuilder::from_config(config)
             .unwrap()
-            .with_name("ReportTimeoutInstrumentFlushNode")
+            .with_name("ReportPendingInstrumentUpdateNode")
             .add_exec_client(
                 Some("blocking-report".to_string()),
                 Box::new(factory),
@@ -4292,11 +6674,7 @@ pub(crate) mod serial_tests {
             let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
             let topic = switchboard::get_instrument_topic(instrument.id());
             msgbus::publish_instrument(topic, &instrument);
-            wait_until_async(
-                || async { instrument_received.load(Ordering::Relaxed) },
-                Duration::from_secs(1),
-            )
-            .await;
+            assert!(instrument_received.load(Ordering::Relaxed));
             stop_handle.stop();
         });
 
@@ -4304,11 +6682,282 @@ pub(crate) mod serial_tests {
 
         assert!(
             result.is_ok(),
-            "timeout cancellation should flush deferred instruments"
+            "instrument delivery should succeed while a report task is pending"
         );
         assert!(result.unwrap().is_ok());
         assert!(state.bulk_order_report_requested.load(Ordering::Relaxed));
         assert!(state.instrument_received.load(Ordering::Relaxed));
+        assert_eq!(handle.state(), NodeState::Stopped);
+    }
+
+    #[rstest]
+    #[case::inline(false)]
+    #[case::worker(true)]
+    #[cfg(not(madsim))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_report_timeout_discards_late_cpu_result_and_retries(#[case] worker: bool) {
+        let state = BlockingReportClientState::default();
+        state.report_worker.store(worker, Ordering::Relaxed);
+        state.report_cpu_ns.store(150_000_000, Ordering::Relaxed);
+        let client_id = ClientId::from("BLOCKING-REPORT");
+        let client_order_id = ClientOrderId::from("O-WORKER-TIMEOUT");
+        let venue_order_id = VenueOrderId::from("V-WORKER-TIMEOUT");
+        let mut factory = BlockingReportExecutionClientFactory::configurable(
+            client_id,
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        )
+        .with_order_reports(vec![canceled_order_report(client_order_id, venue_order_id)]);
+        factory.block_every_second_order_report = true;
+        let mut config = reconciliation_node_config(1);
+        config.exec_engine.open_check_interval_secs = Some(0.5);
+        config.timeout_reconciliation = Duration::from_millis(25);
+        let mut node = reconciliation_node("WorkerReportTimeoutNode", config, factory);
+        add_accepted_test_order(&node, client_order_id, venue_order_id, client_id);
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let driver_state = state.clone();
+
+        let driver = async move {
+            wait_until_async(
+                || async { driver_state.bulk_order_report_count.load(Ordering::Relaxed) == 2 },
+                Duration::from_secs(2),
+            )
+            .await;
+            driver_handle.stop();
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(node.run(), driver)
+        })
+        .await
+        .unwrap();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(state.bulk_order_report_count.load(Ordering::Relaxed), 2);
+        assert!(state.report_response_returned.load(Ordering::Relaxed));
+        assert_eq!(state.report_collections_max.load(Ordering::Relaxed), 1);
+        assert_eq!(state.report_collections_active.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            node.kernel()
+                .cache()
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Accepted
+        );
+        assert_eq!(handle.state(), NodeState::Stopped);
+    }
+
+    #[rstest]
+    #[cfg(not(madsim))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_position_report_timeout_discards_late_cpu_result() {
+        let state = BlockingReportClientState::default();
+        state.report_cpu_ns.store(150_000_000, Ordering::Relaxed);
+        let client_id = ClientId::from("BLOCKING-REPORT");
+        let client_order_id = ClientOrderId::from("O-POSITION-TIMEOUT");
+        let venue_order_id = VenueOrderId::from("V-POSITION-TIMEOUT");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fill = reconciliation_fill_report(
+            client_order_id,
+            venue_order_id,
+            TradeId::from("T-POSITION-TIMEOUT"),
+            Price::from("100.0"),
+            Money::from("0.25 USDT"),
+            UnixNanos::from(1_000_000),
+        );
+        let mut factory = BlockingReportExecutionClientFactory::configurable(
+            client_id,
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        )
+        .with_position_reports(vec![reconciliation_position_report(Quantity::from("1.0"))])
+        .with_fill_report_responses([vec![fill]], None)
+        .with_fill_reports_at_window_end();
+        factory.report_release = Some(release.clone());
+        let mut config = reconciliation_node_config(1);
+        config.exec_engine.open_check_interval_secs = None;
+        config.exec_engine.position_check_interval_secs = Some(0.5);
+        config.timeout_reconciliation = Duration::from_millis(25);
+        let mut node = reconciliation_node("PositionReportTimeoutNode", config, factory);
+        add_accepted_test_order(&node, client_order_id, venue_order_id, client_id);
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let driver_state = state.clone();
+        release.notify_one();
+
+        let driver = async move {
+            wait_until_async(
+                || async { driver_state.position_report_count.load(Ordering::Relaxed) == 2 },
+                Duration::from_secs(2),
+            )
+            .await;
+            driver_handle.stop();
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(node.run(), driver)
+        })
+        .await
+        .unwrap();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(state.position_report_count.load(Ordering::Relaxed), 2);
+        assert_eq!(state.report_cpu_count.load(Ordering::Relaxed), 1);
+        assert!(state.report_response_returned.load(Ordering::Relaxed));
+        assert_eq!(state.fill_report_count.load(Ordering::Relaxed), 0);
+        let cache = node.kernel().cache();
+        let cache = cache.borrow();
+        assert_eq!(
+            cache.order(&client_order_id).unwrap().status(),
+            OrderStatus::Accepted
+        );
+        assert_eq!(cache.positions_open(None, None, None, None, None).len(), 0);
+        assert_eq!(handle.state(), NodeState::Stopped);
+    }
+
+    #[rstest]
+    #[case::inline(false)]
+    #[case::worker(true)]
+    #[cfg(not(madsim))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_report_collection_reconciles_canceled_order_on_core(#[case] worker: bool) {
+        let state = BlockingReportClientState::default();
+        state.report_worker.store(worker, Ordering::Relaxed);
+        state.report_cpu_ns.store(25_000_000, Ordering::Relaxed);
+        let client_id = ClientId::from("BLOCKING-REPORT");
+        let client_order_id = ClientOrderId::from("O-COLLECTION-CANCELED");
+        let venue_order_id = VenueOrderId::from("V-COLLECTION-CANCELED");
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            client_id,
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        )
+        .with_order_reports(vec![canceled_order_report(client_order_id, venue_order_id)]);
+        let mut config = reconciliation_node_config(1);
+        config.exec_engine.open_check_interval_secs = Some(1.0);
+        let mut node = reconciliation_node("ReportCollectionCanceledNode", config, factory);
+        add_accepted_test_order(&node, client_order_id, venue_order_id, client_id);
+        let core_thread = std::thread::current().id();
+        let strategy_id = node
+            .kernel()
+            .cache()
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .strategy_id();
+        let event_topic = switchboard::get_event_order_topic(strategy_id);
+        let canceled_events = Rc::new(Cell::new(0));
+        let canceled_events_for_handler = Rc::clone(&canceled_events);
+
+        let event_handler = msgbus::TypedHandler::from(move |event: &OrderEventAny| {
+            if let OrderEventAny::Canceled(canceled) = event {
+                assert_eq!(std::thread::current().id(), core_thread);
+                assert_eq!(canceled.client_order_id, client_order_id);
+                assert_eq!(canceled.venue_order_id, Some(venue_order_id));
+                canceled_events_for_handler.set(canceled_events_for_handler.get() + 1);
+            }
+        });
+
+        msgbus::subscribe_order_events(event_topic.into(), event_handler.clone(), None);
+        let cache = node.kernel().cache();
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+
+        let driver = async move {
+            wait_until_async(
+                || async {
+                    cache.borrow().order(&client_order_id).unwrap().status()
+                        == OrderStatus::Canceled
+                },
+                Duration::from_secs(2),
+            )
+            .await;
+
+            driver_handle.stop();
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(node.run(), driver)
+        })
+        .await
+        .unwrap();
+
+        msgbus::unsubscribe_order_events(event_topic.into(), &event_handler);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(canceled_events.get(), 1);
+        assert_eq!(state.bulk_order_report_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.report_cpu_count.load(Ordering::Relaxed), 1);
+        assert_eq!(state.report_collections_max.load(Ordering::Relaxed), 1);
+        assert_eq!(state.report_collections_active.load(Ordering::Relaxed), 0);
+        assert_eq!(state.report_thread.lock().unwrap() != core_thread, worker);
+        assert_eq!(
+            node.kernel()
+                .cache()
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Canceled
+        );
+        assert_eq!(handle.state(), NodeState::Stopped);
+    }
+
+    #[rstest]
+    #[cfg(not(madsim))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_worker_report_allows_instrument_update_and_drains_at_shutdown() {
+        let state = BlockingReportClientState::default();
+        state.report_worker.store(true, Ordering::Relaxed);
+        let factory = BlockingReportExecutionClientFactory::configurable(
+            ClientId::from("BLOCKING-REPORT"),
+            AccountId::from("BLOCKING-REPORT-001"),
+            state.clone(),
+        );
+        let mut config = reconciliation_node_config(1);
+        config.exec_engine.open_check_interval_secs = Some(0.1);
+        let mut node = reconciliation_node("WorkerReportInstrumentNode", config, factory);
+        let handle = node.handle();
+        let driver_handle = handle.clone();
+        let driver_state = state.clone();
+        let core_thread = std::thread::current().id();
+
+        let driver = async move {
+            wait_until_async(
+                || async {
+                    driver_state
+                        .bulk_order_report_requested
+                        .load(Ordering::Relaxed)
+                },
+                Duration::from_secs(1),
+            )
+            .await;
+
+            let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+            let topic = switchboard::get_instrument_topic(instrument.id());
+            msgbus::publish_instrument(topic, &instrument);
+            wait_until_async(
+                || async { driver_state.instrument_received.load(Ordering::Relaxed) },
+                Duration::from_secs(1),
+            )
+            .await;
+            driver_handle.stop();
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(node.run(), driver)
+        })
+        .await
+        .unwrap();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(state.bulk_order_report_count.load(Ordering::Relaxed), 1);
+        assert!(!state.report_response_returned.load(Ordering::Relaxed));
+        assert!(state.instrument_received.load(Ordering::Relaxed));
+        assert_ne!(state.report_thread.lock().unwrap(), core_thread);
         assert_eq!(handle.state(), NodeState::Stopped);
     }
 
@@ -4358,6 +7007,7 @@ pub(crate) mod serial_tests {
             [vec![first_fill.clone(), second_fill]],
             Some(fill_release.clone()),
         );
+
         factory = if targeted {
             factory
                 .with_order_reports(Vec::new())
@@ -4518,6 +7168,7 @@ pub(crate) mod serial_tests {
             UnixNanos::default(),
             None,
         );
+
         mass_status.add_order_reports(vec![report]);
         mass_status.add_fill_reports(vec![fill]);
         *state.mass_status.lock() = Some(mass_status);
@@ -4588,8 +7239,8 @@ pub(crate) mod serial_tests {
 
         #[rstest]
         fn prop_terminal_fill_histories_match_unique_trade_ledger(
-            canonical in proptest::collection::vec((90u16..=110, 1u8..=5), 1..=3),
-            delivery in proptest::collection::vec(0u8..=11, 1..=10),
+            canonical in proptest::collection::vec((90_u16..=110, 1_u8..=5), 1..=3),
+            delivery in proptest::collection::vec(0_u8..=11, 1..=10),
             expired in any::<bool>(),
         ) {
             let client_order_id = ClientOrderId::from("O-PROP-TERMINAL");
@@ -4749,7 +7400,6 @@ pub(crate) mod serial_tests {
         let mut order_reports = Vec::with_capacity(ORDER_COUNT);
         let mut fill_reports = Vec::with_capacity(ORDER_COUNT);
         let mut order_ids = Vec::with_capacity(ORDER_COUNT);
-
         for index in 0..ORDER_COUNT {
             let client_order_id = ClientOrderId::from(format!("O-STRESS-{index:02}").as_str());
             let venue_order_id = VenueOrderId::from(format!("V-STRESS-{index:02}").as_str());

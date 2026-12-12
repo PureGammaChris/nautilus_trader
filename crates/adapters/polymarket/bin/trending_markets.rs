@@ -64,6 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_markets: Some(20),
         ..Default::default()
     };
+
     log::info!(
         "Query params: active=true, closed=false, volume_min=1mil, order=liquidity desc, max_markets=20"
     );
@@ -74,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::info!("Building filter and provider");
     let filter = GammaQueryFilter::new(params);
     let mut provider =
-        PolymarketInstrumentProvider::with_filter(http_client, None, Arc::new(filter));
+        PolymarketInstrumentProvider::with_filter(http_client, None, Arc::new(filter))?;
 
     log::info!("Loading instruments from Gamma API...");
     provider.load_all(None).await?;
@@ -88,6 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (i, instrument) in instruments.into_iter().enumerate() {
         let id = Instrument::id(instrument);
+
         let expiration = Instrument::expiration_ns(instrument).map_or("N/A".to_string(), |ns| {
             ns.to_datetime_utc()
                 .strftime("%Y-%m-%d %H:%M UTC")

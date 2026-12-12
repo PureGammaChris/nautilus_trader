@@ -13,13 +13,20 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::collections::HashMap;
+
+use arrow::{datatypes::Schema, error::ArrowError, record_batch::RecordBatch};
 use nautilus_model::events::{
-    OrderAccepted, OrderCancelRejected, OrderCanceled, OrderDenied, OrderEmulated, OrderExpired,
-    OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyRejected, OrderPendingCancel,
-    OrderPendingUpdate, OrderRejected, OrderReleased, OrderSubmitted, OrderTriggered, OrderUpdated,
+    OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
+    OrderEmulated, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied,
+    OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate, OrderRejected, OrderReleased,
+    OrderSubmitted, OrderTriggered, OrderUpdated,
 };
 
-use super::json::{JsonFieldSpec, impl_json_arrow};
+use super::{
+    ArrowSchemaProvider, DecodeTypedFromRecordBatch, EncodeToRecordBatch, EncodingError,
+    json::{JsonFieldSpec, decode_batch, encode_batch, instrument_metadata, schema_for_type},
+};
 
 const ORDER_INITIALIZED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("trader_id", false),
@@ -35,15 +42,15 @@ const ORDER_INITIALIZED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::boolean("quote_quantity", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::utf8("price", true),
     JsonFieldSpec::utf8("trigger_price", true),
     JsonFieldSpec::utf8("trigger_type", true),
     JsonFieldSpec::utf8("limit_offset", true),
     JsonFieldSpec::utf8("trailing_offset", true),
     JsonFieldSpec::utf8("trailing_offset_type", true),
-    JsonFieldSpec::u64("expire_time", true),
+    JsonFieldSpec::timestamp("expire_time", true),
     JsonFieldSpec::utf8("display_qty", true),
     JsonFieldSpec::utf8("emulation_trigger", true),
     JsonFieldSpec::utf8("trigger_instrument_id", true),
@@ -67,8 +74,22 @@ const ORDER_DENIED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("reason", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
+];
+
+const ORDER_COMMAND_DENIED_FIELDS: &[JsonFieldSpec] = &[
+    JsonFieldSpec::utf8("trader_id", false),
+    JsonFieldSpec::utf8("strategy_id", false),
+    JsonFieldSpec::utf8("instrument_id", false),
+    JsonFieldSpec::utf8("client_order_id", false),
+    JsonFieldSpec::utf8("reason", false),
+    JsonFieldSpec::utf8("event_id", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
+    JsonFieldSpec::utf8("venue_order_id", true),
+    JsonFieldSpec::utf8("account_id", true),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_EMULATED_FIELDS: &[JsonFieldSpec] = &[
@@ -77,8 +98,8 @@ const ORDER_EMULATED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("instrument_id", false),
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
 ];
 
 const ORDER_SUBMITTED_FIELDS: &[JsonFieldSpec] = &[
@@ -88,8 +109,8 @@ const ORDER_SUBMITTED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("account_id", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
 ];
 
 const ORDER_ACCEPTED_FIELDS: &[JsonFieldSpec] = &[
@@ -100,8 +121,8 @@ const ORDER_ACCEPTED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("venue_order_id", false),
     JsonFieldSpec::utf8("account_id", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
 ];
 
@@ -113,8 +134,8 @@ const ORDER_REJECTED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("account_id", false),
     JsonFieldSpec::utf8("reason", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::boolean("due_post_only", false),
 ];
@@ -126,10 +147,11 @@ const ORDER_PENDING_CANCEL_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("account_id", true),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_CANCELED_FIELDS: &[JsonFieldSpec] = &[
@@ -138,8 +160,8 @@ const ORDER_CANCELED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("instrument_id", false),
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
     JsonFieldSpec::utf8("account_id", true),
@@ -152,11 +174,12 @@ const ORDER_CANCEL_REJECTED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("reason", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
     JsonFieldSpec::utf8("account_id", true),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_EXPIRED_FIELDS: &[JsonFieldSpec] = &[
@@ -165,8 +188,8 @@ const ORDER_EXPIRED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("instrument_id", false),
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
     JsonFieldSpec::utf8("account_id", true),
@@ -178,8 +201,8 @@ const ORDER_TRIGGERED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("instrument_id", false),
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
     JsonFieldSpec::utf8("account_id", true),
@@ -192,10 +215,11 @@ const ORDER_PENDING_UPDATE_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("account_id", true),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_RELEASED_FIELDS: &[JsonFieldSpec] = &[
@@ -205,8 +229,8 @@ const ORDER_RELEASED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("released_price", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
 ];
 
 const ORDER_MODIFY_REJECTED_FIELDS: &[JsonFieldSpec] = &[
@@ -216,11 +240,12 @@ const ORDER_MODIFY_REJECTED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("client_order_id", false),
     JsonFieldSpec::utf8("reason", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
     JsonFieldSpec::utf8("account_id", true),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_UPDATED_FIELDS: &[JsonFieldSpec] = &[
@@ -236,9 +261,10 @@ const ORDER_UPDATED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("protection_price", true),
     JsonFieldSpec::boolean("is_quote_quantity", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_FILLED_FIELDS: &[JsonFieldSpec] = &[
@@ -256,8 +282,8 @@ const ORDER_FILLED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("currency", false),
     JsonFieldSpec::utf8("liquidity_side", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("position_id", true),
     JsonFieldSpec::utf8("commission", true),
@@ -284,45 +310,108 @@ const ORDER_FILL_VOIDED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("reason", true),
     JsonFieldSpec::utf8_json("info", true),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::boolean("is_reopened", false),
     JsonFieldSpec::utf8("causation_id", true),
 ];
 
-impl_json_arrow!(instrument OrderInitialized,
+macro_rules! impl_order_event_arrow {
+    ($type:ty, $type_name:expr, $fields:expr) => {
+        impl ArrowSchemaProvider for $type {
+            fn get_schema(metadata: Option<HashMap<String, String>>) -> Schema {
+                schema_for_type($type_name, metadata, $fields)
+            }
+        }
+
+        impl EncodeToRecordBatch for $type {
+            fn encode_batch<T>(
+                metadata: &HashMap<String, String>,
+                data: &[T],
+            ) -> Result<RecordBatch, ArrowError>
+            where
+                T: std::borrow::Borrow<Self>,
+            {
+                encode_batch(
+                    $type_name,
+                    metadata,
+                    data.iter().map(std::borrow::Borrow::borrow),
+                    $fields,
+                )
+            }
+
+            fn metadata(&self) -> HashMap<String, String> {
+                instrument_metadata($type_name, self.instrument_id)
+            }
+        }
+
+        impl DecodeTypedFromRecordBatch for $type {
+            fn decode_typed_batch(
+                metadata: &HashMap<String, String>,
+                record_batch: RecordBatch,
+            ) -> Result<Vec<Self>, EncodingError> {
+                if record_batch.column_by_name("causation_id").is_none() {
+                    let fields: Vec<_> = $fields
+                        .iter()
+                        .copied()
+                        .filter(|field| field.name != "causation_id")
+                        .collect();
+                    return decode_batch(metadata, &record_batch, &fields, Some($type_name));
+                }
+                decode_batch(metadata, &record_batch, $fields, Some($type_name))
+            }
+        }
+    };
+}
+
+impl_order_event_arrow!(
+    OrderInitialized,
     "OrderInitialized",
     ORDER_INITIALIZED_FIELDS
 );
-impl_json_arrow!(instrument OrderDenied, "OrderDenied", ORDER_DENIED_FIELDS);
-impl_json_arrow!(instrument OrderEmulated, "OrderEmulated", ORDER_EMULATED_FIELDS);
-impl_json_arrow!(instrument OrderSubmitted, "OrderSubmitted", ORDER_SUBMITTED_FIELDS);
-impl_json_arrow!(instrument OrderAccepted, "OrderAccepted", ORDER_ACCEPTED_FIELDS);
-impl_json_arrow!(instrument OrderRejected, "OrderRejected", ORDER_REJECTED_FIELDS);
-impl_json_arrow!(instrument OrderPendingCancel,
+impl_order_event_arrow!(OrderDenied, "OrderDenied", ORDER_DENIED_FIELDS);
+impl_order_event_arrow!(
+    OrderModifyDenied,
+    "OrderModifyDenied",
+    ORDER_COMMAND_DENIED_FIELDS
+);
+impl_order_event_arrow!(
+    OrderCancelDenied,
+    "OrderCancelDenied",
+    ORDER_COMMAND_DENIED_FIELDS
+);
+impl_order_event_arrow!(OrderEmulated, "OrderEmulated", ORDER_EMULATED_FIELDS);
+impl_order_event_arrow!(OrderSubmitted, "OrderSubmitted", ORDER_SUBMITTED_FIELDS);
+impl_order_event_arrow!(OrderAccepted, "OrderAccepted", ORDER_ACCEPTED_FIELDS);
+impl_order_event_arrow!(OrderRejected, "OrderRejected", ORDER_REJECTED_FIELDS);
+impl_order_event_arrow!(
+    OrderPendingCancel,
     "OrderPendingCancel",
     ORDER_PENDING_CANCEL_FIELDS
 );
-impl_json_arrow!(instrument OrderCanceled, "OrderCanceled", ORDER_CANCELED_FIELDS);
-impl_json_arrow!(instrument OrderCancelRejected,
+impl_order_event_arrow!(OrderCanceled, "OrderCanceled", ORDER_CANCELED_FIELDS);
+impl_order_event_arrow!(
+    OrderCancelRejected,
     "OrderCancelRejected",
     ORDER_CANCEL_REJECTED_FIELDS
 );
-impl_json_arrow!(instrument OrderExpired, "OrderExpired", ORDER_EXPIRED_FIELDS);
-impl_json_arrow!(instrument OrderTriggered, "OrderTriggered", ORDER_TRIGGERED_FIELDS);
-impl_json_arrow!(instrument OrderPendingUpdate,
+impl_order_event_arrow!(OrderExpired, "OrderExpired", ORDER_EXPIRED_FIELDS);
+impl_order_event_arrow!(OrderTriggered, "OrderTriggered", ORDER_TRIGGERED_FIELDS);
+impl_order_event_arrow!(
+    OrderPendingUpdate,
     "OrderPendingUpdate",
     ORDER_PENDING_UPDATE_FIELDS
 );
-impl_json_arrow!(instrument OrderReleased, "OrderReleased", ORDER_RELEASED_FIELDS);
-impl_json_arrow!(instrument OrderModifyRejected,
+impl_order_event_arrow!(OrderReleased, "OrderReleased", ORDER_RELEASED_FIELDS);
+impl_order_event_arrow!(
+    OrderModifyRejected,
     "OrderModifyRejected",
     ORDER_MODIFY_REJECTED_FIELDS
 );
-impl_json_arrow!(instrument OrderUpdated, "OrderUpdated", ORDER_UPDATED_FIELDS);
-impl_json_arrow!(instrument OrderFilled, "OrderFilled", ORDER_FILLED_FIELDS);
-impl_json_arrow!(instrument OrderFillVoided, "OrderFillVoided", ORDER_FILL_VOIDED_FIELDS);
+impl_order_event_arrow!(OrderUpdated, "OrderUpdated", ORDER_UPDATED_FIELDS);
+impl_order_event_arrow!(OrderFilled, "OrderFilled", ORDER_FILLED_FIELDS);
+impl_order_event_arrow!(OrderFillVoided, "OrderFillVoided", ORDER_FILL_VOIDED_FIELDS);
 
 #[cfg(test)]
 mod tests {
@@ -349,7 +438,6 @@ mod tests {
     use ustr::Ustr;
 
     use super::*;
-    use crate::arrow::{ArrowSchemaProvider, DecodeTypedFromRecordBatch, EncodeToRecordBatch};
 
     #[rstest]
     fn test_order_initialized_round_trip(order_initialized_buy_limit: OrderInitialized) {
@@ -362,7 +450,7 @@ mod tests {
         let batch =
             OrderInitialized::encode_batch(&metadata, std::slice::from_ref(&event)).unwrap();
         let decoded =
-            OrderInitialized::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+            OrderInitialized::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded, vec![event]);
     }
@@ -372,9 +460,22 @@ mod tests {
         let event = order_filled;
         let metadata = event.metadata();
         let batch = OrderFilled::encode_batch(&metadata, std::slice::from_ref(&event)).unwrap();
-        let decoded = OrderFilled::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded =
+            OrderFilled::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded, vec![event]);
+    }
+
+    #[rstest]
+    fn test_order_filled_exact_usd_round_trip(mut order_filled: OrderFilled) {
+        order_filled.commission = Some(Money::from_str_exact("0.000001 USD").unwrap());
+        let metadata = order_filled.metadata();
+        let batch =
+            OrderFilled::encode_batch(&metadata, std::slice::from_ref(&order_filled)).unwrap();
+        let decoded =
+            OrderFilled::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
+
+        assert_eq!(decoded, vec![order_filled]);
     }
 
     #[rstest]
@@ -408,13 +509,93 @@ mod tests {
     {
         let metadata = event.metadata();
         let batch = T::encode_batch(&metadata, std::slice::from_ref(&event)).unwrap();
-        let decoded = T::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded = T::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
+        assert_eq!(decoded, vec![event]);
+    }
+
+    #[rstest]
+    #[case::updated(0)]
+    #[case::pending_update(1)]
+    #[case::pending_cancel(2)]
+    #[case::modify_rejected(3)]
+    #[case::cancel_rejected(4)]
+    fn test_legacy_command_event_without_causation_column(
+        #[case] kind: usize,
+        order_updated: OrderUpdated,
+        order_pending_update: OrderPendingUpdate,
+        order_pending_cancel: OrderPendingCancel,
+        order_modify_rejected: OrderModifyRejected,
+        order_cancel_rejected: OrderCancelRejected,
+    ) {
+        match kind {
+            0 => roundtrip_without_causation(order_updated),
+            1 => roundtrip_without_causation(order_pending_update),
+            2 => roundtrip_without_causation(order_pending_cancel),
+            3 => roundtrip_without_causation(order_modify_rejected),
+            4 => roundtrip_without_causation(order_cancel_rejected),
+            _ => unreachable!(),
+        }
+    }
+
+    fn roundtrip_without_causation<T>(event: T)
+    where
+        T: ArrowSchemaProvider
+            + EncodeToRecordBatch
+            + DecodeTypedFromRecordBatch
+            + Clone
+            + PartialEq
+            + std::fmt::Debug,
+    {
+        let metadata = event.metadata();
+        let batch = T::encode_batch(&metadata, std::slice::from_ref(&event)).unwrap();
+        let columns: Vec<_> = batch
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| (field.name() != "causation_id").then_some(index))
+            .collect();
+        let batch = batch.project(&columns).unwrap();
+        let decoded = T::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
         assert_eq!(decoded, vec![event]);
     }
 
     #[rstest]
     fn test_order_denied_round_trip(order_denied_max_submitted_rate: OrderDenied) {
         roundtrip(order_denied_max_submitted_rate);
+    }
+
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    fn test_order_command_denied_round_trip(#[case] known_order: bool) {
+        use nautilus_model::{
+            events::order::spec::{OrderCancelDeniedSpec, OrderModifyDeniedSpec},
+            identifiers::{AccountId, VenueOrderId},
+        };
+        let cause = UUID4::new();
+        let venue = known_order.then(|| VenueOrderId::new("VENUE-21"));
+        let account = known_order.then(|| AccountId::new("ACCOUNT-45"));
+        roundtrip(
+            OrderModifyDeniedSpec::builder()
+                .reason("modify refused".into())
+                .causation_id(cause)
+                .maybe_venue_order_id(venue)
+                .maybe_account_id(account)
+                .ts_event(17.into())
+                .ts_init(29.into())
+                .build(),
+        );
+        roundtrip(
+            OrderCancelDeniedSpec::builder()
+                .reason("cancel refused".into())
+                .causation_id(cause)
+                .maybe_venue_order_id(venue)
+                .maybe_account_id(account)
+                .ts_event(31.into())
+                .ts_init(47.into())
+                .build(),
+        );
     }
 
     #[rstest]
@@ -439,7 +620,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_order_updated_round_trip(order_updated: OrderUpdated) {
+    fn test_order_updated_round_trip(mut order_updated: OrderUpdated) {
+        order_updated.causation_id = Some(UUID4::new());
         roundtrip(order_updated);
     }
 
@@ -454,7 +636,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_order_pending_update_round_trip(order_pending_update: OrderPendingUpdate) {
+    fn test_order_pending_update_round_trip(mut order_pending_update: OrderPendingUpdate) {
+        order_pending_update.causation_id = Some(UUID4::new());
         roundtrip(order_pending_update);
     }
 
@@ -467,7 +650,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_order_pending_cancel_round_trip(order_pending_cancel: OrderPendingCancel) {
+    fn test_order_pending_cancel_round_trip(mut order_pending_cancel: OrderPendingCancel) {
+        order_pending_cancel.causation_id = Some(UUID4::new());
         roundtrip(order_pending_cancel);
     }
 
@@ -480,12 +664,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_order_cancel_rejected_round_trip(order_cancel_rejected: OrderCancelRejected) {
+    fn test_order_cancel_rejected_round_trip(mut order_cancel_rejected: OrderCancelRejected) {
+        order_cancel_rejected.causation_id = Some(UUID4::new());
         roundtrip(order_cancel_rejected);
     }
 
     #[rstest]
-    fn test_order_modify_rejected_round_trip(order_modify_rejected: OrderModifyRejected) {
+    fn test_order_modify_rejected_round_trip(mut order_modify_rejected: OrderModifyRejected) {
+        order_modify_rejected.causation_id = Some(UUID4::new());
         roundtrip(order_modify_rejected);
     }
 

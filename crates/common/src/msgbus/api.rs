@@ -23,7 +23,12 @@
 //! - Publishing messages to subscribers.
 //! - Sending messages to endpoints.
 
-use std::{any::Any, cell::RefCell, thread::LocalKey};
+use std::{
+    any::Any,
+    cell::RefCell,
+    rc::{Rc, Weak},
+    thread::LocalKey,
+};
 
 use nautilus_core::UUID4;
 #[cfg(feature = "defi")]
@@ -33,7 +38,7 @@ use nautilus_model::defi::{
 use nautilus_model::{
     data::{
         Bar, Data, FundingRateUpdate, GreeksData, IndexPriceUpdate, MarkPriceUpdate,
-        OrderBookDeltas, OrderBookDepth10, QuoteTick, TradeTick,
+        OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::{OptionChainSlice, OptionGreeks},
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, PositionEvent},
@@ -48,7 +53,7 @@ use ustr::Ustr;
 pub use super::external::{process_external_typed_message, republish_external_message};
 use super::{
     ACCOUNT_STATE_HANDLERS, ANY_HANDLERS, BAR_HANDLERS, BOOK_HANDLERS, BusPayloadType,
-    DELTAS_HANDLERS, DEPTH10_HANDLERS, FUNDING_RATE_HANDLERS, GREEKS_HANDLERS, HANDLER_BUFFER_CAP,
+    DELTAS_HANDLERS, DEPTH_HANDLERS, FUNDING_RATE_HANDLERS, GREEKS_HANDLERS, HANDLER_BUFFER_CAP,
     INDEX_PRICE_HANDLERS, INSTRUMENT_HANDLERS, MARK_PRICE_HANDLERS, OPTION_CHAIN_HANDLERS,
     OPTION_GREEKS_HANDLERS, ORDER_EVENT_HANDLERS, PORTFOLIO_SNAPSHOT_HANDLERS,
     POSITION_EVENT_HANDLERS, QUOTE_HANDLERS, TRADE_HANDLERS,
@@ -66,9 +71,12 @@ use super::{
     DEFI_BLOCK_HANDLERS, DEFI_COLLECT_HANDLERS, DEFI_FLASH_HANDLERS, DEFI_LIQUIDITY_HANDLERS,
     DEFI_POOL_HANDLERS, DEFI_SWAP_HANDLERS,
 };
-use crate::messages::{
-    data::{DataCommand, DataResponse},
-    execution::{ExecutionReport, TradingCommand},
+use crate::{
+    actor::PublicationScope,
+    messages::{
+        data::{DataCommand, DataResponse, DataResponseEnvelope},
+        execution::{ExecutionReport, TradingCommand},
+    },
 };
 
 /// Registers a handler for an endpoint using runtime type dispatch (Any).
@@ -84,7 +92,10 @@ pub fn register_any(endpoint: MStr<Endpoint>, handler: ShareableMessageHandler) 
 }
 
 /// Registers a response handler for a correlation ID.
-pub fn register_response_handler(correlation_id: &UUID4, handler: ShareableMessageHandler) {
+pub fn register_response_handler(
+    correlation_id: &UUID4,
+    handler: TypedHandler<DataResponseEnvelope>,
+) {
     if let Err(e) = get_message_bus()
         .borrow_mut()
         .register_response_handler(correlation_id, handler)
@@ -284,6 +295,41 @@ pub fn subscribe_instruments(
     );
 }
 
+/// An instrument subscription that unregisters when dropped.
+#[derive(Debug)]
+pub struct InstrumentSubscription {
+    bus: Weak<RefCell<MessageBus>>,
+    pattern: MStr<Pattern>,
+    handler: TypedHandler<InstrumentAny>,
+}
+
+impl InstrumentSubscription {
+    /// Subscribes the handler on the current message bus.
+    #[must_use]
+    pub fn new(pattern: MStr<Pattern>, handler: TypedHandler<InstrumentAny>) -> Self {
+        let bus = get_message_bus();
+        bus.borrow_mut()
+            .router_instruments
+            .subscribe(pattern, handler.clone(), 0);
+
+        Self {
+            bus: Rc::downgrade(&bus),
+            pattern,
+            handler,
+        }
+    }
+}
+
+impl Drop for InstrumentSubscription {
+    fn drop(&mut self) {
+        if let Some(bus) = self.bus.upgrade() {
+            bus.borrow_mut()
+                .router_instruments
+                .unsubscribe(self.pattern, &self.handler);
+        }
+    }
+}
+
 /// Subscribes a handler to instrument close messages matching a pattern.
 pub fn subscribe_instrument_close(
     pattern: MStr<Pattern>,
@@ -305,17 +351,16 @@ pub fn subscribe_book_deltas(
         .subscribe(pattern, handler, priority.unwrap_or(0));
 }
 
-/// Subscribes a handler to order book depth10 snapshots matching a pattern.
-pub fn subscribe_book_depth10(
+/// Subscribes a handler to order book depth snapshots matching a pattern.
+pub fn subscribe_book_depth(
     pattern: MStr<Pattern>,
-    handler: TypedHandler<OrderBookDepth10>,
+    handler: TypedHandler<OrderBookDepth>,
     priority: Option<u32>,
 ) {
-    get_message_bus().borrow_mut().router_depth10.subscribe(
-        pattern,
-        handler,
-        priority.unwrap_or(0),
-    );
+    get_message_bus()
+        .borrow_mut()
+        .router_depth
+        .subscribe(pattern, handler, priority.unwrap_or(0));
 }
 
 /// Subscribes a handler to order book snapshots matching a pattern.
@@ -424,6 +469,8 @@ pub fn subscribe_option_greeks(
 }
 
 /// Subscribes a handler to option chain slice updates matching a pattern.
+///
+/// Engine-generated slices use [`register_option_chain_owner`] instead of topic delivery.
 pub fn subscribe_option_chain(
     pattern: MStr<Pattern>,
     handler: TypedHandler<OptionChainSlice>,
@@ -433,6 +480,43 @@ pub fn subscribe_option_chain(
         .borrow_mut()
         .router_option_chain
         .subscribe(pattern, handler, priority.unwrap_or(0));
+}
+
+/// Registers a handler for one option-chain owner. An existing registration is retained.
+pub fn register_option_chain_owner(owner_id: UUID4, handler: TypedHandler<OptionChainSlice>) {
+    get_message_bus()
+        .borrow_mut()
+        .option_chain_owners
+        .entry(owner_id)
+        .or_insert(handler);
+}
+
+/// Removes an option-chain owner's handler.
+pub fn unregister_option_chain_owner(owner_id: UUID4) {
+    get_message_bus()
+        .borrow_mut()
+        .option_chain_owners
+        .remove(&owner_id);
+}
+
+/// Delivers a slice to its registered option-chain owner.
+pub fn publish_option_chain_owner(owner_id: UUID4, slice: &OptionChainSlice) {
+    let _publication = PublicationScope::enter();
+    dispatch_tap_publish(
+        super::switchboard::get_option_chain_topic(slice.series_id),
+        slice,
+    );
+
+    let handler = {
+        let bus = get_message_bus();
+        let mut bus = bus.borrow_mut();
+        bus.increment_pub_count();
+        bus.option_chain_owners.get(&owner_id).cloned()
+    };
+
+    if let Some(handler) = handler {
+        handler.handle(slice);
+    }
 }
 
 /// Subscribes a handler to order events matching a pattern.
@@ -600,11 +684,11 @@ pub fn unsubscribe_book_deltas(pattern: MStr<Pattern>, handler: &TypedHandler<Or
         .unsubscribe(pattern, handler);
 }
 
-/// Unsubscribes a handler from order book depth10 snapshots.
-pub fn unsubscribe_book_depth10(pattern: MStr<Pattern>, handler: &TypedHandler<OrderBookDepth10>) {
+/// Unsubscribes a handler from order book depth snapshots.
+pub fn unsubscribe_book_depth(pattern: MStr<Pattern>, handler: &TypedHandler<OrderBookDepth>) {
     get_message_bus()
         .borrow_mut()
-        .router_depth10
+        .router_depth
         .unsubscribe(pattern, handler);
 }
 
@@ -846,11 +930,11 @@ pub fn subscriber_count_deltas(topic: MStr<Topic>) -> usize {
         .subscriber_count(topic)
 }
 
-/// Returns the subscriber count for order book depth10 on a topic.
-pub fn subscriber_count_depth10(topic: MStr<Topic>) -> usize {
+/// Returns the subscriber count for order book depth on a topic.
+pub fn subscriber_count_depth(topic: MStr<Topic>) -> usize {
     get_message_bus()
         .borrow()
-        .router_depth10
+        .router_depth
         .subscriber_count(topic)
 }
 
@@ -936,6 +1020,7 @@ pub fn exact_subscriber_count_bars(topic: MStr<Topic>) -> usize {
 
 /// Publishes a message to the topic using runtime type dispatch (Any).
 pub fn publish_any(topic: MStr<Topic>, message: &dyn Any) {
+    let _publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
     // Take buffer (re-entrancy safe)
@@ -970,6 +1055,7 @@ pub fn try_publish_any(topic: MStr<Topic>, message: &dyn Any) -> bool {
         return false;
     }
 
+    let _publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
     let Ok(mut bus) = bus_rc.try_borrow_mut() else {
@@ -1016,16 +1102,16 @@ pub fn publish_deltas(topic: MStr<Topic>, deltas: &OrderBookDeltas) {
     forward_to_external_egress(topic, BusPayloadType::OrderBookDeltas, deltas);
 }
 
-/// Publishes order book depth10 to subscribers on a topic.
-pub fn publish_depth10(topic: MStr<Topic>, depth: &OrderBookDepth10) {
+/// Publishes order book depth to subscribers on a topic.
+pub fn publish_depth(topic: MStr<Topic>, depth: &OrderBookDepth) {
     publish_typed(
         topic,
-        &DEPTH10_HANDLERS,
-        |bus, h| bus.router_depth10.fill_matching_handlers(topic, h),
+        &DEPTH_HANDLERS,
+        |bus, h| bus.router_depth.fill_matching_handlers(topic, h),
         depth,
     );
 
-    forward_to_external_egress(topic, BusPayloadType::OrderBookDepth10, depth);
+    forward_to_external_egress(topic, BusPayloadType::OrderBookDepth, depth);
 }
 
 /// Publishes an order book snapshot to subscribers on a topic.
@@ -1288,6 +1374,7 @@ fn publish_typed<T: 'static>(
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
     message: &T,
 ) {
+    let _publication = PublicationScope::enter();
     dispatch_tap_publish(topic, message);
 
     // Take buffer (re-entrancy safe)
@@ -1295,6 +1382,7 @@ fn publish_typed<T: 'static>(
 
     // Borrow scope ends before dispatch to support re-entrant publishes
     let bus_rc = get_message_bus();
+
     {
         let mut bus = bus_rc.borrow_mut();
         fill_fn(&mut bus, &mut handlers);
@@ -1330,6 +1418,7 @@ fn send_any_inner(endpoint: MStr<Endpoint>, message: &dyn Any, fn_name: &str) {
         if handler.is_some() {
             bus.increment_sent_count();
         }
+
         handler
     };
 
@@ -1342,32 +1431,39 @@ fn send_any_inner(endpoint: MStr<Endpoint>, message: &dyn Any, fn_name: &str) {
 
 /// Sends the [`DataResponse`] to the registered correlation ID handler.
 pub fn send_response(correlation_id: &UUID4, message: &DataResponse) {
+    let source = (correlation_id != message.correlation_id()).then_some(*message.correlation_id());
+    let envelope = DataResponseEnvelope::new(message.clone(), true, source)
+        .with_correlation_id(*correlation_id);
+    send_response_envelope(&envelope);
+}
+
+/// Delivers an envelope and removes its correlation handler only on completion.
+///
+/// The tap and the handler run in one publication scope. If called inside another publication,
+/// callbacks queued in this scope run after that publication's pending callbacks. A panic that
+/// unwinds through this call latches a fatal callback dispatch failure.
+pub fn send_response_envelope(message: &DataResponseEnvelope) {
+    let _publication = PublicationScope::enter();
+    let correlation_id = message.correlation_id();
     dispatch_tap_response(correlation_id, message);
 
     let handler = {
         let bus = get_message_bus();
         let mut bus = bus.borrow_mut();
-        let handler = bus.take_response_handler(correlation_id);
+        let handler = if message.completed() {
+            bus.take_response_handler(correlation_id)
+        } else {
+            bus.get_response_handler(correlation_id).cloned()
+        };
+
         bus.increment_res_count();
         handler
     };
 
     if let Some(handler) = handler {
-        match message {
-            DataResponse::Data(resp) => handler.0.handle(resp),
-            DataResponse::Instrument(resp) => handler.0.handle(resp.as_ref()),
-            DataResponse::Instruments(resp) => handler.0.handle(resp),
-            DataResponse::Book(resp) => handler.0.handle(resp),
-            DataResponse::BookDeltas(resp) => handler.0.handle(resp),
-            DataResponse::BookDepth(resp) => handler.0.handle(resp),
-            DataResponse::Quotes(resp) => handler.0.handle(resp),
-            DataResponse::Trades(resp) => handler.0.handle(resp),
-            DataResponse::FundingRates(resp) => handler.0.handle(resp),
-            DataResponse::OptionChainReferencePrice(resp) => handler.0.handle(resp),
-            DataResponse::Bars(resp) => handler.0.handle(resp),
-        }
+        handler.0.handle(message);
     } else {
-        log::error!("send_response: handler not found for correlation_id '{correlation_id}'");
+        log::debug!("Response handler not found for correlation_id '{correlation_id}'");
     }
 }
 
@@ -1502,6 +1598,7 @@ fn send_endpoint_ref<T: 'static, F>(
         if handler.is_some() {
             bus.increment_sent_count();
         }
+
         handler
     };
 
@@ -1547,6 +1644,7 @@ fn send_endpoint_owned_counted<T: 'static, F>(
                 bus.increment_req_count();
             }
         }
+
         handler
     };
 
@@ -1576,11 +1674,11 @@ mod tests {
     //! where `send_*` holds a borrow, calls the handler, and the handler needs to
     //! call `borrow_mut()` for topic getters or other operations.
 
-    #[cfg(feature = "defi")]
-    use std::sync::Arc;
     use std::{
         cell::{Cell, RefCell},
+        collections::BTreeMap,
         rc::Rc,
+        sync::Arc,
         thread,
     };
 
@@ -1592,12 +1690,12 @@ mod tests {
     use nautilus_model::defi::{
         AmmType, Chain, Dex, DexType, PoolIdentifier, PoolLiquidityUpdateType, Token,
     };
-    #[cfg(any(feature = "sbe", feature = "capnp"))]
+    #[cfg(feature = "sbe")]
     use nautilus_model::{data::OptionGreekValues, enums::GreeksConvention};
     use nautilus_model::{
         data::{
             Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate,
-            MarkPriceUpdate, OptionGreeks, OrderBookDelta, OrderBookDeltas, OrderBookDepth10,
+            MarkPriceUpdate, OptionGreeks, OrderBookDelta, OrderBookDeltas, OrderBookDepth,
             QuoteTick, TradeTick,
             stubs::{stub_custom_data, stub_deltas, stub_depth10},
         },
@@ -1617,8 +1715,6 @@ mod tests {
     };
     #[cfg(feature = "sbe")]
     use nautilus_serialization::sbe::FromSbe;
-    #[cfg(feature = "capnp")]
-    use nautilus_serialization::{capnp::FromCapnp, market_capnp};
     use rstest::rstest;
     use rust_decimal::Decimal;
 
@@ -1628,16 +1724,18 @@ mod tests {
         messages::{
             data::{
                 BarsResponse, BookDeltasResponse, BookDepthResponse, BookResponse,
-                CustomDataResponse, DataCommand, DataResponse, FundingRatesResponse,
-                InstrumentResponse, InstrumentsResponse, OptionChainReferencePriceResponse,
-                QuotesResponse, RequestCommand, RequestQuotes, SubscribeCommand, SubscribeQuotes,
-                TradesResponse, UnsubscribeCommand, UnsubscribeQuotes,
+                CustomDataResponse, DataCommand, DataResponse, DataResponseEnvelope,
+                FundingRatesResponse, InstrumentResponse, InstrumentsResponse,
+                OptionChainReferencePriceResponse, QuotesResponse, RequestCommand, RequestQuotes,
+                SubscribeCommand, SubscribeQuotes, TradesResponse, UnsubscribeCommand,
+                UnsubscribeQuotes,
             },
             execution::{CancelAllOrders, GenerateExecutionMassStatus, TradingCommand},
         },
         msgbus::{
-            BusMessage, BusTap, MessageBusConfig, MessageBusExternalEgress, SuppressExternalGuard,
-            clear_bus_tap, set_bus_tap, set_message_bus, stubs::get_call_check_handler,
+            BusMessage, BusTap, MessageBusConfig, MessageBusExternalEgress, MessagingSwitchboard,
+            SuppressExternalGuard, clear_bus_tap, set_bus_tap, set_message_bus,
+            stubs::get_call_check_handler, switchboard::get_quotes_topic,
         },
     };
 
@@ -1657,6 +1755,7 @@ mod tests {
     impl CapturingExternalEgress {
         fn new() -> (Self, Rc<RefCell<Vec<CapturedEgressMessage>>>) {
             let publications = Rc::new(RefCell::new(Vec::new()));
+
             (
                 Self {
                     publications: publications.clone(),
@@ -1726,10 +1825,7 @@ mod tests {
         set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
     }
 
-    fn assert_response_handler_is_consumed<T>(response: &DataResponse)
-    where
-        T: 'static,
-    {
+    fn assert_response_handler_is_consumed(response: &DataResponse) {
         reset_message_bus();
 
         let correlation_id = *response.correlation_id();
@@ -1738,7 +1834,7 @@ mod tests {
         let handler_calls = calls.clone();
         register_response_handler(
             &correlation_id,
-            ShareableMessageHandler::from_typed(move |_response: &T| {
+            TypedHandler::from(move |_response: &DataResponseEnvelope| {
                 handler_calls.set(handler_calls.get() + 1);
             }),
         );
@@ -1763,6 +1859,72 @@ mod tests {
             2,
             "{response_kind} duplicate responses must still increment the response count",
         );
+    }
+
+    #[rstest]
+    fn test_option_chain_owner_delivery_releases_registration() {
+        reset_message_bus();
+        let tap = Rc::new(RecordingTap::default());
+        set_bus_tap(tap.clone());
+        let series_id = OptionSeriesId::new_derived(
+            Venue::from("DERIBIT"),
+            Ustr::from("BTC"),
+            Ustr::from("BTC"),
+            UnixNanos::from(1),
+        );
+
+        let slice = OptionChainSlice {
+            series_id,
+            atm_strike: None,
+            calls: BTreeMap::new(),
+            puts: BTreeMap::new(),
+            ts_event: UnixNanos::default(),
+            ts_init: UnixNanos::default(),
+        };
+
+        let delivered = Rc::new(Cell::new(0));
+
+        for index in 1..=2 {
+            let owner_id = UUID4::new();
+            let count = Rc::clone(&delivered);
+            let weak = Rc::downgrade(&count);
+
+            let handler =
+                TypedHandler::from_with_id("chain-owner-test", move |_: &OptionChainSlice| {
+                    count.set(count.get() + 1);
+                    unregister_option_chain_owner(owner_id);
+                });
+
+            register_option_chain_owner(owner_id, handler);
+            register_option_chain_owner(
+                owner_id,
+                TypedHandler::from_with_id("chain-duplicate-test", |_: &OptionChainSlice| {
+                    panic!("duplicate replaced the owner")
+                }),
+            );
+
+            publish_option_chain_owner(UUID4::new(), &slice);
+            assert_eq!(delivered.get(), index - 1);
+            publish_option_chain_owner(owner_id, &slice);
+            publish_option_chain_owner(owner_id, &slice);
+            assert_eq!(delivered.get(), index);
+            assert!(get_message_bus().borrow().option_chain_owners.is_empty());
+            assert_eq!(weak.strong_count(), 1);
+        }
+
+        clear_bus_tap();
+        assert_eq!(get_message_bus().borrow().pub_count(), 6);
+        assert_eq!(
+            tap.publish_topics(),
+            vec![super::super::switchboard::get_option_chain_topic(series_id).to_string(); 6]
+        );
+        let owner_id = UUID4::new();
+        register_option_chain_owner(
+            owner_id,
+            TypedHandler::from_with_id("chain-disposal-test", |_: &OptionChainSlice| {}),
+        );
+        get_message_bus().borrow_mut().dispose();
+        assert!(get_message_bus().borrow().option_chain_owners.is_empty());
     }
 
     #[rstest]
@@ -1798,19 +1960,21 @@ mod tests {
                 .expect("MsgPack payload must decode as QuoteTick"),
             SerializationEncoding::Json => serde_json::from_slice(&publications[0].payload)
                 .expect("JSON payload must decode as QuoteTick"),
-            SerializationEncoding::Sbe | SerializationEncoding::Capnp => {
+            SerializationEncoding::Sbe => {
                 unreachable!("schema encodings are tested separately")
             }
         };
+
         let payload_value: serde_json::Value = match encoding {
             SerializationEncoding::MsgPack => rmp_serde::from_slice(&publications[0].payload)
                 .expect("MsgPack payload must decode as a value"),
             SerializationEncoding::Json => serde_json::from_slice(&publications[0].payload)
                 .expect("JSON payload must decode as a value"),
-            SerializationEncoding::Sbe | SerializationEncoding::Capnp => {
+            SerializationEncoding::Sbe => {
                 unreachable!("schema encodings are tested separately")
             }
         };
+
         assert_eq!(
             payload_value.get("type").and_then(|value| value.as_str()),
             Some("QuoteTick")
@@ -1820,11 +1984,16 @@ mod tests {
         reset_message_bus();
     }
 
-    fn assert_quote_round_trips(encoding: SerializationEncoding) {
+    fn assert_quote_round_trips(
+        encoding: SerializationEncoding,
+        with_data_endpoint: bool,
+        external_data_ingress: bool,
+    ) {
         let publications = install_capturing_external_egress(encoding);
         let quote = QuoteTick::default();
+        let topic = get_quotes_topic(quote.instrument_id);
 
-        publish_quote("data.quotes.TEST".into(), &quote);
+        publish_quote(topic, &quote);
 
         let bus_message = {
             let publications = publications.borrow();
@@ -1838,6 +2007,7 @@ mod tests {
                 publications[0].encoding,
             )
         };
+
         publications.borrow_mut().clear();
 
         let received = Rc::new(RefCell::new(Vec::<QuoteTick>::new()));
@@ -1845,14 +2015,42 @@ mod tests {
         let handler = TypedHandler::from(move |quote: &QuoteTick| {
             received_handler.borrow_mut().push(*quote);
         });
+
         subscribe_quotes("data.quotes.*".into(), handler, None);
 
+        let processed = Rc::new(RefCell::new(Vec::new()));
+        if with_data_endpoint {
+            let processed = Rc::clone(&processed);
+            register_data_endpoint(
+                MessagingSwitchboard::data_engine_process_data(),
+                TypedIntoHandler::from(move |data: Data| {
+                    let Data::Quote(quote) = data else {
+                        panic!("expected quote data");
+                    };
+
+                    processed.borrow_mut().push(quote);
+                    publish_quote(topic, &quote);
+                }),
+            );
+        }
+
+        get_message_bus()
+            .borrow_mut()
+            .set_external_data_ingress(external_data_ingress);
         get_message_bus()
             .borrow_mut()
             .add_streaming_type(BusPayloadType::QuoteTick);
         republish_external_message(&bus_message).unwrap();
 
         assert_eq!(*received.borrow(), vec![quote]);
+        assert_eq!(
+            *processed.borrow(),
+            if with_data_endpoint && external_data_ingress {
+                vec![quote]
+            } else {
+                vec![]
+            }
+        );
         assert!(
             publications.borrow().is_empty(),
             "republished message must not be forwarded back out externally"
@@ -1863,20 +2061,25 @@ mod tests {
     #[rstest]
     #[case(SerializationEncoding::Json)]
     #[case(SerializationEncoding::MsgPack)]
-    fn republish_external_message_round_trips_quote(#[case] encoding: SerializationEncoding) {
-        assert_quote_round_trips(encoding);
+    fn republish_external_message_round_trips_quote(
+        #[case] encoding: SerializationEncoding,
+        #[values(false, true)] with_data_endpoint: bool,
+        #[values(false, true)] external_data_ingress: bool,
+    ) {
+        assert_quote_round_trips(encoding, with_data_endpoint, external_data_ingress);
     }
 
     #[cfg(feature = "sbe")]
     #[rstest]
-    fn republish_external_message_round_trips_quote_sbe() {
-        assert_quote_round_trips(SerializationEncoding::Sbe);
-    }
-
-    #[cfg(feature = "capnp")]
-    #[rstest]
-    fn republish_external_message_round_trips_quote_capnp() {
-        assert_quote_round_trips(SerializationEncoding::Capnp);
+    fn republish_external_message_round_trips_quote_sbe(
+        #[values(false, true)] with_data_endpoint: bool,
+        #[values(false, true)] external_data_ingress: bool,
+    ) {
+        assert_quote_round_trips(
+            SerializationEncoding::Sbe,
+            with_data_endpoint,
+            external_data_ingress,
+        );
     }
 
     fn assert_typed_external_round_trips<T>(
@@ -1906,6 +2109,7 @@ mod tests {
                 publications[0].encoding,
             )
         };
+
         publications.borrow_mut().clear();
 
         let received = Rc::new(RefCell::new(Vec::<T>::new()));
@@ -1913,6 +2117,7 @@ mod tests {
         let handler = TypedHandler::from(move |message: &T| {
             received_handler.borrow_mut().push(message.clone());
         });
+
         subscribe(topic.into(), handler, None);
 
         get_message_bus()
@@ -1927,6 +2132,55 @@ mod tests {
             publications.borrow().is_empty(),
             "republished message must not be forwarded back out externally"
         );
+        reset_message_bus();
+    }
+
+    #[rstest]
+    #[case(SerializationEncoding::Json)]
+    #[case(SerializationEncoding::MsgPack)]
+    fn republish_external_account_state_routes_to_portfolio(
+        #[case] encoding: SerializationEncoding,
+    ) {
+        let publications = install_capturing_external_egress(encoding);
+        let state = nautilus_model::events::account::stubs::cash_account_state();
+        publish_account_state("events.account.SIM-001".into(), &state);
+        let captured = publications.borrow_mut().pop().unwrap();
+        assert_eq!(captured.payload_type, BusPayloadType::AccountState);
+        assert_eq!(captured.encoding, encoding);
+        let message = BusMessage::with_str_topic(
+            captured.topic,
+            captured.payload_type,
+            captured.payload,
+            captured.encoding,
+        );
+        let applied = Rc::new(RefCell::new(Vec::new()));
+
+        let handler = TypedHandler::from({
+            let applied = Rc::clone(&applied);
+            move |event: &AccountState| applied.borrow_mut().push(event.clone())
+        });
+
+        register_account_state_endpoint(MessagingSwitchboard::portfolio_update_account(), handler);
+        let received = Rc::new(RefCell::new(Vec::new()));
+
+        let subscriber = TypedHandler::from({
+            let received = Rc::clone(&received);
+            move |event: &AccountState| received.borrow_mut().push(event.clone())
+        });
+
+        subscribe_account_state("events.account.*".into(), subscriber, None);
+        get_message_bus()
+            .borrow_mut()
+            .add_streaming_type(BusPayloadType::AccountState);
+
+        republish_external_message(&message).unwrap();
+
+        assert_eq!(*applied.borrow(), vec![state]);
+        assert!(
+            received.borrow().is_empty(),
+            "Portfolio owns account publication"
+        );
+        assert!(publications.borrow().is_empty());
         reset_message_bus();
     }
 
@@ -1947,7 +2201,7 @@ mod tests {
         );
     }
 
-    fn assert_depth10_market_eq(actual: &OrderBookDepth10, expected: &OrderBookDepth10) {
+    fn assert_depth_market_eq(actual: &OrderBookDepth, expected: &OrderBookDepth) {
         assert_eq!(actual.instrument_id, expected.instrument_id);
         assert_eq!(actual.bid_counts, expected.bid_counts);
         assert_eq!(actual.ask_counts, expected.ask_counts);
@@ -1998,7 +2252,7 @@ mod tests {
         )
     }
 
-    #[cfg(any(feature = "sbe", feature = "capnp"))]
+    #[cfg(feature = "sbe")]
     fn option_greeks() -> OptionGreeks {
         OptionGreeks {
             instrument_id: InstrumentId::from("BTC-30JUN23-40000-C.DERIBIT"),
@@ -2051,12 +2305,12 @@ mod tests {
             opening_order_id: ClientOrderId::from("O-19700101-000000-001-001-1"),
             entry: OrderSide::Buy,
             side: PositionSide::Long,
-            signed_qty: 100.0,
+            signed_qty: 100.into(),
             quantity: Quantity::from("100"),
             last_qty: Quantity::from("100"),
             last_px: Price::from("1.00000"),
             currency: Currency::USD(),
-            avg_px_open: 1.0,
+            avg_px_open: 1.into(),
             realized_pnl: None,
             event_id: UUID4::new(),
             ts_event: UnixNanos::from(10),
@@ -2078,6 +2332,7 @@ mod tests {
         let chain = Chain::from_chain_id(42161)
             .expect("Arbitrum chain must be registered")
             .clone();
+
         Arc::new(Dex::new(
             chain,
             DexType::UniswapV3,
@@ -2096,6 +2351,7 @@ mod tests {
     fn defi_pool() -> Pool {
         let chain = defi_chain();
         let dex = defi_dex();
+
         let rain = Token::new(
             chain.clone(),
             address!("0x25118290e6A5f4139381D072181157035864099d"),
@@ -2103,6 +2359,7 @@ mod tests {
             "RAIN".to_string(),
             18,
         );
+
         let weth = Token::new(
             chain.clone(),
             address!("0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
@@ -2110,6 +2367,7 @@ mod tests {
             "WETH".to_string(),
             18,
         );
+
         let pool_address = address!("0xd13040d4fe917EE704158CfCB3338dCd2838B245");
 
         Pool::new(
@@ -2148,6 +2406,7 @@ mod tests {
     #[cfg(feature = "defi")]
     fn defi_liquidity_update() -> PoolLiquidityUpdate {
         let pool = defi_pool();
+
         PoolLiquidityUpdate::new(
             pool.chain.clone(),
             pool.dex.clone(),
@@ -2173,6 +2432,7 @@ mod tests {
     #[cfg(feature = "defi")]
     fn defi_collect() -> PoolFeeCollect {
         let pool = defi_pool();
+
         PoolFeeCollect::new(
             pool.chain.clone(),
             pool.dex.clone(),
@@ -2195,6 +2455,7 @@ mod tests {
     #[cfg(feature = "defi")]
     fn defi_flash() -> PoolFlash {
         let pool = defi_pool();
+
         PoolFlash::new(
             pool.chain.clone(),
             pool.dex.clone(),
@@ -2236,12 +2497,12 @@ mod tests {
         );
         assert_typed_external_round_trips(
             encoding,
-            BusPayloadType::OrderBookDepth10,
-            "data.book.depth10.AAPL.XNAS",
+            BusPayloadType::OrderBookDepth,
+            "data.book.depth.AAPL.XNAS",
             stub_depth10(),
-            publish_depth10,
-            subscribe_book_depth10,
-            assert_depth10_market_eq,
+            publish_depth,
+            subscribe_book_depth,
+            assert_depth_market_eq,
         );
         assert_typed_external_round_trips(
             encoding,
@@ -2295,15 +2556,6 @@ mod tests {
             OptionGreeks::default(),
             publish_option_greeks,
             subscribe_option_greeks,
-            assert_eq_ref,
-        );
-        assert_typed_external_round_trips(
-            encoding,
-            BusPayloadType::AccountState,
-            "events.account.SIM-001",
-            nautilus_model::events::account::stubs::cash_account_state(),
-            publish_account_state,
-            subscribe_account_state,
             assert_eq_ref,
         );
         assert_typed_external_round_trips(
@@ -2387,7 +2639,7 @@ mod tests {
     #[rstest]
     #[case(SerializationEncoding::Json)]
     #[case(SerializationEncoding::MsgPack)]
-    fn republish_external_message_round_trips_publishable_json_msgpack(
+    fn republish_external_message_round_trips_publishable_payloads(
         #[case] encoding: SerializationEncoding,
     ) {
         assert_publishable_json_msgpack_round_trips(encoding);
@@ -2397,7 +2649,7 @@ mod tests {
     #[rstest]
     #[case(SerializationEncoding::Json)]
     #[case(SerializationEncoding::MsgPack)]
-    fn republish_external_message_round_trips_publishable_defi_json_msgpack(
+    fn republish_external_message_round_trips_publishable_defi_payloads(
         #[case] encoding: SerializationEncoding,
     ) {
         assert_publishable_defi_json_msgpack_round_trips(encoding);
@@ -2424,6 +2676,7 @@ mod tests {
                 publications[0].encoding,
             )
         };
+
         publications.borrow_mut().clear();
 
         let received = Rc::new(RefCell::new(Vec::<CustomData>::new()));
@@ -2486,6 +2739,7 @@ mod tests {
                 publications[0].encoding,
             )
         };
+
         received.borrow_mut().clear();
         get_message_bus()
             .borrow_mut()
@@ -2603,6 +2857,7 @@ mod tests {
         ));
 
         publish_any("external.test".into(), &command);
+
         let message = {
             let publications = publications.borrow();
             assert_eq!(publications.len(), 1);
@@ -2613,6 +2868,7 @@ mod tests {
                 publications[0].encoding,
             )
         };
+
         let mut processor = |value: &dyn Any, _: &serde_json::Value| {
             let command = value
                 .downcast_ref::<SubscribeCommand>()
@@ -2658,6 +2914,7 @@ mod tests {
             }),
             None,
         );
+
         get_message_bus()
             .borrow_mut()
             .add_streaming_type(BusPayloadType::SubscribeCommand);
@@ -2681,7 +2938,7 @@ mod tests {
     #[rstest]
     #[case(SerializationEncoding::Json)]
     #[case(SerializationEncoding::MsgPack)]
-    fn typed_payloads_round_trip_json_and_msgpack(#[case] encoding: SerializationEncoding) {
+    fn typed_payloads_round_trip_supported_encodings(#[case] encoding: SerializationEncoding) {
         let trader_id = TraderId::from("TRADER-001");
         let client_id = ClientId::from("EXTERNAL");
         let venue = Venue::from("SIM");
@@ -2765,6 +3022,7 @@ mod tests {
             UnixNanos::from(1_000_000_003),
             Some(UUID4::from("00000000-0000-4000-8000-000000000007")),
         );
+
         let fill_report = FillReport::new(
             account_id,
             instrument_id,
@@ -2781,6 +3039,7 @@ mod tests {
             UnixNanos::from(1_000_000_005),
             Some(UUID4::from("00000000-0000-4000-8000-000000000008")),
         );
+
         let position_report = PositionStatusReport::new(
             account_id,
             instrument_id,
@@ -2819,6 +3078,7 @@ mod tests {
             UnixNanos::from(1_000_000_008),
             Some(UUID4::from("00000000-0000-4000-8000-000000000010")),
         );
+
         mass_status.add_order_reports(vec![order_report]);
         mass_status.add_fill_reports(vec![fill_report]);
         mass_status.add_position_reports(vec![position_report]);
@@ -2840,6 +3100,117 @@ mod tests {
     #[rstest]
     #[case(SerializationEncoding::Json)]
     #[case(SerializationEncoding::MsgPack)]
+    fn republish_external_message_rejects_reserved_custom_metadata(
+        #[case] encoding: SerializationEncoding,
+    ) {
+        let custom = stub_custom_data(317, 42, None, Some("catalog/317".to_string()));
+        let mut envelope = serde_json::to_value(custom).unwrap();
+        envelope["data_type"]["metadata"]["identifier"] = serde_json::json!("shadow");
+        let payload = match encoding {
+            SerializationEncoding::Json => serde_json::to_vec(&envelope).unwrap(),
+            SerializationEncoding::MsgPack => rmp_serde::to_vec_named(&envelope).unwrap(),
+            SerializationEncoding::Sbe => unreachable!("custom payloads require JSON or MsgPack"),
+        };
+
+        let payload_type = BusPayloadType::Custom(Ustr::from("StubCustomData"));
+        let message = BusMessage::with_str_topic(
+            "data.custom.StubCustomData",
+            payload_type,
+            Bytes::from(payload),
+            encoding,
+        );
+        let received = Rc::new(RefCell::new(Vec::<CustomData>::new()));
+        let received_handler = received.clone();
+        subscribe_any(
+            "data.custom.StubCustomData".into(),
+            ShareableMessageHandler::from_typed(move |value: &CustomData| {
+                received_handler.borrow_mut().push(value.clone());
+            }),
+            None,
+        );
+
+        republish_external_message(&message).unwrap();
+        get_message_bus()
+            .borrow_mut()
+            .add_streaming_type(payload_type);
+        let error = republish_external_message(&message).unwrap_err();
+
+        assert_eq!(
+            error.root_cause().to_string(),
+            "`identifier` is reserved for DataType catalog identity"
+        );
+        assert!(received.borrow().is_empty());
+        reset_message_bus();
+    }
+
+    #[rstest]
+    #[case(SerializationEncoding::Json)]
+    #[case(SerializationEncoding::MsgPack)]
+    fn typed_processor_rejects_reserved_nested_custom_metadata(
+        #[case] encoding: SerializationEncoding,
+        #[values(false, true)] batch: bool,
+    ) {
+        let custom = stub_custom_data(317, 42, None, Some("catalog/317".to_string()));
+
+        let data: Arc<dyn Any + Send + Sync> = if batch {
+            Arc::new(vec![custom.clone()])
+        } else {
+            Arc::new(custom.clone())
+        };
+
+        let response = DataResponse::Data(CustomDataResponse {
+            correlation_id: UUID4::new(),
+            client_id: ClientId::from("CLIENT-001"),
+            venue: Some(Venue::from("SIM")),
+            data_type: custom.data_type,
+            data,
+            start: Some(UnixNanos::from(301)),
+            end: Some(UnixNanos::from(313)),
+            ts_init: UnixNanos::from(319),
+            params: None,
+        });
+
+        let mut envelope = serde_json::to_value(response).unwrap();
+        let item = if batch {
+            &mut envelope["Data"]["data"]["Batch"][0]
+        } else {
+            &mut envelope["Data"]["data"]["Scalar"]
+        };
+
+        item["value"]["data_type"]["metadata"]["identifier"] = serde_json::Value::Null;
+
+        let payload = match encoding {
+            SerializationEncoding::Json => serde_json::to_vec(&envelope).unwrap(),
+            SerializationEncoding::MsgPack => rmp_serde::to_vec_named(&envelope).unwrap(),
+            SerializationEncoding::Sbe => unreachable!("custom payloads require JSON or MsgPack"),
+        };
+
+        let message = BusMessage::with_str_topic(
+            "data.responses",
+            BusPayloadType::DataResponse,
+            Bytes::from(payload),
+            encoding,
+        );
+        let mut processed = false;
+        let error = process_external_typed_message(&message, &mut |_, _| {
+            processed = true;
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(
+            error
+                .root_cause()
+                .to_string()
+                .contains("`identifier` is reserved for DataType catalog identity")
+        );
+        assert!(!processed);
+        reset_message_bus();
+    }
+
+    #[rstest]
+    #[case(SerializationEncoding::Json)]
+    #[case(SerializationEncoding::MsgPack)]
     fn republish_external_message_skips_unregistered_custom_payload(
         #[case] encoding: SerializationEncoding,
     ) {
@@ -2847,12 +3218,13 @@ mod tests {
             "type": "UnregisteredCustomData",
             "data_type": {
                 "type_name": "UnregisteredCustomData",
-                "metadata": {},
+                "metadata": {"identifier": "shadow"},
             },
             "payload": {
                 "value": 1,
             },
         });
+
         let payload = match encoding {
             SerializationEncoding::Json => {
                 serde_json::to_vec(&envelope).expect("JSON envelope must serialize")
@@ -2860,10 +3232,11 @@ mod tests {
             SerializationEncoding::MsgPack => {
                 rmp_serde::to_vec_named(&envelope).expect("MsgPack envelope must serialize")
             }
-            SerializationEncoding::Sbe | SerializationEncoding::Capnp => {
+            SerializationEncoding::Sbe => {
                 unreachable!("schema encodings do not support custom payloads")
             }
         };
+
         let message = BusMessage::with_str_topic(
             "data.custom.UnregisteredCustomData",
             BusPayloadType::Custom(Ustr::from("UnregisteredCustomData")),
@@ -2898,6 +3271,7 @@ mod tests {
         let handler = TypedHandler::from(move |quote: &QuoteTick| {
             received_handler.borrow_mut().push(*quote);
         });
+
         subscribe_quotes("data.quotes.*".into(), handler, None);
 
         let message = BusMessage::with_str_topic(
@@ -2913,7 +3287,7 @@ mod tests {
         reset_message_bus();
     }
 
-    #[cfg(any(feature = "sbe", feature = "capnp"))]
+    #[cfg(feature = "sbe")]
     fn assert_market_data_binary_round_trips(encoding: SerializationEncoding) {
         assert_typed_external_round_trips(
             encoding,
@@ -2926,12 +3300,12 @@ mod tests {
         );
         assert_typed_external_round_trips(
             encoding,
-            BusPayloadType::OrderBookDepth10,
-            "data.book.depth10.AAPL.XNAS",
+            BusPayloadType::OrderBookDepth,
+            "data.book.depth.AAPL.XNAS",
             stub_depth10(),
-            publish_depth10,
-            subscribe_book_depth10,
-            assert_depth10_market_eq,
+            publish_depth,
+            subscribe_book_depth,
+            assert_depth_market_eq,
         );
         assert_typed_external_round_trips(
             encoding,
@@ -3004,12 +3378,6 @@ mod tests {
         assert_market_data_binary_round_trips(SerializationEncoding::Sbe);
     }
 
-    #[cfg(feature = "capnp")]
-    #[rstest]
-    fn republish_external_message_round_trips_market_data_capnp() {
-        assert_market_data_binary_round_trips(SerializationEncoding::Capnp);
-    }
-
     #[rstest]
     #[case(BusPayloadType::AccountState)]
     fn republish_external_message_skips_unsupported_binary_payload(
@@ -3027,18 +3395,16 @@ mod tests {
             None,
         );
 
-        for encoding in [SerializationEncoding::Sbe, SerializationEncoding::Capnp] {
-            let message = BusMessage::with_str_topic(
-                "events.unsupported.payload",
-                payload_type,
-                Bytes::from_static(b"malformed unsupported payload"),
-                encoding,
-            );
-            get_message_bus()
-                .borrow_mut()
-                .add_streaming_type(payload_type);
-            republish_external_message(&message).unwrap();
-        }
+        let message = BusMessage::with_str_topic(
+            "events.unsupported.payload",
+            payload_type,
+            Bytes::from_static(b"malformed unsupported payload"),
+            SerializationEncoding::Sbe,
+        );
+        get_message_bus()
+            .borrow_mut()
+            .add_streaming_type(payload_type);
+        republish_external_message(&message).unwrap();
 
         assert!(received.borrow().is_empty());
         reset_message_bus();
@@ -3092,6 +3458,7 @@ mod tests {
             }),
             None,
         );
+
         get_message_bus()
             .borrow_mut()
             .add_streaming_type(BusPayloadType::QuoteTick);
@@ -3159,70 +3526,6 @@ mod tests {
         reset_message_bus();
     }
 
-    #[cfg(feature = "capnp")]
-    #[rstest]
-    fn publish_quote_capnp_forwards_decodable_payload_to_external_egress() {
-        let publications = install_capturing_external_egress(SerializationEncoding::Capnp);
-        let quote = QuoteTick::default();
-
-        publish_quote("data.quotes.TEST".into(), &quote);
-
-        let publications = publications.borrow();
-        assert_eq!(publications.len(), 1);
-        assert_eq!(publications[0].topic, "data.quotes.TEST");
-        let reader = capnp::serialize::read_message(
-            &mut &publications[0].payload[..],
-            capnp::message::ReaderOptions::new(),
-        )
-        .expect("Cap'n Proto payload must be readable");
-        let root = reader
-            .get_root::<market_capnp::quote_tick::Reader>()
-            .expect("Cap'n Proto payload must have a QuoteTick root");
-        let decoded =
-            QuoteTick::from_capnp(root).expect("Cap'n Proto payload must decode as QuoteTick");
-        assert_eq!(decoded, quote);
-        drop(publications);
-        reset_message_bus();
-    }
-
-    #[cfg(feature = "capnp")]
-    #[rstest]
-    fn publish_option_greeks_capnp_forwards_decodable_payload_to_external_egress() {
-        let publications = install_capturing_external_egress(SerializationEncoding::Capnp);
-        let greeks = option_greeks();
-
-        publish_option_greeks("data.option_greeks.TEST".into(), &greeks);
-
-        let publications = publications.borrow();
-        assert_eq!(publications.len(), 1);
-        assert_eq!(publications[0].topic, "data.option_greeks.TEST");
-        let reader = capnp::serialize::read_message(
-            &mut &publications[0].payload[..],
-            capnp::message::ReaderOptions::new(),
-        )
-        .expect("Cap'n Proto payload must be readable");
-        let root = reader
-            .get_root::<market_capnp::option_greeks::Reader>()
-            .expect("Cap'n Proto payload must have an OptionGreeks root");
-        let decoded = OptionGreeks::from_capnp(root)
-            .expect("Cap'n Proto payload must decode as OptionGreeks");
-        assert_eq!(decoded, greeks);
-        drop(publications);
-        reset_message_bus();
-    }
-
-    #[cfg(not(feature = "capnp"))]
-    #[rstest]
-    fn publish_quote_capnp_without_feature_drops_payload() {
-        let publications = install_capturing_external_egress(SerializationEncoding::Capnp);
-        let quote = QuoteTick::default();
-
-        publish_quote("data.quotes.TEST".into(), &quote);
-
-        assert!(publications.borrow().is_empty());
-        reset_message_bus();
-    }
-
     #[rstest]
     fn publish_quote_external_egress_respects_filter_and_suppress_guard() {
         let publications = install_capturing_external_egress(SerializationEncoding::MsgPack);
@@ -3234,10 +3537,12 @@ mod tests {
         publish_quote("data.quotes.FILTERED".into(), &quote);
 
         get_message_bus().borrow_mut().set_types_filter(Vec::new());
+
         {
             let _guard = SuppressExternalGuard::new();
             publish_quote("data.quotes.SUPPRESSED".into(), &quote);
         }
+
         publish_quote("data.quotes.PUBLISHED".into(), &quote);
 
         let publications = publications.borrow();
@@ -3309,6 +3614,7 @@ mod tests {
             encoding_market_data: Some(SerializationEncoding::MsgPack),
             ..Default::default()
         });
+
         let quote = QuoteTick::default();
 
         publish_quote("data.quotes.TEST".into(), &quote);
@@ -3375,7 +3681,6 @@ mod tests {
         let pub_count = msgbus.borrow().pub_count();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |quote: &QuoteTick| {
             received_clone.borrow_mut().push(*quote);
         });
@@ -3395,7 +3700,6 @@ mod tests {
         let _msgbus = get_message_bus();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |trade: &TradeTick| {
             received_clone.borrow_mut().push(*trade);
         });
@@ -3413,7 +3717,6 @@ mod tests {
         let _msgbus = get_message_bus();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |bar: &Bar| {
             received_clone.borrow_mut().push(*bar);
         });
@@ -3431,7 +3734,6 @@ mod tests {
         let _msgbus = get_message_bus();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |deltas: &OrderBookDeltas| {
             received_clone.borrow_mut().push(deltas.clone());
         });
@@ -3451,7 +3753,6 @@ mod tests {
         let _msgbus = get_message_bus();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from_with_id("unsub-test", move |quote: &QuoteTick| {
             received_clone.borrow_mut().push(*quote);
         });
@@ -3473,7 +3774,6 @@ mod tests {
         let _msgbus = get_message_bus();
         let received = Rc::new(RefCell::new(Vec::new()));
         let received_clone = received.clone();
-
         let handler = TypedHandler::from(move |quote: &QuoteTick| {
             received_clone.borrow_mut().push(*quote);
         });
@@ -3629,6 +3929,7 @@ mod tests {
             0.into(),
             Some(Currency::USD()),
         );
+
         send_account_state(endpoint, &state);
 
         assert!(*topic_retrieved.borrow());
@@ -3752,13 +4053,14 @@ mod tests {
         let resp = DataResponse::Quotes(QuotesResponse {
             correlation_id: UUID4::new(),
             client_id: ClientId::new("SIM"),
-            instrument_id: InstrumentId::from("TEST.VENUE"),
-            data: vec![],
+            instrument_ids: vec![InstrumentId::from("TEST.VENUE")],
+            data: (vec![]).into(),
             start: None,
             end: None,
             ts_init: 0.into(),
             params: None,
         });
+
         send_data_response(endpoint, resp);
 
         assert!(*topic_retrieved.borrow());
@@ -3772,11 +4074,12 @@ mod tests {
 
         let msgbus = get_message_bus();
         let res_count = msgbus.borrow().res_count();
+
         let resp = DataResponse::Quotes(QuotesResponse {
             correlation_id: UUID4::new(),
             client_id: ClientId::new("SIM"),
-            instrument_id: InstrumentId::from("TEST.VENUE"),
-            data: vec![],
+            instrument_ids: vec![InstrumentId::from("TEST.VENUE")],
+            data: (vec![]).into(),
             start: None,
             end: None,
             ts_init: 0.into(),
@@ -3797,23 +4100,21 @@ mod tests {
         let bar_type = BarType::from("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL");
 
         let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<CustomDataResponse>(&DataResponse::Data(
-            CustomDataResponse::new(
-                correlation_id,
-                client_id,
-                Some(venue),
-                DataType::new("TestData", None, None),
-                Vec::<u8>::new(),
-                None,
-                None,
-                UnixNanos::default(),
-                None,
-            ),
-        ));
+        assert_response_handler_is_consumed(&DataResponse::Data(CustomDataResponse::new(
+            correlation_id,
+            client_id,
+            Some(venue),
+            DataType::new("TestData", None, None),
+            Vec::<u8>::new(),
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        )));
 
         let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<InstrumentResponse>(&DataResponse::Instrument(
-            Box::new(InstrumentResponse::new(
+        assert_response_handler_is_consumed(&DataResponse::Instrument(Box::new(
+            InstrumentResponse::new(
                 correlation_id,
                 client_id,
                 instrument_id,
@@ -3822,95 +4123,83 @@ mod tests {
                 None,
                 UnixNanos::default(),
                 None,
-            )),
-        ));
-
-        let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<InstrumentsResponse>(&DataResponse::Instruments(
-            InstrumentsResponse::new(
-                correlation_id,
-                client_id,
-                venue,
-                Vec::new(),
-                None,
-                None,
-                UnixNanos::default(),
-                None,
             ),
-        ));
+        )));
 
         let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<BookResponse>(&DataResponse::Book(
-            BookResponse::new(
-                correlation_id,
-                client_id,
-                instrument_id,
-                OrderBook::new(instrument_id, BookType::L2_MBP),
-                None,
-                None,
-                UnixNanos::default(),
-                None,
-            ),
-        ));
+        assert_response_handler_is_consumed(&DataResponse::Instruments(InstrumentsResponse::new(
+            correlation_id,
+            client_id,
+            venue,
+            Vec::new(),
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        )));
 
         let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<BookDeltasResponse>(&DataResponse::BookDeltas(
-            BookDeltasResponse::new(
-                correlation_id,
-                client_id,
-                instrument_id,
-                Vec::new(),
-                None,
-                None,
-                UnixNanos::default(),
-                None,
-            ),
-        ));
+        assert_response_handler_is_consumed(&DataResponse::Book(BookResponse::new(
+            correlation_id,
+            client_id,
+            instrument_id,
+            OrderBook::new(instrument_id, BookType::L2_MBP),
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        )));
 
         let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<BookDepthResponse>(&DataResponse::BookDepth(
-            BookDepthResponse::new(
-                correlation_id,
-                client_id,
-                instrument_id,
-                Vec::new(),
-                None,
-                None,
-                UnixNanos::default(),
-                None,
-            ),
-        ));
+        assert_response_handler_is_consumed(&DataResponse::BookDeltas(BookDeltasResponse::new(
+            correlation_id,
+            client_id,
+            instrument_id,
+            Vec::new(),
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        )));
 
         let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<QuotesResponse>(&DataResponse::Quotes(
-            QuotesResponse::new(
-                correlation_id,
-                client_id,
-                instrument_id,
-                Vec::new(),
-                None,
-                None,
-                UnixNanos::default(),
-                None,
-            ),
-        ));
+        assert_response_handler_is_consumed(&DataResponse::BookDepth(BookDepthResponse::new(
+            correlation_id,
+            client_id,
+            instrument_id,
+            Vec::new(),
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        )));
 
         let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<TradesResponse>(&DataResponse::Trades(
-            TradesResponse::new(
-                correlation_id,
-                client_id,
-                instrument_id,
-                Vec::new(),
-                None,
-                None,
-                UnixNanos::default(),
-                None,
-            ),
-        ));
+        assert_response_handler_is_consumed(&DataResponse::Quotes(QuotesResponse::new(
+            correlation_id,
+            client_id,
+            instrument_id,
+            Vec::new(),
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        )));
 
         let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<FundingRatesResponse>(&DataResponse::FundingRates(
+        assert_response_handler_is_consumed(&DataResponse::Trades(TradesResponse::new(
+            correlation_id,
+            client_id,
+            instrument_id,
+            Vec::new(),
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        )));
+
+        let correlation_id = UUID4::new();
+        assert_response_handler_is_consumed(&DataResponse::FundingRates(
             FundingRatesResponse::new(
                 correlation_id,
                 client_id,
@@ -3924,11 +4213,11 @@ mod tests {
         ));
 
         let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<OptionChainReferencePriceResponse>(
-            &DataResponse::OptionChainReferencePrice(OptionChainReferencePriceResponse::new(
+        assert_response_handler_is_consumed(&DataResponse::OptionChainReferencePrice(
+            OptionChainReferencePriceResponse::new(
                 correlation_id,
                 client_id,
-                OptionSeriesId::new(
+                OptionSeriesId::new_derived(
                     venue,
                     Ustr::from("BTC"),
                     Ustr::from("BTC"),
@@ -3937,22 +4226,20 @@ mod tests {
                 Some(Price::from("50123.45")),
                 UnixNanos::default(),
                 None,
-            )),
-        );
-
-        let correlation_id = UUID4::new();
-        assert_response_handler_is_consumed::<BarsResponse>(&DataResponse::Bars(
-            BarsResponse::new(
-                correlation_id,
-                client_id,
-                bar_type,
-                Vec::new(),
-                None,
-                None,
-                UnixNanos::default(),
-                None,
             ),
         ));
+
+        let correlation_id = UUID4::new();
+        assert_response_handler_is_consumed(&DataResponse::Bars(BarsResponse::new(
+            correlation_id,
+            client_id,
+            bar_type,
+            Vec::new(),
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        )));
     }
 
     #[rstest]
@@ -3966,12 +4253,12 @@ mod tests {
         let second_handler_calls = second_calls.clone();
         register_response_handler(
             &correlation_id,
-            ShareableMessageHandler::from_typed(move |_response: &QuotesResponse| {
+            TypedHandler::from(move |_response: &DataResponseEnvelope| {
                 first_handler_calls.set(first_handler_calls.get() + 1);
                 let second_handler_calls = second_handler_calls.clone();
                 register_response_handler(
                     &correlation_id,
-                    ShareableMessageHandler::from_typed(move |_response: &QuotesResponse| {
+                    TypedHandler::from(move |_response: &DataResponseEnvelope| {
                         second_handler_calls.set(second_handler_calls.get() + 1);
                     }),
                 );
@@ -4057,6 +4344,7 @@ mod tests {
         let cmd_handler = TypedIntoHandler::from(move |_cmd: TradingCommand| {
             *cmd_received_clone.borrow_mut() = true;
         });
+
         let cmd_endpoint: MStr<Endpoint> = "ReentrantTest.execCmd".into();
         register_trading_command_endpoint(cmd_endpoint, cmd_handler);
 
@@ -4106,6 +4394,7 @@ mod tests {
         let cmd_handler = TypedIntoHandler::from(move |_cmd: DataCommand| {
             *cmd_received_clone.borrow_mut() = true;
         });
+
         let cmd_endpoint: MStr<Endpoint> = "ReentrantTest.dataCmd2".into();
         register_data_command_endpoint(cmd_endpoint, cmd_handler);
 
@@ -4150,6 +4439,7 @@ mod tests {
         let evt_handler = TypedIntoHandler::from(move |_event: OrderEventAny| {
             *evt_received_clone.borrow_mut() = true;
         });
+
         let evt_endpoint: MStr<Endpoint> = "ReentrantTest.orderEvt2".into();
         register_order_event_endpoint(evt_endpoint, evt_handler);
 
@@ -4190,13 +4480,14 @@ mod tests {
         // Tests deeply nested re-entrant calls: order event -> trading command -> order event.
         // This simulates a complex scenario where handlers chain multiple calls.
         let _msgbus = get_message_bus();
-        let call_depth = Rc::new(RefCell::new(0u32));
+        let call_depth = Rc::new(RefCell::new(0_u32));
 
         let final_received = Rc::new(RefCell::new(false));
         let final_received_clone = final_received.clone();
         let final_evt_handler = TypedIntoHandler::from(move |_event: OrderEventAny| {
             *final_received_clone.borrow_mut() = true;
         });
+
         let final_evt_endpoint: MStr<Endpoint> = "ReentrantTest.finalEvt".into();
         register_order_event_endpoint(final_evt_endpoint, final_evt_handler);
 
@@ -4206,6 +4497,7 @@ mod tests {
             let event = OrderEventAny::Denied(OrderDeniedSpec::builder().build());
             send_order_event(final_evt_endpoint, event);
         });
+
         let mid_cmd_endpoint: MStr<Endpoint> = "ReentrantTest.midCmd".into();
         register_trading_command_endpoint(mid_cmd_endpoint, mid_cmd_handler);
 
@@ -4225,6 +4517,7 @@ mod tests {
             ));
             send_trading_command(mid_cmd_endpoint, command);
         });
+
         let init_evt_endpoint: MStr<Endpoint> = "ReentrantTest.initEvt".into();
         register_order_event_endpoint(init_evt_endpoint, init_evt_handler);
 
@@ -4402,6 +4695,7 @@ mod tests {
 
         let observations = Rc::new(RefCell::new(Vec::new()));
         let observations_clone = observations.clone();
+
         let handler = ShareableMessageHandler::from_any(move |message| {
             let value = *message.downcast_ref::<u32>().unwrap();
             observations_clone.borrow_mut().push((
@@ -4410,6 +4704,7 @@ mod tests {
                 get_message_bus().borrow().sent_count(),
             ));
         });
+
         register_any(endpoint, handler);
 
         send_any(endpoint, &11_u32);
@@ -4447,6 +4742,7 @@ mod tests {
             None,
             None, // correlation_id
         );
+
         send_trading_command(
             "endpoint.send.trading.command.test".into(),
             TradingCommand::CancelAllOrders(cancel_all),
@@ -4503,7 +4799,7 @@ mod tests {
         let handler_calls_clone = handler_calls.clone();
         register_response_handler(
             &correlation_id,
-            ShareableMessageHandler::from_typed(move |_resp: &QuotesResponse| {
+            TypedHandler::from(move |_resp: &DataResponseEnvelope| {
                 handler_calls_clone.set(handler_calls_clone.get() + 1);
             }),
         );
@@ -4511,13 +4807,14 @@ mod tests {
         let response = DataResponse::Quotes(QuotesResponse {
             correlation_id,
             client_id: ClientId::new("SIM"),
-            instrument_id: InstrumentId::from("TEST.VENUE"),
-            data: vec![],
+            instrument_ids: vec![InstrumentId::from("TEST.VENUE")],
+            data: (vec![]).into(),
             start: None,
             end: None,
             ts_init: 0.into(),
             params: None,
         });
+
         send_response(&correlation_id, &response);
         send_response(&correlation_id, &response);
 
@@ -4551,18 +4848,20 @@ mod tests {
         let correlation_id = UUID4::new();
         register_response_handler(
             &correlation_id,
-            ShareableMessageHandler::from_typed(|_resp: &QuotesResponse| {}),
+            TypedHandler::from(|_resp: &DataResponseEnvelope| {}),
         );
+
         let response = DataResponse::Quotes(QuotesResponse {
             correlation_id,
             client_id: ClientId::new("SIM"),
-            instrument_id: InstrumentId::from("TEST.VENUE"),
-            data: vec![],
+            instrument_ids: vec![InstrumentId::from("TEST.VENUE")],
+            data: (vec![]).into(),
             start: None,
             end: None,
             ts_init: 0.into(),
             params: None,
         });
+
         send_response(&correlation_id, &response);
 
         assert!(tap.publish_topics().is_empty());
@@ -4597,6 +4896,7 @@ mod tests {
 
     impl BusTap for NoopTap {
         fn on_publish(&self, _topic: MStr<Topic>, _message: &dyn std::any::Any) {}
+
         fn on_send(&self, _endpoint: MStr<Endpoint>, _message: &dyn std::any::Any) {}
     }
 

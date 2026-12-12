@@ -22,11 +22,11 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
 #[derive(
     Clone,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -51,11 +51,11 @@ pub enum BybitWsOperation {
 #[derive(
     Clone,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -84,11 +84,11 @@ pub enum BybitWsPrivateChannel {
 #[derive(
     Clone,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -111,4 +111,8 @@ pub enum BybitWsPublicChannel {
     Kline,
     /// Ticker updates.
     Tickers,
+    /// Public liquidation updates.
+    #[serde(rename = "allLiquidation")]
+    #[strum(serialize = "allLiquidation")]
+    AllLiquidation,
 }

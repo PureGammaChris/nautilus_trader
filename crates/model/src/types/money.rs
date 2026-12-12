@@ -23,6 +23,8 @@
 //!
 //! Adding or subtracting two `Money` values requires matching effective fixed-point scales.
 //! These operations panic on a scale mismatch.
+//! An intermediate result can exceed the domain bounds if it fits the backing integer.
+//! Use [`Money::from_raw_checked`] to validate a completed result.
 //! Comparisons and hashes account for scale differences without rounding.
 //!
 //! | Operation         | Result    | Notes                             |
@@ -70,7 +72,7 @@ use nautilus_core::{
     },
     string::formatting::Separable,
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Deserializer, Serialize};
 
 #[cfg(not(any(feature = "defi", feature = "high-precision")))]
@@ -79,26 +81,24 @@ use super::fixed::{f64_to_fixed_i64, fixed_i64_to_f64};
 use super::fixed::{f64_to_fixed_i128, fixed_i128_to_f64};
 #[cfg(feature = "defi")]
 use crate::types::fixed::MAX_FLOAT_PRECISION;
-use crate::types::{
-    Currency, Quantity,
-    fixed::{
-        FIXED_PRECISION, FIXED_SCALAR, canonical_raw, check_fixed_precision, check_fixed_raw_i128,
-        check_fixed_raw_u128, compare_raw_signed, mantissa_exponent_to_fixed_i128, raw_scale,
-        raw_scales_match, scaled_raw_to_decimal,
+use crate::{
+    deserialization::StringInput,
+    types::{
+        Currency, Quantity,
+        fixed::{
+            FIXED_PRECISION, FIXED_SCALAR, canonical_raw, check_fixed_precision,
+            check_fixed_raw_i128, check_fixed_raw_u128, compare_raw_signed, format_scaled_i128,
+            mantissa_exponent_to_fixed_i128, mantissa_exponent_to_raw_checked,
+            parse_decimal_mantissa, raw_scales_match, remove_underscores, scaled_raw_to_decimal,
+        },
     },
 };
-
-// -----------------------------------------------------------------------------
-// MoneyRaw
-// -----------------------------------------------------------------------------
 
 #[cfg(feature = "high-precision")]
 pub type MoneyRaw = i128;
 
 #[cfg(not(feature = "high-precision"))]
 pub type MoneyRaw = i64;
-
-// -----------------------------------------------------------------------------
 
 /// The maximum raw money integer value.
 ///
@@ -124,10 +124,6 @@ pub static MONEY_RAW_MAX: MoneyRaw = (MONEY_MAX as MoneyRaw) * (FIXED_SCALAR as 
 #[allow(unsafe_code)]
 pub static MONEY_RAW_MIN: MoneyRaw = (MONEY_MIN as MoneyRaw) * (FIXED_SCALAR as MoneyRaw);
 
-// -----------------------------------------------------------------------------
-// MONEY_MAX
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The maximum valid money amount that can be represented.
 pub const MONEY_MAX: f64 = 17_014_118_346_046.0;
@@ -135,10 +131,6 @@ pub const MONEY_MAX: f64 = 17_014_118_346_046.0;
 #[cfg(not(feature = "high-precision"))]
 /// The maximum valid money amount that can be represented.
 pub const MONEY_MAX: f64 = 9_223_372_036.0;
-
-// -----------------------------------------------------------------------------
-// MONEY_MIN
-// -----------------------------------------------------------------------------
 
 #[cfg(feature = "high-precision")]
 /// The minimum valid money amount that can be represented.
@@ -148,9 +140,10 @@ pub const MONEY_MIN: f64 = -17_014_118_346_046.0;
 /// The minimum valid money amount that can be represented.
 pub const MONEY_MIN: f64 = -9_223_372_036.0;
 
-// -----------------------------------------------------------------------------
-
 /// Represents an amount of money in a specified currency denomination.
+///
+/// The currency precision supplies default rounding and minimum display precision.
+/// Exact constructors and raw construction retain finer native fixed-point amounts.
 ///
 /// - [`MONEY_MAX`] - Maximum representable money amount
 /// - [`MONEY_MIN`] - Minimum representable money amount
@@ -248,15 +241,6 @@ impl Money {
 
         check_fixed_precision(currency.precision)?;
 
-        // TODO: Enforce spurious bits validation in v2
-        // Validate raw value has no spurious bits beyond the precision scale
-        // if raw != 0 {
-        //     #[cfg(feature = "high-precision")]
-        //     super::fixed::check_fixed_raw_i128(raw, currency.precision)?;
-        //     #[cfg(not(feature = "high-precision"))]
-        //     super::fixed::check_fixed_raw_i64(raw, currency.precision)?;
-        // }
-
         Ok(Self { raw, currency })
     }
 
@@ -271,7 +255,6 @@ impl Money {
     #[must_use]
     pub fn from_mantissa_exponent(mantissa: i64, exponent: i8, currency: Currency) -> Self {
         check_fixed_precision(currency.precision).expect_display(FAILED);
-
         if mantissa == 0 {
             return Self { raw: 0, currency };
         }
@@ -433,7 +416,7 @@ impl Money {
     ///
     /// # Panics
     ///
-    /// With the `defi` feature, panics if precision exceeds `MAX_FLOAT_PRECISION` (16).
+    /// Panics if the `defi` feature is enabled and precision exceeds `MAX_FLOAT_PRECISION` (16).
     #[must_use]
     pub fn as_f64(&self) -> f64 {
         #[cfg(feature = "defi")]
@@ -453,36 +436,29 @@ impl Money {
     }
 
     /// Returns the value of this instance as a `Decimal`.
+    ///
+    /// Preserves stored fractional digits beyond the currency precision. Values whose
+    /// significant digits exceed the 96-bit mantissa of Rust `Decimal` can lose scale during conversion.
     #[must_use]
     pub fn as_decimal(&self) -> Decimal {
-        // Scale down the raw value to match the precision
-        let precision = self.currency.precision;
-        let precision_diff = FIXED_PRECISION.saturating_sub(precision);
-
-        // Money's raw value is stored at fixed precision scale, but needs to be adjusted
-        // to the currency's actual precision for decimal conversion.
-        let rescaled_raw = self.raw / MoneyRaw::pow(10, u32::from(precision_diff));
-
-        #[allow(
-            clippy::useless_conversion,
-            reason = "i128::from is real when MoneyRaw is i64"
-        )]
-        scaled_raw_to_decimal(i128::from(rescaled_raw), precision)
+        let (raw, precision) = self.raw_at_precision();
+        scaled_raw_to_decimal(raw, precision)
     }
 
     /// Returns a formatted string representation of this instance.
     #[must_use]
     pub fn to_formatted_string(&self) -> String {
-        let amount_str = if self.currency.precision > crate::types::fixed::MAX_FLOAT_PRECISION {
-            self.raw.to_string()
-        } else {
-            self.as_decimal().to_string()
-        };
+        let amount_str = self.to_decimal_string();
         format!(
             "{} {}",
             amount_str.separate_with_underscores(),
             self.currency.code
         )
+    }
+
+    pub(crate) fn to_decimal_string(self) -> String {
+        let (raw, precision) = self.raw_at_precision();
+        format_scaled_i128(raw, precision)
     }
 
     /// Converts a quantity denominated in `currency` to money without rounding.
@@ -511,6 +487,32 @@ impl Money {
         })?;
 
         Self::from_rescaled_raw(raw, quantity.precision, currency, "quantity")
+    }
+
+    fn raw_at_precision(&self) -> (i128, u8) {
+        let precision_diff = FIXED_PRECISION.saturating_sub(self.currency.precision);
+        let scale = MoneyRaw::pow(10, u32::from(precision_diff));
+        let mut raw = self.raw;
+        if raw % scale == 0 {
+            return (Self::raw_as_i128(raw / scale), self.currency.precision);
+        }
+
+        let mut precision = FIXED_PRECISION;
+
+        while raw % 10 == 0 {
+            raw /= 10;
+            precision -= 1;
+        }
+
+        (Self::raw_as_i128(raw), precision)
+    }
+
+    fn raw_as_i128(raw: MoneyRaw) -> i128 {
+        #[allow(
+            clippy::useless_conversion,
+            reason = "i128::from is a widening conversion when MoneyRaw is i64"
+        )]
+        i128::from(raw)
     }
 
     /// Creates a new [`Money`] from a `Decimal` value with specified currency.
@@ -552,6 +554,132 @@ impl Money {
         Ok(Self { raw, currency })
     }
 
+    /// Creates money rounded to the native fixed-point scale with midpoint-to-even rounding.
+    ///
+    /// Uses the greater of the native scale and the currency precision. The currency
+    /// identity and its default display precision remain unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the currency precision is invalid or the rounded amount exceeds money bounds.
+    pub fn from_decimal_native(decimal: Decimal, currency: Currency) -> CorrectnessResult<Self> {
+        let rounded = decimal.round_dp_with_strategy(
+            u32::from(FIXED_PRECISION.max(currency.precision)),
+            RoundingStrategy::MidpointNearestEven,
+        );
+        Self::from_decimal_exact(rounded, currency)
+    }
+
+    /// Creates money without rounding to the currency precision.
+    ///
+    /// The native fixed-point scale limits the amount precision. The currency
+    /// identity and its default precision remain unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the currency precision is invalid, the amount loses precision at the
+    /// native scale, or the amount exceeds money bounds.
+    pub fn from_decimal_exact(decimal: Decimal, currency: Currency) -> CorrectnessResult<Self> {
+        Self::from_exact_parts(decimal.mantissa(), decimal.scale() as i32, currency)
+    }
+
+    /// Parses an amount and currency without rounding to the currency precision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the input is invalid, its currency is unknown, or its amount
+    /// is not exactly representable at the native scale within money bounds.
+    pub fn from_str_exact(value: &str) -> Result<Self, String> {
+        Self::parse(value, true)
+    }
+
+    pub(crate) fn from_decimal_str_exact(value: &str, currency: Currency) -> Result<Self, String> {
+        let invalid_decimal = || format!("Invalid decimal value '{value}'");
+
+        let (amount, exponent) = match value.split_once(['e', 'E']) {
+            Some((amount, exponent)) => {
+                let exponent = exponent.parse::<i16>().map_err(|_| invalid_decimal())?;
+                (amount, i32::from(exponent))
+            }
+            None => (value, 0),
+        };
+
+        let amount = if let Some((_, fraction)) = amount.split_once('.') {
+            if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid_decimal());
+            }
+
+            let trimmed = amount.trim_end_matches('0');
+            let trimmed = trimmed.strip_suffix('.').unwrap_or(trimmed);
+
+            if matches!(trimmed, "" | "+" | "-") && !fraction.is_empty() {
+                "0"
+            } else {
+                trimmed
+            }
+        } else {
+            amount
+        };
+
+        let (amount, whole_zeros) = if amount.contains('.') {
+            (amount, 0)
+        } else {
+            let trimmed = amount.trim_end_matches('0');
+            let zeros = i32::try_from(amount.len() - trimmed.len()).map_err(|e| e.to_string())?;
+            if zeros > 0 && matches!(trimmed, "" | "+" | "-") {
+                ("0", zeros)
+            } else {
+                (trimmed, zeros)
+            }
+        };
+
+        let (mantissa, precision) = parse_decimal_mantissa(amount)?;
+        Self::from_exact_parts(
+            mantissa,
+            i32::from(precision) - exponent - whole_zeros,
+            currency,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn from_exact_parts(
+        mut mantissa: i128,
+        mut precision: i32,
+        currency: Currency,
+    ) -> CorrectnessResult<Self> {
+        check_fixed_precision(currency.precision)?;
+        let target_precision = currency.precision.max(FIXED_PRECISION);
+        if mantissa == 0 {
+            return Ok(Self::zero(currency));
+        }
+
+        while precision > i32::from(target_precision) && mantissa % 10 == 0 {
+            mantissa /= 10;
+            precision -= 1;
+        }
+
+        if precision > i32::from(target_precision) {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!("amount exceeds native money precision {target_precision}"),
+            });
+        }
+
+        let exponent =
+            i8::try_from(-precision).map_err(|_| CorrectnessError::PredicateViolation {
+                message: "amount exceeds native money exponent range".to_string(),
+            })?;
+
+        let raw = mantissa_exponent_to_raw_checked::<MoneyRaw>(
+            mantissa,
+            exponent,
+            target_precision,
+            "exact Money construction",
+            "MoneyRaw",
+            "Money",
+        )?;
+        Self::from_raw_checked(raw, currency)
+    }
+
     #[allow(
         clippy::useless_conversion,
         reason = "the raw width differs when high-precision is disabled"
@@ -566,7 +694,6 @@ impl Money {
         check_fixed_precision(currency.precision)?;
         let source_precision = source_precision.max(FIXED_PRECISION);
         let target_precision = currency.precision.max(FIXED_PRECISION);
-
         let raw = match source_precision.cmp(&target_precision) {
             Ordering::Less => {
                 let scale = 10_i128.pow(u32::from(target_precision - source_precision));
@@ -602,33 +729,51 @@ impl Money {
 
         Self::from_raw_checked(raw, currency)
     }
+
+    fn parse(value: &str, exact: bool) -> Result<Self, String> {
+        let mut parts = value.split_whitespace();
+
+        // Ensure we have both the amount and currency
+        let (Some(amount), Some(currency), None) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!(
+                "Error invalid input format '{value}'. Expected '<amount> <currency>'"
+            ));
+        };
+
+        let clean_amount = remove_underscores(amount);
+
+        let currency = Currency::from_str(currency).map_err(|e| e.to_string())?;
+        if exact {
+            return Self::from_decimal_str_exact(&clean_amount, currency);
+        }
+
+        if clean_amount.contains('e') || clean_amount.contains('E') {
+            let decimal = Decimal::from_scientific(&clean_amount)
+                .map_err(|e| format!("Error parsing amount '{amount}' as Decimal: {e}"))?;
+            return Self::from_decimal(decimal, currency).map_err(|e| e.to_string());
+        }
+
+        let (mantissa, amount_precision) = parse_decimal_mantissa(&clean_amount)?;
+        let exponent = -i8::try_from(amount_precision).map_err(|e| e.to_string())?;
+        let raw = mantissa_exponent_to_raw_checked::<MoneyRaw>(
+            mantissa,
+            exponent,
+            currency.precision,
+            "Money::from_str",
+            "MoneyRaw",
+            "Money",
+        )
+        .map_err(|e| e.to_string())?;
+        Self::from_raw_checked(raw, currency).map_err(|e| e.to_string())
+    }
 }
 
 impl FromStr for Money {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let parts: Vec<&str> = value.split_whitespace().collect();
-
-        // Ensure we have both the amount and currency
-        if parts.len() != 2 {
-            return Err(format!(
-                "Error invalid input format '{value}'. Expected '<amount> <currency>'"
-            ));
-        }
-
-        let clean_amount = parts[0].replace('_', "");
-
-        let decimal = if clean_amount.contains('e') || clean_amount.contains('E') {
-            Decimal::from_scientific(&clean_amount)
-                .map_err(|e| format!("Error parsing amount '{}' as Decimal: {e}", parts[0]))?
-        } else {
-            Decimal::from_str(&clean_amount)
-                .map_err(|e| format!("Error parsing amount '{}' as Decimal: {e}", parts[0]))?
-        };
-
-        let currency = Currency::from_str(parts[1]).map_err(|e| e.to_string())?;
-        Self::from_decimal(decimal, currency).map_err(|e| e.to_string())
+        Self::parse(value, false)
     }
 }
 
@@ -685,6 +830,7 @@ impl Ord for Money {
 
 impl Neg for Money {
     type Output = Self;
+
     fn neg(self) -> Self::Output {
         Self {
             raw: -self.raw,
@@ -695,6 +841,7 @@ impl Neg for Money {
 
 impl Add for Money {
     type Output = Self;
+
     fn add(self, rhs: Self) -> Self::Output {
         assert_eq!(
             self.currency, rhs.currency,
@@ -705,6 +852,7 @@ impl Add for Money {
             raw_scales_match(self.currency.precision, rhs.currency.precision),
             "Cannot add `Money` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -717,6 +865,7 @@ impl Add for Money {
 
 impl Sub for Money {
     type Output = Self;
+
     fn sub(self, rhs: Self) -> Self::Output {
         assert_eq!(
             self.currency, rhs.currency,
@@ -727,6 +876,7 @@ impl Sub for Money {
             raw_scales_match(self.currency.precision, rhs.currency.precision),
             "Cannot subtract `Money` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -739,6 +889,7 @@ impl Sub for Money {
 
 impl Add<Decimal> for Money {
     type Output = Decimal;
+
     fn add(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() + rhs
     }
@@ -746,6 +897,7 @@ impl Add<Decimal> for Money {
 
 impl Sub<Decimal> for Money {
     type Output = Decimal;
+
     fn sub(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() - rhs
     }
@@ -753,6 +905,7 @@ impl Sub<Decimal> for Money {
 
 impl Mul<Decimal> for Money {
     type Output = Decimal;
+
     fn mul(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() * rhs
     }
@@ -760,6 +913,7 @@ impl Mul<Decimal> for Money {
 
 impl Div<Decimal> for Money {
     type Output = Decimal;
+
     fn div(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() / rhs
     }
@@ -767,6 +921,7 @@ impl Div<Decimal> for Money {
 
 impl Add<f64> for Money {
     type Output = f64;
+
     fn add(self, rhs: f64) -> Self::Output {
         self.as_f64() + rhs
     }
@@ -774,6 +929,7 @@ impl Add<f64> for Money {
 
 impl Sub<f64> for Money {
     type Output = f64;
+
     fn sub(self, rhs: f64) -> Self::Output {
         self.as_f64() - rhs
     }
@@ -781,6 +937,7 @@ impl Sub<f64> for Money {
 
 impl Mul<f64> for Money {
     type Output = f64;
+
     fn mul(self, rhs: f64) -> Self::Output {
         self.as_f64() * rhs
     }
@@ -788,6 +945,7 @@ impl Mul<f64> for Money {
 
 impl Div<f64> for Money {
     type Output = f64;
+
     fn div(self, rhs: f64) -> Self::Output {
         self.as_f64() / rhs
     }
@@ -795,42 +953,15 @@ impl Div<f64> for Money {
 
 impl Debug for Money {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.currency.precision > crate::types::fixed::MAX_FLOAT_PRECISION {
-            write!(f, "{}({}, {})", stringify!(Money), self.raw, self.currency)
-        } else {
-            let precision = self.currency.precision;
-            let scale = MoneyRaw::try_from(raw_scale(precision))
-                .expect("effective raw scale should fit in MoneyRaw");
-            let currency_scale = MoneyRaw::pow(10, u32::from(precision));
-            let amount = self.raw / (scale / currency_scale);
-
-            if precision == 0 {
-                write!(f, "{}({}, {})", stringify!(Money), amount, self.currency)
-            } else {
-                let sign = if amount < 0 { "-" } else { "" };
-                let amount_abs = amount.unsigned_abs();
-                let currency_scale = currency_scale.unsigned_abs();
-                let whole = amount_abs / currency_scale;
-                let fraction = amount_abs % currency_scale;
-                write!(
-                    f,
-                    "{}({sign}{whole}.{fraction:0>width$}, {})",
-                    stringify!(Money),
-                    self.currency,
-                    width = usize::from(precision),
-                )
-            }
-        }
+        let amount = self.to_decimal_string();
+        write!(f, "Money({amount}, {})", self.currency)
     }
 }
 
 impl Display for Money {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.currency.precision > crate::types::fixed::MAX_FLOAT_PRECISION {
-            write!(f, "{} {}", self.raw, self.currency)
-        } else {
-            write!(f, "{} {}", self.as_decimal(), self.currency)
-        }
+        let amount = self.to_decimal_string();
+        write!(f, "{amount} {}", self.currency)
     }
 }
 
@@ -848,8 +979,8 @@ impl<'de> Deserialize<'de> for Money {
     where
         D: Deserializer<'de>,
     {
-        let money_str: std::borrow::Cow<'de, str> = Deserialize::deserialize(deserializer)?;
-        Self::from_str(money_str.as_ref()).map_err(serde::de::Error::custom)
+        let StringInput(money_str) = Deserialize::deserialize(deserializer)?;
+        Self::from_str_exact(money_str.as_ref()).map_err(serde::de::Error::custom)
     }
 }
 
@@ -867,6 +998,7 @@ pub fn check_positive_money(value: Money, param: &str) -> CorrectnessResult<()> 
             type_name: "`Money`",
         });
     }
+
     Ok(())
 }
 
@@ -880,9 +1012,258 @@ mod tests {
     use crate::enums::CurrencyType;
 
     #[rstest]
+    #[case(dec!(1.0001), "1.0001 USD")]
+    #[case(dec!(0.000001), "0.000001 USD")]
+    #[case(dec!(-0.000001), "-0.000001 USD")]
+    #[case(dec!(1234.500100), "1234.5001 USD")]
+    #[case(dec!(1.230000), "1.23 USD")]
+    #[case(dec!(0.000000), "0.00 USD")]
+    fn test_exact_usd_roundtrip(#[case] amount: Decimal, #[case] expected: &str) {
+        let money = Money::from_decimal_exact(amount, Currency::USD()).unwrap();
+        let text = money.to_string();
+        let json = serde_json::to_vec(&money).unwrap();
+        let msgpack = rmp_serde::to_vec(&money).unwrap();
+        let from_text = Money::from_str_exact(&text).unwrap();
+        let from_json: Money = serde_json::from_slice(&json).unwrap();
+        let from_msgpack: Money = rmp_serde::from_slice(&msgpack).unwrap();
+
+        assert_eq!(money.currency, Currency::USD());
+        assert_eq!(money.currency.precision, 2);
+        assert_eq!(money.as_decimal(), amount);
+        assert_eq!(text, expected);
+        assert_eq!(
+            format!("{money:?}"),
+            format!(
+                "Money({}, USD)",
+                expected.split_whitespace().next().unwrap()
+            )
+        );
+        assert_eq!(from_text, money);
+        assert_eq!(from_json, money);
+        assert_eq!(from_msgpack, money);
+    }
+
+    #[rstest]
+    fn test_exact_money_arithmetic() {
+        let balance = Money::from_decimal_exact(dec!(1.0001), Currency::USD()).unwrap();
+        let fee = Money::from_decimal_exact(dec!(0.000001), Currency::USD()).unwrap();
+
+        assert_eq!((balance + fee).as_decimal(), dec!(1.000101));
+        assert_eq!((balance - fee).as_decimal(), dec!(1.000099));
+        assert_eq!((-fee).as_decimal(), dec!(-0.000001));
+        assert_eq!((fee * dec!(3)), dec!(0.000003));
+        assert_eq!(balance.to_formatted_string(), "1.0001 USD");
+        assert_eq!(balance.normalized().as_decimal(), dec!(1.00));
+    }
+
+    #[rstest]
+    #[case(1)]
+    #[case(-1)]
+    fn test_exact_money_native_precision_roundtrip(#[case] raw: MoneyRaw) {
+        let sign = if raw < 0 { "-" } else { "" };
+        let amount = format!("{sign}0.{}1", "0".repeat(usize::from(FIXED_PRECISION - 1)));
+        let decimal = Decimal::from_str(&amount).unwrap();
+        let expected = Money::from_raw(raw, Currency::USD());
+        let from_decimal = Money::from_decimal_exact(decimal, Currency::USD()).unwrap();
+        let text = format!("{amount} USD");
+        let from_text = Money::from_str_exact(&text).unwrap();
+
+        assert_eq!(from_decimal, expected);
+        assert_eq!(from_text, expected);
+        assert_eq!(from_decimal.as_decimal(), decimal);
+        assert_eq!(from_decimal.to_string(), text);
+        assert_eq!(from_decimal.currency.precision, 2);
+    }
+
+    #[rstest]
+    fn test_exact_money_rejects_native_precision_loss() {
+        let amount = format!("0.{}1", "0".repeat(usize::from(FIXED_PRECISION)));
+        let decimal = Decimal::from_str(&amount).unwrap();
+
+        assert!(Money::from_decimal_exact(decimal, Currency::USD()).is_err());
+        assert!(Money::from_str_exact(&format!("{amount} USD")).is_err());
+    }
+
+    #[rstest]
+    #[case(usize::from(FIXED_PRECISION) + 1)]
+    #[case(39)]
+    fn test_exact_money_accepts_extra_zero_digits(#[case] zeros: usize) {
+        let amount = format!("1.{}", "0".repeat(zeros));
+        let money = Money::from_str_exact(&format!("{amount} USD")).unwrap();
+
+        assert_eq!(money.as_decimal(), dec!(1.00));
+        assert_eq!(money.to_string(), "1.00 USD");
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("-")]
+    fn test_exact_money_normalizes_scientific_integer(#[case] sign: &str) {
+        let amount = format!("{sign}1{}e-39 USD", "0".repeat(39));
+        let money = Money::from_str_exact(&amount).unwrap();
+        let decimal_amount = format!("{sign}1{}.0e-39 USD", "0".repeat(39));
+        let decimal_money = Money::from_str_exact(&decimal_amount).unwrap();
+
+        assert_eq!(money.to_string(), format!("{sign}1.00 USD"));
+        assert_eq!(money.currency, Currency::USD());
+        assert_eq!(decimal_money, money);
+    }
+
+    #[rstest]
+    #[case("e0")]
+    #[case("E0")]
+    #[case("")]
+    fn test_exact_money_rejects_digits_beyond_decimal_capacity(#[case] exponent: &str) {
+        let amount = format!("1.{}1{exponent} USD", "0".repeat(28));
+
+        assert_eq!(
+            Money::from_str_exact(&amount),
+            Err(format!(
+                "amount exceeds native money precision {FIXED_PRECISION}"
+            ))
+        );
+    }
+
+    #[rstest]
+    #[case("1.0001e0 USD", "1.0001 USD")]
+    #[case("1.234e-3 USD", "0.001234 USD")]
+    #[case("1.000001E+2 USD", "100.0001 USD")]
+    #[case("-.0000 USD", "0.00 USD")]
+    #[case("0e32767 USD", "0.00 USD")]
+    fn test_exact_money_scientific(#[case] input: &str, #[case] expected: &str) {
+        let money = Money::from_str_exact(input).unwrap();
+
+        assert_eq!(money.to_string(), expected);
+        assert_eq!(money.currency, Currency::USD());
+    }
+
+    #[rstest]
+    #[case("not-a-number")]
+    #[case("None")]
+    #[case("1e")]
+    #[case("1e1.5")]
+    fn test_exact_money_rejects_invalid_exponent(#[case] amount: &str) {
+        let result = Money::from_str_exact(&format!("{amount} USD"));
+
+        assert_eq!(result, Err(format!("Invalid decimal value '{amount}'")));
+    }
+
+    #[rstest]
+    #[case("1..0")]
+    #[case("1.2.3")]
+    #[case("-")]
+    #[case(".")]
+    #[case("+-1")]
+    #[case("1.5x0")]
+    fn test_exact_money_rejects_malformed_amount(#[case] amount: &str) {
+        let result = Money::from_str_exact(&format!("{amount} USD"));
+
+        assert!(result.is_err());
+    }
+
+    #[rstest]
+    fn test_exact_money_overflow_context() {
+        let result = Money::from_str_exact("1e100 USD");
+
+        assert_eq!(
+            result,
+            Err(format!(
+                "Overflow in exact Money construction (mantissa=1, exponent=100, precision={FIXED_PRECISION})"
+            ))
+        );
+    }
+
+    #[rstest]
+    fn test_exact_money_rejects_overflow() {
+        let maximum = Money::from_raw(MONEY_RAW_MAX, Currency::USD()).as_decimal();
+        let minimum = Money::from_raw(MONEY_RAW_MIN, Currency::USD()).as_decimal();
+
+        assert!(Money::from_decimal_exact(maximum + Decimal::ONE, Currency::USD()).is_err());
+        assert!(Money::from_decimal_exact(minimum - Decimal::ONE, Currency::USD()).is_err());
+        assert_eq!(
+            Money::from_decimal_exact(maximum, Currency::USD())
+                .unwrap()
+                .raw(),
+            MONEY_RAW_MAX
+        );
+        assert_eq!(
+            Money::from_decimal_exact(minimum, Currency::USD())
+                .unwrap()
+                .raw(),
+            MONEY_RAW_MIN
+        );
+    }
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn test_as_decimal_above_decimal_mantissa() {
+        // Regression: a precision-16 currency amount above roughly 7.92e12 rescales to a raw
+        // value beyond `Decimal`'s 96-bit mantissa, which used to panic during conversion.
+        let currency = Currency::new("XYZ", 16, 0, "XYZ", crate::enums::CurrencyType::Crypto);
+        let money = Money::from_raw(MONEY_RAW_MAX, currency);
+
+        assert_eq!(money.as_decimal(), dec!(17014118346046));
+    }
+
+    #[rstest]
+    fn test_money_ordering_is_structural_across_currencies() {
+        use std::collections::BTreeSet;
+
+        let aud_low = Money::new(-1.0, Currency::AUD());
+        let aud_high = Money::new(100.0, Currency::AUD());
+        let usd_low = Money::new(-100.0, Currency::USD());
+        let usd_high = Money::new(1.0, Currency::USD());
+
+        assert_eq!(aud_high.cmp(&usd_low), Ordering::Less);
+        assert_eq!(aud_high.partial_cmp(&usd_low), Some(Ordering::Less));
+        assert_eq!(
+            (
+                aud_high < usd_low,
+                aud_high <= usd_low,
+                aud_high > usd_low,
+                aud_high >= usd_low,
+                usd_low < aud_high,
+                usd_low <= aud_high,
+                usd_low > aud_high,
+                usd_low >= aud_high,
+            ),
+            (true, true, false, false, false, false, true, true),
+        );
+
+        let expected = vec![aud_low, aud_high, usd_low, usd_high];
+        let mut sorted = vec![usd_high, aud_high, usd_low, aud_low];
+        sorted.sort();
+        let ordered = BTreeSet::from([usd_high, aud_high, usd_low, aud_low]);
+
+        assert_eq!(sorted, expected);
+        assert_eq!(ordered.into_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[rstest]
+    fn test_money_cmp_equal_matches_equality() {
+        use crate::enums::CurrencyType;
+
+        let currency = Currency::new("TST", 2, 1, "Test fiat", CurrencyType::Fiat);
+        let same_code = Currency::new("TST", 8, 2, "Test crypto", CurrencyType::Crypto);
+        let other_code = Currency::new("TSU", 2, 1, "Other fiat", CurrencyType::Fiat);
+        let money = Money::from_raw(1, currency);
+
+        let cases = [
+            (Money::from_raw(1, same_code), true),
+            (Money::from_raw(2, same_code), false),
+            (Money::from_raw(1, other_code), false),
+        ];
+
+        for (other, expected_equal) in cases {
+            assert_eq!(money == other, expected_equal);
+            assert_eq!(money.cmp(&other) == Ordering::Equal, expected_equal);
+        }
+    }
+
+    #[rstest]
     fn test_from_quantity_rejects_noncanonical_raw() {
         let precision = FIXED_PRECISION - 1;
-        let quantity = Quantity::from_raw(1, precision);
+        let quantity = Quantity { raw: 1, precision };
         let currency = Currency::new("TOKEN", FIXED_PRECISION, 0, "Token", CurrencyType::Crypto);
         let result = Money::from_quantity(quantity, currency);
 
@@ -911,17 +1292,79 @@ mod tests {
         assert!(Money::from_raw_checked(min.raw, Currency::USD()).is_ok());
     }
 
-    #[cfg(feature = "high-precision")]
+    #[cfg(all(feature = "defi", feature = "high-precision"))]
     #[rstest]
-    fn test_as_decimal_above_decimal_mantissa() {
-        // Regression: a precision-16 currency amount above roughly 7.92e12 rescales to a raw
-        // value beyond `Decimal`'s 96-bit mantissa, which used to panic during conversion and
-        // took `Display` and `to_formatted_string` down with it.
-        let currency = Currency::new("XYZ", 16, 0, "XYZ", crate::enums::CurrencyType::Crypto);
-        let money = Money::from_raw(MONEY_RAW_MAX, currency);
+    fn test_wei_above_decimal_mantissa_formats_exactly() {
+        let raw = 80_000_000_000_000_000_250_000_000_000_i128;
+        let currency = Currency::new("ETH", 18, 0, "Ether", crate::enums::CurrencyType::Crypto);
+        let money = Money::from_raw(raw, currency);
 
-        assert_eq!(money.as_decimal(), dec!(17014118346046));
-        assert_eq!(money.to_formatted_string(), "17_014_118_346_046 XYZ");
+        assert_eq!(money.to_string(), "80000000000.000000250000000000 ETH");
+        assert_eq!(
+            money.to_formatted_string(),
+            "80_000_000_000.000000250000000000 ETH"
+        );
+    }
+
+    #[cfg(all(feature = "defi", feature = "high-precision"))]
+    #[rstest]
+    fn test_exact_money_wei_precision_boundary() {
+        let currency = Currency::new(
+            "EXACT18",
+            crate::defi::WEI_PRECISION,
+            0,
+            "Exact token",
+            CurrencyType::Crypto,
+        );
+
+        Currency::register(currency, true).unwrap();
+        let amount = dec!(0.000000000000000001);
+        let text = "0.000000000000000001 EXACT18";
+        let from_decimal = Money::from_decimal_exact(amount, currency).unwrap();
+        let from_text = Money::from_str_exact(text).unwrap();
+        let too_fine = dec!(0.0000000000000000001);
+        let expected = format!(
+            "amount exceeds native money precision {}",
+            currency.precision
+        );
+
+        assert_eq!(from_decimal.raw(), 1);
+        assert_eq!(from_decimal.currency, currency);
+        assert_eq!(from_decimal.currency.precision, 18);
+        assert_eq!(from_decimal.as_decimal(), amount);
+        assert_eq!(from_decimal.to_string(), text);
+        assert_eq!(from_text, from_decimal);
+        assert_eq!(
+            Money::from_decimal_exact(too_fine, currency),
+            Err(CorrectnessError::PredicateViolation {
+                message: expected.clone(),
+            })
+        );
+        assert_eq!(
+            Money::from_str_exact("0.0000000000000000001 EXACT18"),
+            Err(expected)
+        );
+    }
+
+    #[cfg(all(feature = "defi", feature = "high-precision"))]
+    #[rstest]
+    fn test_wei_money_serde_json_round_trip() {
+        let currency = Currency::new(
+            "WXW",
+            18,
+            0,
+            "Wei exact",
+            crate::enums::CurrencyType::Crypto,
+        );
+
+        Currency::register(currency, true).unwrap();
+        let money = Money::from_raw(80_000_000_000_000_000_250_000_000_000_i128, currency);
+
+        let json = serde_json::to_string(&money).unwrap();
+        let deserialized = serde_json::from_str::<Money>(&json).unwrap();
+
+        assert_eq!(json, "\"80000000000.000000250000000000 WXW\"");
+        assert_eq!(deserialized, money);
     }
 
     #[rstest]
@@ -955,7 +1398,9 @@ mod tests {
             "Test fixed precision",
             CurrencyType::Crypto,
         );
+
         let money = Money::from_raw(MONEY_RAW_MAX, currency);
+
         let expected = if cfg!(feature = "high-precision") {
             "Money(17014118346046.0000000000000000, TST)"
         } else {
@@ -975,6 +1420,8 @@ mod tests {
 
     #[rstest]
     #[case(42.0, 0, "JPY", "Money(42, JPY)", "42 JPY")]
+    #[case(0.0, 2, "USD", "Money(0.00, USD)", "0.00 USD")]
+    #[case(-1010.12, 2, "USD", "Money(-1010.12, USD)", "-1010.12 USD")]
     #[case(1010.12, 2, "USD", "Money(1010.12, USD)", "1010.12 USD")] // Normal precision
     #[case(123.456_789, 8, "BTC", "Money(123.45678900, BTC)", "123.45678900 BTC")] // At max normal precision
     fn test_formatting_normal_precision(
@@ -985,6 +1432,7 @@ mod tests {
         #[case] expected_display: &str,
     ) {
         use crate::enums::CurrencyType;
+
         let currency = Currency::new(
             currency_code,
             precision,
@@ -992,6 +1440,7 @@ mod tests {
             currency_code,
             CurrencyType::Fiat,
         );
+
         let money = Money::new(value, currency);
 
         assert_eq!(format!("{money:?}"), expected_debug);
@@ -1004,15 +1453,15 @@ mod tests {
         1_000_000_000_000_000_000_i128,
         18,
         "wei",
-        "Money(1000000000000000000, wei)",
-        "1000000000000000000 wei"
+        "Money(1.000000000000000000, wei)",
+        "1.000000000000000000 wei"
     )] // High precision
     #[case(
         2_500_000_000_000_000_000_i128,
         18,
         "ETH",
-        "Money(2500000000000000000, ETH)",
-        "2500000000000000000 ETH"
+        "Money(2.500000000000000000, ETH)",
+        "2.500000000000000000 ETH"
     )] // High precision
     fn test_formatting_high_precision(
         #[case] raw_value: i128,
@@ -1022,6 +1471,7 @@ mod tests {
         #[case] expected_display: &str,
     ) {
         use crate::enums::CurrencyType;
+
         let currency = Currency::new(
             currency_code,
             precision,
@@ -1029,10 +1479,15 @@ mod tests {
             currency_code,
             CurrencyType::Crypto,
         );
+
         let money = Money::from_raw(raw_value, currency);
 
         assert_eq!(format!("{money:?}"), expected_debug);
         assert_eq!(format!("{money}"), expected_display);
+        assert_eq!(
+            serde_json::to_value(money).unwrap(),
+            serde_json::Value::String(expected_display.to_string()),
+        );
     }
 
     #[rstest]
@@ -1148,60 +1603,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_money_ordering_is_structural_across_currencies() {
-        use std::collections::BTreeSet;
-
-        let aud_low = Money::new(-1.0, Currency::AUD());
-        let aud_high = Money::new(100.0, Currency::AUD());
-        let usd_low = Money::new(-100.0, Currency::USD());
-        let usd_high = Money::new(1.0, Currency::USD());
-
-        assert_eq!(aud_high.cmp(&usd_low), Ordering::Less);
-        assert_eq!(aud_high.partial_cmp(&usd_low), Some(Ordering::Less));
-        assert_eq!(
-            (
-                aud_high < usd_low,
-                aud_high <= usd_low,
-                aud_high > usd_low,
-                aud_high >= usd_low,
-                usd_low < aud_high,
-                usd_low <= aud_high,
-                usd_low > aud_high,
-                usd_low >= aud_high,
-            ),
-            (true, true, false, false, false, false, true, true),
-        );
-
-        let expected = vec![aud_low, aud_high, usd_low, usd_high];
-        let mut sorted = vec![usd_high, aud_high, usd_low, aud_low];
-        sorted.sort();
-        let ordered = BTreeSet::from([usd_high, aud_high, usd_low, aud_low]);
-
-        assert_eq!(sorted, expected);
-        assert_eq!(ordered.into_iter().collect::<Vec<_>>(), expected);
-    }
-
-    #[rstest]
-    fn test_money_cmp_equal_matches_equality() {
-        use crate::enums::CurrencyType;
-
-        let currency = Currency::new("TST", 2, 1, "Test fiat", CurrencyType::Fiat);
-        let same_code = Currency::new("TST", 8, 2, "Test crypto", CurrencyType::Crypto);
-        let other_code = Currency::new("TSU", 2, 1, "Other fiat", CurrencyType::Fiat);
-        let money = Money::from_raw(1, currency);
-        let cases = [
-            (Money::from_raw(1, same_code), true),
-            (Money::from_raw(2, same_code), false),
-            (Money::from_raw(1, other_code), false),
-        ];
-
-        for (other, expected_equal) in cases {
-            assert_eq!(money == other, expected_equal);
-            assert_eq!(money.cmp(&other) == Ordering::Equal, expected_equal);
-        }
-    }
-
-    #[rstest]
     fn test_add() {
         let a = 1000.0;
         let b = 500.0;
@@ -1219,6 +1620,21 @@ mod tests {
         let result = money1 - money2;
         assert!(approx_eq!(f64, result.as_f64(), 750.0, epsilon = 1e-9));
         assert_eq!(result.currency, usd);
+    }
+
+    #[rstest]
+    fn test_arithmetic_allows_raw_intermediates() {
+        let usd = Currency::USD();
+        let one_unit = Money::from_raw(1, usd);
+        let max = Money::from_raw(MONEY_RAW_MAX, usd);
+        let min = Money::from_raw(MONEY_RAW_MIN, usd);
+        let above_max = max + one_unit;
+        let below_min = min - one_unit;
+
+        assert_eq!(above_max.raw(), MONEY_RAW_MAX + 1);
+        assert_eq!(below_min.raw(), MONEY_RAW_MIN - 1);
+        assert_eq!(above_max - one_unit, max);
+        assert_eq!(below_min + one_unit, min);
     }
 
     #[rstest]
@@ -1251,6 +1667,36 @@ mod tests {
         let near_min = Money::from_raw(MONEY_RAW_MIN, usd);
         let one = Money::new(1.0, usd);
         assert_eq!(near_min.checked_sub(one), None);
+    }
+
+    #[rstest]
+    fn test_money_checked_add_below_min_returns_none() {
+        let usd = Currency::USD();
+        let minus_one_unit = Money::from_raw(-1, usd);
+
+        assert_eq!(
+            Money::from_raw(MONEY_RAW_MIN, usd).checked_add(minus_one_unit),
+            None
+        );
+        assert_eq!(
+            Money::from_raw(MONEY_RAW_MIN + 1, usd).checked_add(minus_one_unit),
+            Some(Money::from_raw(MONEY_RAW_MIN, usd))
+        );
+    }
+
+    #[rstest]
+    fn test_money_checked_sub_above_max_returns_none() {
+        let usd = Currency::USD();
+        let minus_one_unit = Money::from_raw(-1, usd);
+
+        assert_eq!(
+            Money::from_raw(MONEY_RAW_MAX, usd).checked_sub(minus_one_unit),
+            None
+        );
+        assert_eq!(
+            Money::from_raw(MONEY_RAW_MAX - 1, usd).checked_sub(minus_one_unit),
+            Some(Money::from_raw(MONEY_RAW_MAX, usd))
+        );
     }
 
     #[rstest]
@@ -1358,7 +1804,7 @@ mod tests {
     #[rstest]
     fn test_money_new_usd() {
         let money = Money::new(1000.0, Currency::USD());
-        assert_eq!(money.currency.code, "USD");
+        assert_eq!(money.currency.code.as_str(), "USD");
         assert_eq!(money.currency.precision, 2);
         assert_eq!(money.to_string(), "1000.00 USD");
         assert_eq!(money.to_formatted_string(), "1_000.00 USD");
@@ -1369,7 +1815,7 @@ mod tests {
     #[rstest]
     fn test_money_new_btc() {
         let money = Money::new(10.3, Currency::BTC());
-        assert_eq!(money.currency.code, "BTC");
+        assert_eq!(money.currency.code.as_str(), "BTC");
         assert_eq!(money.currency.precision, 8);
         assert_eq!(money.to_string(), "10.30000000 BTC");
         assert_eq!(money.to_formatted_string(), "10.30000000 BTC");
@@ -1398,6 +1844,16 @@ mod tests {
     }
 
     #[rstest]
+    #[case("invalid UNKNOWN_FROM_STR", "Unknown currency: UNKNOWN_FROM_STR")]
+    #[case(
+        "1__e+ USD",
+        "Error parsing amount '1__e+' as Decimal: Failed to parse"
+    )]
+    fn test_from_str_preserves_error_order_and_input(#[case] input: &str, #[case] expected: &str) {
+        assert_eq!(input.parse::<Money>(), Err(expected.to_string()));
+    }
+
+    #[rstest]
     #[case("0 USD", Currency::USD(), dec!(0.00))]
     #[case("1.1 AUD", Currency::AUD(), dec!(1.10))]
     #[case("1.12345678 BTC", Currency::BTC(), dec!(1.12345678))]
@@ -1410,6 +1866,22 @@ mod tests {
         let money = Money::from(input);
         assert_eq!(money.currency, expected_currency);
         assert_eq!(money.as_decimal(), expected_dec);
+    }
+
+    #[rstest]
+    #[case("1.005 USD", dec!(1.00))]
+    #[case("1.015 USD", dec!(1.02))]
+    #[case("-1.005 USD", dec!(-1.00))]
+    #[case("-1.015 USD", dec!(-1.02))]
+    fn test_from_str_rounds_half_to_even(#[case] input: &str, #[case] expected: Decimal) {
+        let money = input.parse::<Money>().unwrap();
+
+        assert_eq!(
+            money,
+            Money::from_decimal(expected, Currency::USD()).unwrap()
+        );
+        assert_eq!(money.currency, Currency::USD());
+        assert_eq!(money.as_decimal(), expected);
     }
 
     #[rstest]
@@ -1583,6 +2055,24 @@ mod tests {
     }
 
     #[rstest]
+    fn test_from_decimal_rejects_raw_between_money_and_raw_bounds() {
+        let usd = Currency::USD();
+        let at_max = Decimal::try_from(MONEY_MAX).unwrap();
+        let above_max = at_max + dec!(0.5);
+        let expected_raw = MONEY_RAW_MAX + 5 * MoneyRaw::pow(10, u32::from(FIXED_PRECISION - 1));
+
+        let error = Money::from_decimal(above_max, usd).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Raw value {expected_raw} exceeded bounds [{MONEY_RAW_MIN}, {MONEY_RAW_MAX}] for Money"
+            )
+        );
+        assert_eq!(Money::from_decimal(at_max, usd).unwrap().raw, MONEY_RAW_MAX);
+    }
+
+    #[rstest]
     fn test_from_decimal_out_of_range_returns_typed_error_with_stable_display() {
         let huge = Decimal::from_str("99999999999999999999.99").unwrap();
         let error = Money::from_decimal(huge, Currency::USD()).unwrap_err();
@@ -1652,10 +2142,6 @@ mod tests {
     #[case(42.0, true, "positive value")]
     #[case(0.0, false, "zero value")]
     #[case( -13.5,  false, "negative value")]
-    #[expect(
-        clippy::used_underscore_binding,
-        reason = "rstest case name documents the parameterized input"
-    )]
     fn test_check_positive_money(
         #[case] amount: f64,
         #[case] should_succeed: bool,
@@ -1820,8 +2306,8 @@ mod property_tests {
             }
         }
 
-        /// Property: checked_add agrees with raw checked_add when result is in bounds and
-        /// currencies match; returns None when out of bounds.
+        /// Property: `checked_add` agrees with raw `checked_add` when the result is in bounds
+        /// and currencies match. It returns `None` when the result is out of bounds.
         #[rstest]
         fn prop_money_checked_add_matches_spec(
             raw1 in MONEY_RAW_MIN..=MONEY_RAW_MAX,
@@ -1837,8 +2323,8 @@ mod property_tests {
             prop_assert_eq!(m1.checked_add(m2), expected);
         }
 
-        /// Property: checked_sub agrees with raw checked_sub when result is in bounds and
-        /// currencies match; returns None when out of bounds.
+        /// Property: `checked_sub` agrees with raw `checked_sub` when the result is in bounds
+        /// and currencies match. It returns `None` when the result is out of bounds.
         #[rstest]
         fn prop_money_checked_sub_matches_spec(
             raw1 in MONEY_RAW_MIN..=MONEY_RAW_MAX,

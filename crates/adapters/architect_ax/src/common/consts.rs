@@ -65,11 +65,17 @@ pub const AX_AUTH_TOKEN_REFRESH_RETRY_DELAY: std::time::Duration =
 /// Timeout for awaiting account registration during execution client connect.
 pub const AX_ACCOUNT_REGISTRATION_TIMEOUT_SECS: f64 = 30.0;
 
+/// Interval for polling index prices; AX publishes underlying prices at most once a minute.
+pub const AX_INDEX_PRICE_POLL_INTERVAL_SECS: u64 = 15;
+
 /// Default lookback for funding rate polling (days).
 pub const AX_FUNDING_RATE_LOOKBACK_DAYS: i64 = 7;
 
 /// Maximum lookback span (days) accepted by the AX `/fills` endpoint.
 pub const AX_FILLS_MAX_LOOKBACK_DAYS: i64 = 7;
+
+/// Prefix for reconciliation order IDs derived from AX trade IDs.
+pub const AX_FILL_ORDER_PREFIX: &str = "AX-FILL-";
 
 // Error message substrings for detecting specific rejection reasons
 pub const AX_POST_ONLY_REJECT: &str = "post-only order would cross the book";

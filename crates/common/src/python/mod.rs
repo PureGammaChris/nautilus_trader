@@ -29,6 +29,10 @@ pub mod cache;
 pub mod clock;
 pub mod commands;
 pub mod custom;
+#[doc(hidden)]
+pub mod delivery;
+#[doc(hidden)]
+pub mod entry;
 pub mod enums;
 pub mod factory;
 pub mod fifo;
@@ -38,6 +42,7 @@ pub mod listener;
 pub mod logging;
 pub mod msgbus;
 pub mod order_factory;
+pub mod response;
 pub mod runtime;
 pub mod signal;
 pub mod system;
@@ -64,11 +69,12 @@ pub fn config_error_to_pyvalue_err(e: ConfigError) -> PyErr {
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if registering any module components fails.
+/// Returns an error if registering any module components fails.
 #[rustfmt::skip]
 #[pymodule]
 pub fn common(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::custom::CustomData>()?;
+    m.add_class::<crate::python::response::PyDataResponse>()?;
     m.add_class::<crate::signal::Signal>()?;
     m.add_class::<crate::runner::SystemChannel>()?;
     m.add_class::<crate::messages::system::QueueCondition>()?;
@@ -143,7 +149,6 @@ mod tests {
         ensure_python_initialized();
 
         let error = ConfigError::invalid_format("rate_limit", "expected 'limit/HH:MM:SS'");
-
         Python::attach(|py| {
             let py_err = config_error_to_pyvalue_err(error);
 

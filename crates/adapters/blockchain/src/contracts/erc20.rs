@@ -27,7 +27,6 @@ use super::base::{BaseContract, ContractCall, Multicall3};
 use crate::rpc::{error::BlockchainRpcClientError, http::BlockchainHttpRpcClient};
 
 sol! {
-    #[sol(rpc)]
     contract ERC20 {
         function name() external view returns (string);
         function symbol() external view returns (string);
@@ -38,7 +37,7 @@ sol! {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 pub enum Erc20Field {
     Name,
     Symbol,
@@ -46,7 +45,7 @@ pub enum Erc20Field {
 }
 
 /// Represents the essential metadata information for an ERC20 token.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TokenInfo {
     /// The full name of the token.
     pub name: String,
@@ -125,9 +124,9 @@ impl Erc20Contract {
     ///
     /// # Errors
     ///
-    /// Returns an error if any of the contract calls fail.
-    /// - [`BlockchainRpcClientError::ClientError`] if an RPC call fails.
-    /// - [`BlockchainRpcClientError::AbiDecodingError`] if ABI decoding fails.
+    /// Returns an error if:
+    /// - An RPC call fails.
+    /// - ABI decoding fails.
     pub async fn fetch_token_info(
         &self,
         token_address: &Address,
@@ -191,9 +190,9 @@ impl Erc20Contract {
     ///
     /// # Errors
     ///
-    /// Returns an error only if the operation cannot proceed. Multicall failures trigger
-    /// automatic fallback to individual fetches. Individual token failures are captured
-    /// in the Result values of the returned `HashMap`.
+    /// Returns an error if the operation cannot proceed, and only in that case. Multicall failures
+    /// trigger automatic fallback to individual fetches. Individual token failures are captured in
+    /// the Result values of the returned `HashMap`.
     pub async fn batch_fetch_token_info(
         &self,
         token_addresses: &[Address],
@@ -281,9 +280,9 @@ impl Erc20Contract {
     ///
     /// # Errors
     ///
-    /// Returns an error if the contract call fails.
-    /// - [`BlockchainRpcClientError::ClientError`] if an RPC call fails.
-    /// - [`BlockchainRpcClientError::AbiDecodingError`] if ABI decoding fails.
+    /// Returns an error if:
+    /// - An RPC call fails.
+    /// - ABI decoding fails.
     pub async fn balance_of(
         &self,
         token_address: &Address,
@@ -337,9 +336,9 @@ impl Erc20Contract {
     ///
     /// # Errors
     ///
-    /// Returns an error if the contract call fails.
-    /// - [`BlockchainRpcClientError::ClientError`] if an RPC call fails.
-    /// - [`BlockchainRpcClientError::AbiDecodingError`] if ABI decoding fails.
+    /// Returns an error if:
+    /// - An RPC call fails.
+    /// - ABI decoding fails.
     pub async fn allowance(
         &self,
         token_address: &Address,
@@ -781,7 +780,7 @@ mod tests {
         let spender = address!("E592427A0AEce92De3Edee1F18E0157C05861564");
         let calldata = ERC20::approveCall {
             spender,
-            amount: U256::from(1_000_000_000_000_000_000u64),
+            amount: U256::from(1_000_000_000_000_000_000_u64),
         }
         .abi_encode();
 
@@ -809,11 +808,8 @@ mod tests {
 
     async fn erc20_contract_against(state: MockRpcState) -> (Erc20Contract, MockRpcState) {
         let addr = start_mock_rpc_server(state.clone()).await;
-        let rpc_client = Arc::new(BlockchainHttpRpcClient::new(
-            format!("http://{addr}"),
-            None,
-            None,
-        ));
+        let rpc_client =
+            Arc::new(BlockchainHttpRpcClient::new(format!("http://{addr}"), None, None).unwrap());
         (Erc20Contract::new(rpc_client, true), state)
     }
 
@@ -830,7 +826,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(balance, U256::from(500_000_000_000_000_000u64));
+        assert_eq!(balance, U256::from(500_000_000_000_000_000_u64));
         let requests = state.recorded_requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["params"][1], "latest");
@@ -850,7 +846,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(allowance, U256::from(1_000_000_000_000_000_000u64));
+        assert_eq!(allowance, U256::from(1_000_000_000_000_000_000_u64));
         let requests = state.recorded_requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["params"][1], "latest");

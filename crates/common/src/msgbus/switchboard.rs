@@ -31,7 +31,7 @@ use std::{fmt::Write, num::NonZeroUsize, sync::OnceLock};
 
 use ahash::AHashMap;
 use nautilus_model::{
-    data::{BarType, DataType},
+    data::{BarType, DataType, data_type::IDENTIFIER_TOPIC_SUFFIX},
     identifiers::{
         ClientId, ClientOrderId, InstrumentId, OptionSeriesId, PositionId, StrategyId, Venue,
     },
@@ -62,6 +62,7 @@ static ORDER_EMULATOR_ENDPOINT: OnceLock<MStr<Endpoint>> = OnceLock::new();
 static PORTFOLIO_ACCOUNT_ENDPOINT: OnceLock<MStr<Endpoint>> = OnceLock::new();
 static PORTFOLIO_ORDER_ENDPOINT: OnceLock<MStr<Endpoint>> = OnceLock::new();
 static SYSTEM_SHUTDOWN_TOPIC: OnceLock<MStr<Topic>> = OnceLock::new();
+static SUBMISSION_RECOVERY_EXHAUSTED_TOPIC: OnceLock<MStr<Topic>> = OnceLock::new();
 static RECONCILIATION_RAW_ORDER_REPORT_TOPIC: OnceLock<MStr<Topic>> = OnceLock::new();
 static RECONCILIATION_RAW_FILL_REPORT_TOPIC: OnceLock<MStr<Topic>> = OnceLock::new();
 static RECONCILIATION_RAW_POSITION_REPORT_TOPIC: OnceLock<MStr<Topic>> = OnceLock::new();
@@ -85,7 +86,7 @@ macro_rules! define_switchboard {
             pipeline_topics: AHashMap<MStr<Topic>, MStr<Topic>>,
             instruments_patterns: AHashMap<Venue, MStr<Pattern>>,
             book_deltas_patterns: AHashMap<InstrumentId, MStr<Pattern>>,
-            book_depth10_patterns: AHashMap<InstrumentId, MStr<Pattern>>,
+            book_depth_patterns: AHashMap<InstrumentId, MStr<Pattern>>,
             book_snapshots_patterns: AHashMap<(InstrumentId, NonZeroUsize), MStr<Pattern>>,
             signal_topics: AHashMap<String, MStr<Topic>>,
             signal_patterns: AHashMap<String, MStr<Pattern>>,
@@ -103,7 +104,7 @@ macro_rules! define_switchboard {
                     pipeline_topics: AHashMap::new(),
                     instruments_patterns: AHashMap::new(),
                     book_deltas_patterns: AHashMap::new(),
-                    book_depth10_patterns: AHashMap::new(),
+                    book_depth_patterns: AHashMap::new(),
                     book_snapshots_patterns: AHashMap::new(),
                     signal_topics: AHashMap::new(),
                     signal_patterns: AHashMap::new(),
@@ -288,6 +289,14 @@ macro_rules! define_switchboard {
                 *SYSTEM_SHUTDOWN_TOPIC.get_or_init(|| "commands.system.shutdown".into())
             }
 
+            /// Pub/sub topic carrying native submission recovery exhaustion diagnostics.
+            #[inline]
+            #[must_use]
+            pub fn submission_recovery_exhausted_topic() -> MStr<Topic> {
+                *SUBMISSION_RECOVERY_EXHAUSTED_TOPIC
+                    .get_or_init(|| "reconciliation.SubmissionRecoveryExhausted".into())
+            }
+
             /// Pub/sub topic carrying raw `OrderStatusReport`s that arrived from
             /// a venue client, published by the execution engine at the top of
             /// reconciliation before any state mutation.
@@ -387,7 +396,25 @@ macro_rules! define_switchboard {
                 }
             )*
         }
+
+        define_wrappers! {
+            $($method($($arg_name: $arg_ty),*) -> MStr<Topic>),*
+        }
     };
+}
+
+macro_rules! define_wrappers {
+    ($($method:ident($($arg_name:ident: $arg_ty:ty),*) -> $ret:ty),* $(,)?) => {
+        $(
+            #[must_use]
+            pub fn $method($($arg_name: $arg_ty),*) -> $ret {
+                get_message_bus()
+                    .borrow_mut()
+                    .switchboard
+                    .$method($($arg_name),*)
+            }
+        )*
+    }
 }
 
 define_switchboard! {
@@ -407,9 +434,9 @@ define_switchboard! {
     get_book_deltas_topic(instrument_id: InstrumentId) -> instrument_id,
     "data.book.deltas.{}.{}", instrument_id.venue, instrument_id.symbol;
 
-    book_depth10_topics: InstrumentId,
-    get_book_depth10_topic(instrument_id: InstrumentId) -> instrument_id,
-    "data.book.depth10.{}.{}", instrument_id.venue, instrument_id.symbol;
+    book_depth_topics: InstrumentId,
+    get_book_depth_topic(instrument_id: InstrumentId) -> instrument_id,
+    "data.book.depth.{}.{}", instrument_id.venue, instrument_id.symbol;
 
     book_snapshots_topics: (InstrumentId, NonZeroUsize),
     get_book_snapshots_topic(instrument_id: InstrumentId, interval_ms: NonZeroUsize) -> (instrument_id, interval_ms),
@@ -475,9 +502,17 @@ define_switchboard! {
     get_order_pending_cancel_topic(instrument_id: InstrumentId) -> instrument_id,
     "events.order_pending_cancel.{}", instrument_id;
 
+    order_modify_denied_topics: InstrumentId,
+    get_order_modify_denied_topic(instrument_id: InstrumentId) -> instrument_id,
+    "events.order_modify_denied.{}", instrument_id;
+
     order_modify_rejected_topics: InstrumentId,
     get_order_modify_rejected_topic(instrument_id: InstrumentId) -> instrument_id,
     "events.order_modify_rejected.{}", instrument_id;
+
+    order_cancel_denied_topics: InstrumentId,
+    get_order_cancel_denied_topic(instrument_id: InstrumentId) -> instrument_id,
+    "events.order_cancel_denied.{}", instrument_id;
 
     order_cancel_rejected_topics: InstrumentId,
     get_order_cancel_rejected_topic(instrument_id: InstrumentId) -> instrument_id,
@@ -494,6 +529,10 @@ define_switchboard! {
     order_fill_voided_topics: InstrumentId,
     get_order_fill_voided_topic(instrument_id: InstrumentId) -> instrument_id,
     "events.order_fill_voided.{}", instrument_id;
+
+    order_fill_declined_topics: InstrumentId,
+    get_order_fill_declined_topic(instrument_id: InstrumentId) -> instrument_id,
+    "events.order_fill_declined.{}", instrument_id;
 
     event_order_topics: StrategyId,
     get_event_order_topic(strategy_id: StrategyId) -> strategy_id,
@@ -538,8 +577,8 @@ impl MessagingSwitchboard {
     }
 
     #[must_use]
-    pub fn get_pipeline_book_depth10_topic(&mut self, instrument_id: InstrumentId) -> MStr<Topic> {
-        let live = self.get_book_depth10_topic(instrument_id);
+    pub fn get_pipeline_book_depth_topic(&mut self, instrument_id: InstrumentId) -> MStr<Topic> {
+        let live = self.get_book_depth_topic(instrument_id);
         self.pipeline_topic(live)
     }
 
@@ -619,15 +658,15 @@ impl MessagingSwitchboard {
             })
     }
 
-    /// Returns the subscription pattern for order book depth10 snapshots on `instrument_id`.
+    /// Returns the subscription pattern for order book depth snapshots on `instrument_id`.
     #[must_use]
-    pub fn get_book_depth10_pattern(&mut self, instrument_id: InstrumentId) -> MStr<Pattern> {
+    pub fn get_book_depth_pattern(&mut self, instrument_id: InstrumentId) -> MStr<Pattern> {
         *self
-            .book_depth10_patterns
+            .book_depth_patterns
             .entry(instrument_id)
             .or_insert_with(|| {
                 format!(
-                    "data.book.depth10.{}.{}",
+                    "data.book.depth.{}.{}",
                     instrument_id.venue,
                     instrument_id.symbol.topic(),
                 )
@@ -657,41 +696,10 @@ impl MessagingSwitchboard {
     }
 }
 
-macro_rules! define_wrappers {
-    ($($method:ident($($arg_name:ident: $arg_ty:ty),*) -> $ret:ty),* $(,)?) => {
-        $(
-            #[must_use]
-            pub fn $method($($arg_name: $arg_ty),*) -> $ret {
-                get_message_bus()
-                    .borrow_mut()
-                    .switchboard
-                    .$method($($arg_name),*)
-            }
-        )*
-    }
-}
-
 define_wrappers! {
-    get_custom_topic(data_type: &DataType) -> MStr<Topic>,
-    get_instruments_topic(venue: Venue) -> MStr<Topic>,
-    get_instrument_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_book_deltas_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_book_depth10_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_book_snapshots_topic(instrument_id: InstrumentId, interval_ms: NonZeroUsize) -> MStr<Topic>,
-    get_quotes_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_trades_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_bars_topic(bar_type: BarType) -> MStr<Topic>,
-    get_mark_price_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_index_price_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_funding_rate_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_funding_settlement_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_instrument_status_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_instrument_close_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_option_greeks_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_option_chain_topic(series_id: OptionSeriesId) -> MStr<Topic>,
     get_pipeline_custom_topic(data_type: &DataType) -> MStr<Topic>,
     get_pipeline_book_deltas_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_pipeline_book_depth10_topic(instrument_id: InstrumentId) -> MStr<Topic>,
+    get_pipeline_book_depth_topic(instrument_id: InstrumentId) -> MStr<Topic>,
     get_pipeline_quotes_topic(instrument_id: InstrumentId) -> MStr<Topic>,
     get_pipeline_trades_topic(instrument_id: InstrumentId) -> MStr<Topic>,
     get_pipeline_bars_topic(bar_type: BarType) -> MStr<Topic>,
@@ -701,19 +709,6 @@ define_wrappers! {
     get_pipeline_instrument_status_topic(instrument_id: InstrumentId) -> MStr<Topic>,
     get_pipeline_option_greeks_topic(instrument_id: InstrumentId) -> MStr<Topic>,
     get_pipeline_instrument_close_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_submitted_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_rejected_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_pending_update_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_pending_cancel_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_modify_rejected_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_cancel_rejected_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_canceled_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_filled_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_order_fill_voided_topic(instrument_id: InstrumentId) -> MStr<Topic>,
-    get_snapshot_order_topic(client_order_id: ClientOrderId) -> MStr<Topic>,
-    get_snapshot_position_topic(position_id: PositionId) -> MStr<Topic>,
-    get_event_order_topic(strategy_id: StrategyId) -> MStr<Topic>,
-    get_event_position_topic(strategy_id: StrategyId) -> MStr<Topic>,
 }
 
 /// Returns a wildcard subscription pattern that matches all instrument topics
@@ -738,13 +733,13 @@ pub fn get_book_deltas_pattern(instrument_id: InstrumentId) -> MStr<Pattern> {
         .get_book_deltas_pattern(instrument_id)
 }
 
-/// Returns the subscription pattern for order book depth10 snapshots on `instrument_id`.
+/// Returns the subscription pattern for order book depth snapshots on `instrument_id`.
 #[must_use]
-pub fn get_book_depth10_pattern(instrument_id: InstrumentId) -> MStr<Pattern> {
+pub fn get_book_depth_pattern(instrument_id: InstrumentId) -> MStr<Pattern> {
     get_message_bus()
         .borrow_mut()
         .switchboard
-        .get_book_depth10_pattern(instrument_id)
+        .get_book_depth_pattern(instrument_id)
 }
 
 /// Returns the subscription pattern for periodic order book snapshots on `instrument_id`.
@@ -779,6 +774,18 @@ pub fn get_signal_pattern(name: &str) -> MStr<Pattern> {
         .signal_pattern(name)
 }
 
+/// Returns subscriptions for a custom data type and its optional identifier scope.
+#[must_use]
+pub fn get_custom_subscription_topics(data_type: &DataType) -> Vec<MStr<Pattern>> {
+    let topic = get_custom_topic(data_type);
+    let mut topics = vec![topic.into()];
+    if data_type.identifier().is_none() {
+        topics.push(MStr::pattern(format!("{topic}{IDENTIFIER_TOPIC_SUFFIX}*")));
+    }
+
+    topics
+}
+
 fn state_topic_component(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -801,7 +808,7 @@ mod tests {
     use rstest::*;
 
     use super::*;
-    use crate::msgbus::matching::is_matching_backtracking;
+    use crate::msgbus::{MessageBus, matching::is_matching_backtracking};
 
     #[fixture]
     fn switchboard() -> MessagingSwitchboard {
@@ -849,6 +856,32 @@ mod tests {
     }
 
     #[rstest]
+    fn test_topic_wrappers_use_the_active_switchboard(instrument_id: InstrumentId) {
+        let bus = MessageBus::default().register_message_bus();
+        let data_type = DataType::new("ExampleDataType", None, None);
+        let interval_ms = NonZeroUsize::new(500).unwrap();
+
+        let custom = get_custom_topic(&data_type);
+        let quote = get_quotes_topic(instrument_id);
+        let snapshots = get_book_snapshots_topic(instrument_id, interval_ms);
+
+        assert_eq!(custom.as_ref(), "data.ExampleDataType");
+        assert_eq!(quote.as_ref(), "data.quotes.XCME.ESZ24");
+        assert_eq!(snapshots.as_ref(), "data.book.snapshots.XCME.ESZ24.500");
+
+        let bus = bus.borrow();
+        let switchboard = bus.switchboard();
+        assert_eq!(switchboard.custom_topics.get(&data_type), Some(&custom));
+        assert_eq!(switchboard.quote_topics.get(&instrument_id), Some(&quote));
+        assert_eq!(
+            switchboard
+                .book_snapshots_topics
+                .get(&(instrument_id, interval_ms)),
+            Some(&snapshots)
+        );
+    }
+
+    #[rstest]
     fn test_get_custom_topic(mut switchboard: MessagingSwitchboard) {
         let data_type = DataType::new("ExampleDataType", None, None);
         let expected_topic = "data.ExampleDataType".into();
@@ -880,14 +913,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_get_book_depth10_topic(
+    fn test_get_book_depth_topic(
         mut switchboard: MessagingSwitchboard,
         instrument_id: InstrumentId,
     ) {
-        let expected_topic = "data.book.depth10.XCME.ESZ24".into();
-        let result = switchboard.get_book_depth10_topic(instrument_id);
+        let expected_topic = "data.book.depth.XCME.ESZ24".into();
+        let result = switchboard.get_book_depth_topic(instrument_id);
         assert_eq!(result, expected_topic);
-        assert!(switchboard.book_depth10_topics.contains_key(&instrument_id));
+        assert!(switchboard.book_depth_topics.contains_key(&instrument_id));
     }
 
     #[rstest]
@@ -949,9 +982,9 @@ mod tests {
         MessagingSwitchboard::get_pipeline_book_deltas_topic as PipelineInstrumentIdTopicFn,
         "data.pipeline.book.deltas.XCME.ESZ24",
     )]
-    #[case::book_depth10(
-        MessagingSwitchboard::get_pipeline_book_depth10_topic as PipelineInstrumentIdTopicFn,
-        "data.pipeline.book.depth10.XCME.ESZ24",
+    #[case::book_depth(
+        MessagingSwitchboard::get_pipeline_book_depth_topic as PipelineInstrumentIdTopicFn,
+        "data.pipeline.book.depth.XCME.ESZ24",
     )]
     #[case::quotes(
         MessagingSwitchboard::get_pipeline_quotes_topic as PipelineInstrumentIdTopicFn,
@@ -1056,7 +1089,9 @@ mod tests {
     #[case::rejected(MessagingSwitchboard::get_order_rejected_topic as OrderEventTopicFn)]
     #[case::pending_update(MessagingSwitchboard::get_order_pending_update_topic as OrderEventTopicFn)]
     #[case::pending_cancel(MessagingSwitchboard::get_order_pending_cancel_topic as OrderEventTopicFn)]
+    #[case::modify_denied(MessagingSwitchboard::get_order_modify_denied_topic as OrderEventTopicFn)]
     #[case::modify_rejected(MessagingSwitchboard::get_order_modify_rejected_topic as OrderEventTopicFn)]
+    #[case::cancel_denied(MessagingSwitchboard::get_order_cancel_denied_topic as OrderEventTopicFn)]
     #[case::cancel_rejected(MessagingSwitchboard::get_order_cancel_rejected_topic as OrderEventTopicFn)]
     #[case::canceled(MessagingSwitchboard::get_order_canceled_topic as OrderEventTopicFn)]
     #[case::filled(MessagingSwitchboard::get_order_filled_topic as OrderEventTopicFn)]
@@ -1217,9 +1252,9 @@ mod tests {
     type PatternFn = fn(&mut MessagingSwitchboard, InstrumentId) -> MStr<Pattern>;
 
     #[rstest]
-    #[case::book_depth10(
-        MessagingSwitchboard::get_book_depth10_pattern as PatternFn,
-        "data.book.depth10.XCME.ESZ24",
+    #[case::book_depth(
+        MessagingSwitchboard::get_book_depth_pattern as PatternFn,
+        "data.book.depth.XCME.ESZ24",
     )]
     fn test_pattern_for_non_composite_is_literal(
         mut switchboard: MessagingSwitchboard,
@@ -1243,7 +1278,7 @@ mod tests {
 
     #[rstest]
     #[case::book_deltas(MessagingSwitchboard::get_book_deltas_pattern as PatternFn)]
-    #[case::book_depth10(MessagingSwitchboard::get_book_depth10_pattern as PatternFn)]
+    #[case::book_depth(MessagingSwitchboard::get_book_depth_pattern as PatternFn)]
     fn test_pattern_function_is_idempotent(
         mut switchboard: MessagingSwitchboard,
         instrument_id: InstrumentId,
@@ -1266,14 +1301,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_composite_book_depth10_pattern_uses_wildcard(mut switchboard: MessagingSwitchboard) {
+    fn test_composite_book_depth_pattern_uses_wildcard(mut switchboard: MessagingSwitchboard) {
         let composite_id = InstrumentId::from("ES.FUT.XCME");
         let underlying_id = InstrumentId::from("ESZ24.XCME");
 
-        let composite_pattern = switchboard.get_book_depth10_pattern(composite_id);
-        let underlying_topic = switchboard.get_book_depth10_topic(underlying_id);
+        let composite_pattern = switchboard.get_book_depth_pattern(composite_id);
+        let underlying_topic = switchboard.get_book_depth_topic(underlying_id);
 
-        assert_eq!(composite_pattern.as_ref(), "data.book.depth10.XCME.ES*");
+        assert_eq!(composite_pattern.as_ref(), "data.book.depth.XCME.ES*");
         assert!(is_matching_backtracking(
             underlying_topic,
             composite_pattern

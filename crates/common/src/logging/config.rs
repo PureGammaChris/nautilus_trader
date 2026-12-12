@@ -76,7 +76,7 @@ use crate::config::ConfigResult;
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[serde(default, deny_unknown_fields)]
 pub struct LoggerConfig {
@@ -125,8 +125,7 @@ impl<S: logger_config_builder::IsComplete> LoggerConfigBuilder<S> {
     ///
     /// # Errors
     ///
-    /// Returns a [`ConfigError`](crate::config::ConfigError) if any field fails validation
-    /// (see [`LoggerConfig::validate`]).
+    /// Returns an error if any field fails validation (see [`LoggerConfig::validate`]).
     pub fn build(self) -> ConfigResult<LoggerConfig> {
         let config = self.build_inner();
         config.validate()?;
@@ -180,8 +179,8 @@ impl LoggerConfig {
     ///
     /// # Errors
     ///
-    /// Returns a [`ConfigError`](crate::config::ConfigError) if the file writer configuration
-    /// is invalid (see [`FileWriterConfig::validate`]).
+    /// Returns an error if the file writer configuration is invalid (see
+    /// [`FileWriterConfig::validate`]).
     pub fn validate(&self) -> ConfigResult<()> {
         if let Some(file_config) = &self.file_config {
             file_config.validate()?;
@@ -223,13 +222,13 @@ impl LoggerConfig {
                     "buffered_stdout" => config.buffered_stdout = true,
                     _ => anyhow::bail!("Invalid spec pair: {kv}"),
                 }
+
                 continue;
             };
 
             let k = k.trim();
             let v = v.trim();
             let k_lower = k.to_lowercase();
-
             match k_lower.as_str() {
                 "is_colored" => {
                     config.is_colored = parse_bool_value(v);
@@ -260,7 +259,6 @@ impl LoggerConfig {
                 }
                 _ => {
                     let lvl = parse_level(v)?;
-
                     if k.contains("::") {
                         config.module_level.insert(Ustr::from(k), lvl);
                     } else {

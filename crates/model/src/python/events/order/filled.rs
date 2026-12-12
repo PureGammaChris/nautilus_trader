@@ -31,8 +31,8 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OrderFilled {
     /// Creates a new `OrderFilled` instance.
     #[expect(clippy::too_many_arguments)]
@@ -244,7 +244,7 @@ impl OrderFilled {
     ///
     /// # Errors
     ///
-    /// Returns a `PyErr` if deserialization from the Python dict fails.
+    /// Returns an error if deserialization from the Python dict fails.
     #[staticmethod]
     #[pyo3(name = "from_dict")]
     fn py_from_dict(py: Python<'_>, values: Py<PyDict>) -> PyResult<Self> {
@@ -255,7 +255,7 @@ impl OrderFilled {
     ///
     /// # Errors
     ///
-    /// Returns a `PyErr` if serialization into a Python dict fails.
+    /// Returns an error if serialization into a Python dict fails.
     #[pyo3(name = "to_dict")]
     pub fn py_to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = PyDict::new(py);
@@ -284,6 +284,7 @@ impl OrderFilled {
                 for (key, value) in info {
                     py_info.set_item(key.to_string(), value.to_string())?;
                 }
+
                 dict.set_item("info", py_info)?;
             }
             None => dict.set_item("info", py.None())?,
@@ -303,6 +304,7 @@ impl OrderFilled {
             Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
             None => dict.set_item("causation_id", py.None())?,
         }
+
         Ok(dict.into())
     }
 }

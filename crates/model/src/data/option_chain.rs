@@ -21,8 +21,12 @@ use std::{
     ops::Deref,
 };
 
-use nautilus_core::{UnixNanos, serialization::Serializable};
-use rust_decimal::prelude::ToPrimitive;
+use nautilus_core::{
+    UnixNanos,
+    correctness::{CorrectnessResult, check_non_negative_f64, check_predicate_true},
+    serialization::Serializable,
+};
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Serialize};
 
 use super::HasTsInit;
@@ -40,8 +44,127 @@ use crate::{
 /// fallback when Greeks are not yet available for delta resolution.
 pub(crate) const DEFAULT_DELTA_FALLBACK_STRIKES: usize = 5;
 
+/// An ordered set of strike grids and a bound on definition candidates per slot.
+///
+/// Increments express discovery preference. They do not prove that a strike is listed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StrikeSearchProfile {
+    increments: Vec<Decimal>,
+    origin: Decimal,
+    max_candidates_per_slot: usize,
+}
+
+impl StrikeSearchProfile {
+    /// Creates a checked strike-search profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The increments are empty, non-positive, or duplicated.
+    /// - The origin is negative.
+    /// - The candidate bound is zero.
+    pub fn new(
+        increments: Vec<Decimal>,
+        origin: Decimal,
+        max_candidates_per_slot: usize,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !increments.is_empty(),
+            "strike search profile requires at least one increment"
+        );
+        anyhow::ensure!(
+            increments.iter().all(|value| *value > Decimal::ZERO),
+            "strike search profile increments must be positive"
+        );
+        let mut seen = HashSet::with_capacity(increments.len());
+        for increment in &increments {
+            anyhow::ensure!(
+                seen.insert(increment.normalize()),
+                "strike search profile increments must be unique (duplicate {increment})"
+            );
+        }
+
+        anyhow::ensure!(
+            origin >= Decimal::ZERO,
+            "strike search profile origin must be non-negative"
+        );
+        anyhow::ensure!(
+            max_candidates_per_slot > 0,
+            "strike search profile requires a positive candidate bound"
+        );
+        Ok(Self {
+            increments,
+            origin,
+            max_candidates_per_slot,
+        })
+    }
+
+    /// Returns strike increments in discovery preference order.
+    #[must_use]
+    pub fn increments(&self) -> &[Decimal] {
+        &self.increments
+    }
+
+    /// Returns the origin shared by the strike grids.
+    #[must_use]
+    pub const fn origin(&self) -> Decimal {
+        self.origin
+    }
+
+    /// Returns the maximum number of candidates probed per strike slot.
+    #[must_use]
+    pub const fn max_candidates_per_slot(&self) -> usize {
+        self.max_candidates_per_slot
+    }
+}
+
+impl<'de> Deserialize<'de> for StrikeSearchProfile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Fields {
+            increments: Vec<Decimal>,
+            origin: Decimal,
+            max_candidates_per_slot: usize,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Self::new(
+            fields.increments,
+            fields.origin,
+            fields.max_candidates_per_slot,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
 /// Defines which strikes to include in an option chain subscription.
+///
+/// [`Self::atm_percent`] and [`Self::delta`] validate numeric inputs at construction.
+/// Direct variants and deserialization leave input validity to the caller.
+///
+/// Existing variants support direct construction. Downstream matches require a
+/// wildcard arm so new selection modes can be added without changing those matches.
+/// Use [`Self::resolve`] for model-level selection, or reject unsupported modes
+/// explicitly when implementing a custom selector.
+///
+/// An exhaustive match outside this crate does not compile:
+///
+/// ```compile_fail,E0004
+/// use nautilus_model::data::StrikeRange;
+///
+/// fn is_fixed(range: &StrikeRange) -> bool {
+///     match range {
+///         StrikeRange::Fixed(_) => true,
+///         StrikeRange::AtmRelative { .. } => false,
+///         StrikeRange::AtmPercent { .. } => false,
+///         StrikeRange::Delta { .. } => false,
+///     }
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum StrikeRange {
     /// Subscribe to a fixed set of strike prices.
     Fixed(Vec<Price>),
@@ -62,6 +185,34 @@ pub enum StrikeRange {
 }
 
 impl StrikeRange {
+    /// Creates an ATM-percentage strike range.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `pct` is non-finite or negative.
+    pub fn atm_percent(pct: f64) -> CorrectnessResult<Self> {
+        check_non_negative_f64(pct, "pct")?;
+        Ok(Self::AtmPercent { pct })
+    }
+
+    /// Creates an absolute-delta strike range.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `target` or `tolerance` is non-finite or outside [0, 1].
+    pub fn delta(target: f64, tolerance: f64) -> CorrectnessResult<Self> {
+        let bounds = 0.0..=1.0;
+        check_predicate_true(
+            bounds.contains(&target),
+            "target must be finite and in [0, 1]",
+        )?;
+        check_predicate_true(
+            bounds.contains(&tolerance),
+            "tolerance must be finite and in [0, 1]",
+        )?;
+        Ok(Self::Delta { target, tolerance })
+    }
+
     /// Resolves the filtered set of strikes from all available strikes.
     ///
     /// - `Fixed`: returns the fixed strikes directly (intersected with available).
@@ -95,6 +246,7 @@ impl StrikeRange {
                 let Some(atm) = atm_price else {
                     return vec![]; // Defer until ATM is known
                 };
+
                 // Find index of closest strike to ATM
                 let atm_idx = match all_strikes.binary_search(&atm) {
                     Ok(idx) => idx,
@@ -115,6 +267,7 @@ impl StrikeRange {
                         }
                     }
                 };
+
                 let start = atm_idx.saturating_sub(*strikes_below);
                 let end = atm_idx
                     .saturating_add(*strikes_above)
@@ -126,10 +279,12 @@ impl StrikeRange {
                 let Some(atm) = atm_price else {
                     return vec![]; // Defer until ATM is known
                 };
+
                 let atm_decimal = atm.as_decimal();
                 if atm_decimal.is_zero() {
                     return all_strikes.to_vec();
                 }
+
                 all_strikes
                     .iter()
                     .filter(|s| {
@@ -168,11 +323,11 @@ pub struct OptionGreeks {
     pub convention: GreeksConvention,
     /// Core Greek sensitivity values.
     pub greeks: OptionGreekValues,
-    /// Mark implied volatility.
+    /// Mark implied volatility as a fraction (0.552 represents 55.2%).
     pub mark_iv: Option<f64>,
-    /// Bid implied volatility.
+    /// Bid implied volatility as a fraction (0.552 represents 55.2%).
     pub bid_iv: Option<f64>,
-    /// Ask implied volatility.
+    /// Ask implied volatility as a fraction (0.552 represents 55.2%).
     pub ask_iv: Option<f64>,
     /// Underlying price at time of Greeks calculation.
     pub underlying_price: Option<f64>,
@@ -192,6 +347,7 @@ impl HasTsInit for OptionGreeks {
 
 impl Deref for OptionGreeks {
     type Target = OptionGreekValues;
+
     fn deref(&self) -> &Self::Target {
         &self.greeks
     }
@@ -274,9 +430,14 @@ pub struct OptionChainSlice {
     pub calls: BTreeMap<Price, OptionStrikeData>,
     /// Put option data keyed by strike price (sorted).
     pub puts: BTreeMap<Price, OptionStrikeData>,
-    /// UNIX timestamp (nanoseconds) when the snapshot event occurred.
+    /// Source event time as a UNIX timestamp (nanoseconds).
+    ///
+    /// For engine-produced slices, this is the maximum `ts_event` of quotes and Greeks
+    /// accepted by the subscription.
     pub ts_event: UnixNanos,
     /// UNIX timestamp (nanoseconds) when the instance was initialized.
+    ///
+    /// For engine-produced slices, this comes from the engine clock at publication.
     pub ts_init: UnixNanos,
 }
 
@@ -397,17 +558,17 @@ mod tests {
             Price::from("101.00"),
             Quantity::from("1.0"),
             Quantity::from("1.0"),
-            UnixNanos::from(1u64),
-            UnixNanos::from(1u64),
+            UnixNanos::from(1_u64),
+            UnixNanos::from(1_u64),
         )
     }
 
     fn make_series_id() -> OptionSeriesId {
-        OptionSeriesId::new(
+        OptionSeriesId::new_derived(
             Venue::new("DERIBIT"),
             ustr::Ustr::from("BTC"),
             ustr::Ustr::from("BTC"),
-            UnixNanos::from(1_700_000_000_000_000_000u64),
+            UnixNanos::from(1_700_000_000_000_000_000_u64),
         )
     }
 
@@ -463,6 +624,7 @@ mod tests {
             ts_event: UnixNanos::default(),
             ts_init: UnixNanos::default(),
         };
+
         assert_eq!(greeks.delta, 0.0);
         assert_eq!(greeks.gamma, 0.0);
         assert_eq!(greeks.vega, 0.0);
@@ -497,6 +659,7 @@ mod tests {
             ts_event: UnixNanos::default(),
             ts_init: UnixNanos::default(),
         };
+
         let display = format!("{greeks}");
         assert!(display.contains("OptionGreeks"));
         assert!(display.contains("PRICE_ADJUSTED"));
@@ -520,9 +683,10 @@ mod tests {
             ask_iv: Some(0.66),
             underlying_price: Some(50_000.0),
             open_interest: None,
-            ts_event: UnixNanos::from(1u64),
-            ts_init: UnixNanos::from(2u64),
+            ts_event: UnixNanos::from(1_u64),
+            ts_init: UnixNanos::from(2_u64),
         };
+
         let data = crate::data::Data::OptionGreeks(greeks);
 
         let json = serde_json::to_string(&data).unwrap();
@@ -538,8 +702,8 @@ mod tests {
             atm_strike: None,
             calls: BTreeMap::new(),
             puts: BTreeMap::new(),
-            ts_event: UnixNanos::from(1u64),
-            ts_init: UnixNanos::from(1u64),
+            ts_event: UnixNanos::from(1_u64),
+            ts_init: UnixNanos::from(1_u64),
         };
 
         assert!(slice.is_empty());
@@ -583,8 +747,8 @@ mod tests {
             atm_strike: Some(strike),
             calls,
             puts,
-            ts_event: UnixNanos::from(1u64),
-            ts_init: UnixNanos::from(1u64),
+            ts_event: UnixNanos::from(1_u64),
+            ts_init: UnixNanos::from(1_u64),
         };
 
         assert!(!slice.is_empty());
@@ -604,8 +768,8 @@ mod tests {
             atm_strike: None,
             calls: BTreeMap::new(),
             puts: BTreeMap::new(),
-            ts_event: UnixNanos::from(1u64),
-            ts_init: UnixNanos::from(1u64),
+            ts_event: UnixNanos::from(1_u64),
+            ts_init: UnixNanos::from(1_u64),
         };
 
         let display = format!("{slice}");
@@ -620,11 +784,11 @@ mod tests {
             atm_strike: None,
             calls: BTreeMap::new(),
             puts: BTreeMap::new(),
-            ts_event: UnixNanos::from(1u64),
-            ts_init: UnixNanos::from(42u64),
+            ts_event: UnixNanos::from(1_u64),
+            ts_init: UnixNanos::from(42_u64),
         };
 
-        assert_eq!(slice.ts_init(), UnixNanos::from(42u64));
+        assert_eq!(slice.ts_init(), UnixNanos::from(42_u64));
     }
 
     // -- StrikeRange::resolve tests --
@@ -657,6 +821,7 @@ mod tests {
             Price::from("55000"),
             Price::from("60000"),
         ]);
+
         let available = [
             Price::from("45000"),
             Price::from("50000"),
@@ -674,6 +839,7 @@ mod tests {
             strikes_above: 2,
             strikes_below: 2,
         };
+
         let strikes: Vec<Price> = [45000, 47000, 50000, 53000, 55000, 57000]
             .iter()
             .map(|s| Price::from(&s.to_string()))
@@ -698,6 +864,7 @@ mod tests {
             strikes_above: 0,
             strikes_below: 0,
         };
+
         let strikes = [
             Price::from("48000"),
             Price::from("50000"),
@@ -715,6 +882,7 @@ mod tests {
             strikes_above: 0,
             strikes_below: 0,
         };
+
         let atm = Price::from("9007199253.999000000");
         let collapsed = Price::from("9007199253.999000001");
         let strikes = [atm, collapsed];
@@ -732,6 +900,7 @@ mod tests {
             strikes_above: usize::MAX,
             strikes_below: usize::MAX,
         };
+
         let strikes: Vec<Price> = [45000, 50000, 55000]
             .iter()
             .map(|s| Price::from(&s.to_string()))
@@ -749,6 +918,7 @@ mod tests {
             strikes_above: 2,
             strikes_below: 2,
         };
+
         let strikes = vec![Price::from("50000"), Price::from("55000")];
         let result = range.resolve(None, &strikes);
         // No ATM → return empty (deferred until ATM known)
@@ -803,10 +973,12 @@ mod tests {
             .map(|i| Price::from(&(40000 + i * 1000).to_string()))
             .collect();
         let atm = Some(Price::from("50000")); // index 10
+
         let delta = StrikeRange::Delta {
             target: 0.25,
             tolerance: 0.05,
         };
+
         let expected = StrikeRange::AtmRelative {
             strikes_above: DEFAULT_DELTA_FALLBACK_STRIKES,
             strikes_below: DEFAULT_DELTA_FALLBACK_STRIKES,
@@ -827,8 +999,46 @@ mod tests {
             target: 0.25,
             tolerance: 0.05,
         };
+
         let strikes = vec![Price::from("50000"), Price::from("55000")];
         // No ATM -> deferred (empty), matching ATM-relative behavior.
         assert!(delta.resolve(None, &strikes).is_empty());
+    }
+
+    #[rstest]
+    fn test_strike_search_profile_roundtrip() {
+        let profile = StrikeSearchProfile::new(
+            vec![Decimal::from(5), Decimal::from(25)],
+            Decimal::from(2),
+            7,
+        )
+        .unwrap();
+        let encoded = serde_json::to_value(&profile).unwrap();
+        let restored: StrikeSearchProfile = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(restored, profile);
+        assert_eq!(profile.increments(), &[Decimal::from(5), Decimal::from(25)]);
+        assert_eq!(profile.origin(), Decimal::from(2));
+        assert_eq!(profile.max_candidates_per_slot(), 7);
+        assert_eq!(encoded["max_candidates_per_slot"], serde_json::json!(7));
+    }
+
+    #[rstest]
+    #[case(vec![], Decimal::ZERO, 7, "at least one increment")]
+    #[case(vec![Decimal::ZERO], Decimal::ZERO, 7, "increments must be positive")]
+    #[case(vec![Decimal::from(-1)], Decimal::ZERO, 7, "increments must be positive")]
+    #[case(vec![Decimal::from(5), Decimal::new(50, 1)], Decimal::ZERO, 7, "increments must be unique")]
+    #[case(vec![Decimal::from(5)], Decimal::from(-1), 7, "origin must be non-negative")]
+    #[case(vec![Decimal::from(5)], Decimal::ZERO, 0, "positive candidate bound")]
+    fn test_strike_search_profile_invalid(
+        #[case] increments: Vec<Decimal>,
+        #[case] origin: Decimal,
+        #[case] candidates: usize,
+        #[case] expected: &str,
+    ) {
+        let encoded = serde_json::json!({"increments": increments, "origin": origin, "max_candidates_per_slot": candidates});
+        let error = StrikeSearchProfile::new(increments, origin, candidates).unwrap_err();
+        let decoded_error = serde_json::from_value::<StrikeSearchProfile>(encoded).unwrap_err();
+        assert!(error.to_string().contains(expected));
+        assert!(decoded_error.to_string().contains(expected));
     }
 }

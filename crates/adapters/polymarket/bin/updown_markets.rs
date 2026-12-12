@@ -60,10 +60,12 @@ fn build_updown_slugs() -> Vec<String> {
 
     for i in 0..NUM_PERIODS {
         let timestamp = period_start + i * PERIOD_SECS;
+
         for asset in ASSETS {
             slugs.push(format!("{asset}-updown-15m-{timestamp}"));
         }
     }
+
     slugs
 }
 
@@ -74,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_client = PolymarketGammaHttpClient::new(None, 60, RetryConfig::default())?;
     let filter = MarketSlugFilter::new(build_updown_slugs);
     let mut provider =
-        PolymarketInstrumentProvider::with_filter(http_client, None, Arc::new(filter));
+        PolymarketInstrumentProvider::with_filter(http_client, None, Arc::new(filter))?;
     provider.load_all(None).await?;
 
     let instruments = provider.store().list_all();
@@ -82,6 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for instrument in instruments {
         let id = Instrument::id(instrument);
+
         let expiration = Instrument::expiration_ns(instrument).map_or("N/A".to_string(), |ns| {
             ns.to_datetime_utc()
                 .strftime("%Y-%m-%d %H:%M UTC")

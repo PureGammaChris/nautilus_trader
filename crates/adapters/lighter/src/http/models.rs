@@ -32,10 +32,25 @@ use crate::common::enums::{
     LighterProductType, LighterTradeType, LighterTriggerStatus, LighterTxStatus,
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterResultCode {
     pub code: i32,
     pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct LighterApiKeys {
+    pub code: i32,
+    pub message: Option<String>,
+    pub api_keys: Vec<LighterApiKey>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct LighterApiKey {
+    pub account_index: i64,
+    pub api_key_index: u8,
+    pub key_type: Option<u8>,
+    pub public_key: String,
 }
 
 /// Response payload of `GET /api/v1/nextNonce`.
@@ -44,7 +59,7 @@ pub struct LighterResultCode {
 /// `(account_index, api_key_index)` pair. Pass this to
 /// [`crate::signing::nonce::NonceManager::refresh`] before the first signed
 /// transaction.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterNextNonce {
     pub code: i32,
     pub message: Option<String>,
@@ -52,7 +67,7 @@ pub struct LighterNextNonce {
 }
 
 /// Response payload of `GET /api/v1/tx`.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterTx {
     pub code: i32,
     pub message: Option<String>,
@@ -71,7 +86,7 @@ pub struct LighterTx {
 ///
 /// Models only the fields the adapter consumes; the venue response carries
 /// many more, which are ignored on deserialization.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, ZeroizeOnDrop)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct LighterAccountDetail {
     pub account_index: u64,
     pub account_type: u8,
@@ -80,7 +95,7 @@ pub struct LighterAccountDetail {
 }
 
 /// Response payload of `GET /api/v1/account`.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterAccountsResponse {
     pub code: i32,
     pub message: Option<String>,
@@ -91,13 +106,13 @@ pub struct LighterAccountsResponse {
 
 /// Response payload of `GET /api/v1/getMakerOnlyApiKeys`.
 ///
-/// Lighter restricts maker-only keys to the 0ms speed-bump lane (PostOnly
+/// Lighter restricts maker-only keys to the 0ms speed-bump lane (`PostOnly`
 /// creates, modifies on ALO orders, cancel / cancel-all). Any tx kind outside
-/// that allowlist - for example `ApproveIntegrator` (tx_type 45) - is rejected
+/// that allowlist - for example `ApproveIntegrator` (`tx_type` 45) - is rejected
 /// with venue code `62007`. The adapter pre-flights this endpoint before
 /// submitting the integrator auto-approval so it can skip the doomed tx with
 /// a clear log line instead of swallowing the misleading 62007.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterMakerOnlyApiKeys {
     pub code: i32,
     pub message: Option<String>,
@@ -105,7 +120,7 @@ pub struct LighterMakerOnlyApiKeys {
     pub api_key_indexes: Vec<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterSendTxRequest {
     pub tx_type: u8,
     pub tx_info: String,
@@ -138,11 +153,12 @@ impl LighterSendTxRequest {
         if let Some(price_protection) = self.price_protection {
             fields.push(("price_protection", price_protection.to_string()));
         }
+
         fields
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterSendTxBatchRequest {
     pub tx_types: String,
     pub tx_infos: String,
@@ -165,16 +181,18 @@ impl LighterSendTxBatchRequest {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterSendTxResponse {
     pub code: i32,
     pub message: Option<String>,
     pub tx_hash: String,
     pub predicted_execution_time_ms: i64,
     pub volume_quota_remaining: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_send_tx: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterSendTxBatchResponse {
     pub code: i32,
     pub message: Option<String>,
@@ -182,9 +200,11 @@ pub struct LighterSendTxBatchResponse {
     pub tx_hash: Vec<String>,
     pub predicted_execution_time_ms: i64,
     pub volume_quota_remaining: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_send_tx: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBooks {
     pub code: i32,
     pub message: Option<String>,
@@ -192,10 +212,10 @@ pub struct LighterOrderBooks {
     pub order_books: Vec<LighterOrderBook>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBook {
     pub symbol: Ustr,
-    pub market_id: i16,
+    pub market_id: i64,
     pub market_type: LighterProductType,
     pub base_asset_id: i16,
     pub quote_asset_id: i16,
@@ -217,7 +237,7 @@ pub struct LighterOrderBook {
     pub supported_quote_decimals: u8,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBookDetails {
     pub code: i32,
     pub message: Option<String>,
@@ -227,7 +247,7 @@ pub struct LighterOrderBookDetails {
     pub spot_order_book_details: Vec<LighterSpotOrderBookDetail>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterPerpOrderBookDetail {
     #[serde(flatten)]
     pub order_book: LighterOrderBook,
@@ -259,7 +279,7 @@ pub struct LighterPerpOrderBookDetail {
     pub strategy_index: u8,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterSpotOrderBookDetail {
     #[serde(flatten)]
     pub order_book: LighterOrderBook,
@@ -282,18 +302,20 @@ pub struct LighterSpotOrderBookDetail {
     pub daily_chart: BTreeMap<String, Decimal>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterMarketConfig {
     pub market_margin_mode: LighterPositionMarginMode,
     pub insurance_fund_account_index: i64,
     pub liquidation_mode: i32,
     pub force_reduce_only: bool,
     pub trading_hours: String,
-    pub funding_fee_discounts_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_fee_discounts_enabled: Option<bool>,
     pub hidden: bool,
+    pub rfq_enabled: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBookOrders {
     pub code: i32,
     pub message: Option<String>,
@@ -305,7 +327,7 @@ pub struct LighterOrderBookOrders {
     pub bids: Vec<LighterSimpleOrder>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterSimpleOrder {
     pub order_index: i64,
     pub order_id: String,
@@ -320,7 +342,7 @@ pub struct LighterSimpleOrder {
     pub transaction_time: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrderBookDepth {
     pub code: i32,
     pub message: Option<String>,
@@ -333,14 +355,14 @@ pub struct LighterOrderBookDepth {
 }
 
 /// A single book level returned by the order-book REST snapshot and the
-/// WebSocket ticker / order_book / order_book_depth10 frames.
+/// WebSocket ticker / `order_book` / `order_book_depth` frames.
 ///
 /// Lighter sends empty strings on the bid or ask side of a ticker frame when
 /// that side currently has no resting orders; [`deserialize_decimal_or_zero`]
 /// maps those to [`Decimal::ZERO`]. Downstream parsers must treat a
 /// zero-priced (or zero-sized) level as an uninhabited side, not a literal
 /// zero quote.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterPriceLevel {
     #[serde(deserialize_with = "deserialize_decimal_or_zero")]
     pub price: Decimal,
@@ -348,7 +370,7 @@ pub struct LighterPriceLevel {
     pub size: Decimal,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterTrades {
     pub code: i32,
     pub message: Option<String>,
@@ -357,7 +379,7 @@ pub struct LighterTrades {
     pub trades: Vec<LighterTrade>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterCandles {
     pub code: i32,
     pub message: Option<String>,
@@ -367,7 +389,7 @@ pub struct LighterCandles {
     pub candles: Vec<LighterCandle>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterCandle {
     #[serde(rename = "t")]
     pub timestamp: i64,
@@ -387,7 +409,7 @@ pub struct LighterCandle {
     pub last_trade_id: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterFundings {
     pub code: i32,
     pub message: Option<String>,
@@ -396,7 +418,7 @@ pub struct LighterFundings {
     pub fundings: Vec<LighterFunding>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterFunding {
     pub timestamp: i64,
     #[serde(deserialize_with = "deserialize_decimal")]
@@ -406,21 +428,21 @@ pub struct LighterFunding {
     pub direction: LighterFundingDirection,
 }
 
-#[derive(Copy, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LighterFundingDirection {
     Long,
     Short,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterTrade {
     pub trade_id: i64,
     pub trade_id_str: Option<String>,
     pub tx_hash: String,
     #[serde(rename = "type")]
     pub trade_type: LighterTradeType,
-    pub market_id: i16,
+    pub market_id: i64,
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
     pub size: Decimal,
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
@@ -461,7 +483,7 @@ pub struct LighterTrade {
     pub bid_account_pnl: Option<Decimal>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrders {
     pub code: i32,
     pub message: Option<String>,
@@ -470,13 +492,13 @@ pub struct LighterOrders {
     pub orders: Vec<LighterOrder>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterOrder {
     pub order_index: i64,
     pub client_order_index: i64,
     pub order_id: String,
     pub client_order_id: String,
-    pub market_index: i16,
+    pub market_index: i64,
     pub owner_account_index: i64,
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
     pub initial_base_amount: Decimal,
@@ -568,12 +590,16 @@ mod tests {
 
     const HTTP_ORDER_BOOK_DETAILS: &str =
         include_str!("../../test_data/http_order_book_details.json");
+    const HTTP_ORDER_BOOK_DETAILS_WIDENED_IDS: &str =
+        include_str!("../../test_data/http_order_book_details_widened_ids.json");
     const HTTP_RECENT_TRADES: &str = include_str!("../../test_data/http_recent_trades.json");
     const HTTP_RECENT_TRADES_MISSING: &str =
         include_str!("../../test_data/http_recent_trades_missing.json");
     const HTTP_RECENT_TRADES_NULL: &str =
         include_str!("../../test_data/http_recent_trades_null.json");
     const HTTP_ORDER_BOOKS: &str = include_str!("../../test_data/http_order_books.json");
+    const HTTP_ORDER_BOOKS_WIDENED_IDS: &str =
+        include_str!("../../test_data/http_order_books_widened_ids.json");
     const HTTP_ORDER_BOOK_ORDERS: &str =
         include_str!("../../test_data/http_order_book_orders.json");
     const HTTP_ORDER_BOOK_DEPTH: &str = include_str!("../../test_data/http_order_book_depth.json");
@@ -584,6 +610,13 @@ mod tests {
     const HTTP_CANDLES_NULL: &str = include_str!("../../test_data/http_candles_null.json");
     const HTTP_FUNDINGS: &str = include_str!("../../test_data/http_fundings.json");
     const HTTP_ACCOUNT: &str = include_str!("../../test_data/http_account.json");
+    const HTTP_SEND_TX_WITH_HEADROOM: &str =
+        include_str!("../../test_data/http_send_tx_with_headroom.json");
+    const HTTP_SEND_TX_LEGACY: &str = include_str!("../../test_data/http_send_tx_legacy.json");
+    const HTTP_SEND_TX_BATCH_WITH_HEADROOM: &str =
+        include_str!("../../test_data/http_send_tx_batch_with_headroom.json");
+    const HTTP_SEND_TX_BATCH_LEGACY: &str =
+        include_str!("../../test_data/http_send_tx_batch_legacy.json");
 
     #[rstest]
     fn test_account_response_deserializes_live_shape() {
@@ -634,6 +667,60 @@ mod tests {
     }
 
     #[rstest]
+    #[case::with_headroom(HTTP_SEND_TX_WITH_HEADROOM, Some(17))]
+    #[case::legacy(HTTP_SEND_TX_LEGACY, None)]
+    fn test_send_tx_response_deserializes_optional_remaining_send_tx(
+        #[case] fixture: &str,
+        #[case] expected: Option<i64>,
+    ) {
+        let response: LighterSendTxResponse = serde_json::from_str(fixture).unwrap();
+
+        assert_eq!(response.code, 200);
+        assert_eq!(response.message, None);
+        assert_eq!(response.tx_hash, "0xabc");
+        assert_eq!(response.predicted_execution_time_ms, 1_751_465_474);
+        assert_eq!(response.volume_quota_remaining, Some(123));
+        assert_eq!(response.remaining_send_tx, expected);
+
+        let serialized = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            serialized.get("remaining_send_tx").is_some(),
+            expected.is_some()
+        );
+
+        if let Some(expected) = expected {
+            assert_eq!(serialized["remaining_send_tx"], expected);
+        }
+    }
+
+    #[rstest]
+    #[case::with_headroom(HTTP_SEND_TX_BATCH_WITH_HEADROOM, Some(18))]
+    #[case::legacy(HTTP_SEND_TX_BATCH_LEGACY, None)]
+    fn test_send_tx_batch_response_deserializes_optional_remaining_send_tx(
+        #[case] fixture: &str,
+        #[case] expected: Option<i64>,
+    ) {
+        let response: LighterSendTxBatchResponse = serde_json::from_str(fixture).unwrap();
+
+        assert_eq!(response.code, 200);
+        assert_eq!(response.message, None);
+        assert_eq!(response.tx_hash, vec!["0xabc", "0xdef"]);
+        assert_eq!(response.predicted_execution_time_ms, 1_751_465_475);
+        assert_eq!(response.volume_quota_remaining, Some(122));
+        assert_eq!(response.remaining_send_tx, expected);
+
+        let serialized = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            serialized.get("remaining_send_tx").is_some(),
+            expected.is_some()
+        );
+
+        if let Some(expected) = expected {
+            assert_eq!(serialized["remaining_send_tx"], expected);
+        }
+    }
+
+    #[rstest]
     fn test_order_book_details_deserializes_live_shape() {
         let details: LighterOrderBookDetails =
             serde_json::from_str(HTTP_ORDER_BOOK_DETAILS).unwrap();
@@ -660,6 +747,42 @@ mod tests {
             LighterPositionMarginMode::Cross,
         );
         assert!(details.spot_order_book_details.is_empty());
+    }
+
+    #[rstest]
+    fn test_order_book_details_deserializes_widened_market_ids() {
+        let details: LighterOrderBookDetails =
+            serde_json::from_str(HTTP_ORDER_BOOK_DETAILS_WIDENED_IDS).unwrap();
+
+        assert_eq!(details.code, 200);
+        assert_eq!(details.order_book_details.len(), 2);
+        assert_eq!(details.spot_order_book_details.len(), 2);
+
+        let perp_ids: Vec<i64> = details
+            .order_book_details
+            .iter()
+            .map(|d| d.order_book.market_id)
+            .collect();
+        assert_eq!(perp_ids, vec![4095, 40_000]);
+        assert!(
+            details
+                .order_book_details
+                .iter()
+                .all(|d| d.order_book.market_type == LighterProductType::Perp)
+        );
+
+        let spot_ids: Vec<i64> = details
+            .spot_order_book_details
+            .iter()
+            .map(|d| d.order_book.market_id)
+            .collect();
+        assert_eq!(spot_ids, vec![4098, 50_000]);
+        assert!(
+            details
+                .spot_order_book_details
+                .iter()
+                .all(|d| d.order_book.market_type == LighterProductType::Spot)
+        );
     }
 
     #[rstest]
@@ -739,6 +862,7 @@ mod tests {
 
         let missing: LighterCandle = serde_json::from_value(missing).unwrap();
         let null: LighterCandle = serde_json::from_value(null).unwrap();
+
         let value_for = |candle: &LighterCandle| match field {
             "o" => candle.open,
             "h" => candle.high,
@@ -786,6 +910,25 @@ mod tests {
             LighterMarketStatus::Active
         );
         assert_eq!(order_books.order_books[0].supported_price_decimals, 2);
+    }
+
+    #[rstest]
+    fn test_order_books_deserializes_widened_market_ids() {
+        let order_books: LighterOrderBooks =
+            serde_json::from_str(HTTP_ORDER_BOOKS_WIDENED_IDS).unwrap();
+
+        assert_eq!(order_books.code, 200);
+        assert_eq!(order_books.order_books.len(), 2);
+        assert_eq!(order_books.order_books[0].market_id, 4095);
+        assert_eq!(
+            order_books.order_books[0].market_type,
+            LighterProductType::Perp
+        );
+        assert_eq!(order_books.order_books[1].market_id, 50_000);
+        assert_eq!(
+            order_books.order_books[1].market_type,
+            LighterProductType::Spot
+        );
     }
 
     #[rstest]
@@ -851,5 +994,183 @@ mod tests {
 
         assert_eq!(orders.orders[0].side, None);
         assert!(orders.orders[0].is_ask);
+    }
+
+    #[rstest]
+    #[case::funding_true_rfq_false(Some(true), false)]
+    #[case::funding_false_rfq_true(Some(false), true)]
+    #[case::funding_absent_rfq_true(None, true)]
+    #[case::funding_absent_rfq_false(None, false)]
+    fn test_market_config_optional_funding_flag(
+        #[case] funding_fee_discounts_enabled: Option<bool>,
+        #[case] rfq_enabled: bool,
+    ) {
+        let mut payload: serde_json::Value = serde_json::from_str(HTTP_ORDER_BOOK_DETAILS).unwrap();
+        let config = &mut payload["order_book_details"][0]["market_config"];
+        config["rfq_enabled"] = serde_json::json!(rfq_enabled);
+        match funding_fee_discounts_enabled {
+            Some(enabled) => config["funding_fee_discounts_enabled"] = serde_json::json!(enabled),
+            None => {
+                config
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("funding_fee_discounts_enabled");
+            }
+        }
+
+        let expected = LighterMarketConfig {
+            market_margin_mode: LighterPositionMarginMode::Cross,
+            insurance_fund_account_index: 281_474_976_710_655,
+            liquidation_mode: 0,
+            force_reduce_only: false,
+            trading_hours: String::new(),
+            funding_fee_discounts_enabled,
+            hidden: false,
+            rfq_enabled,
+        };
+
+        let config: LighterMarketConfig =
+            serde_json::from_value(payload["order_book_details"][0]["market_config"].clone())
+                .unwrap();
+        let details: LighterOrderBookDetails = serde_json::from_value(payload).unwrap();
+
+        assert_eq!(config, expected);
+        assert_eq!(details.order_book_details.len(), 1);
+        assert_eq!(details.order_book_details[0].market_config, expected);
+        assert_eq!(
+            serde_json::to_value(&expected)
+                .unwrap()
+                .get("funding_fee_discounts_enabled"),
+            funding_fee_discounts_enabled
+                .map(|enabled| serde_json::json!(enabled))
+                .as_ref(),
+        );
+    }
+
+    #[rstest]
+    fn test_market_config_requires_rfq_enabled() {
+        let mut payload: serde_json::Value = serde_json::from_str(HTTP_ORDER_BOOK_DETAILS).unwrap();
+        payload["order_book_details"][0]["market_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("rfq_enabled");
+
+        let err = serde_json::from_value::<LighterOrderBookDetails>(payload).unwrap_err();
+
+        assert!(err.to_string().contains("missing field `rfq_enabled`"));
+    }
+
+    #[rstest]
+    #[case::binary_options(
+        "binary_options",
+        "waiting-for-settlement",
+        LighterProductType::BinaryOptions,
+        LighterMarketStatus::WaitingForSettlement
+    )]
+    #[case::in_settlement(
+        "binary_options",
+        "in-settlement",
+        LighterProductType::BinaryOptions,
+        LighterMarketStatus::InSettlement
+    )]
+    #[case::settled(
+        "binary_options",
+        "settled",
+        LighterProductType::BinaryOptions,
+        LighterMarketStatus::Settled
+    )]
+    #[case::unfamiliar(
+        "future_kind",
+        "future-status",
+        LighterProductType::Other,
+        LighterMarketStatus::Unknown
+    )]
+    fn test_order_books_keeps_siblings_of_other_market_classifications(
+        #[case] market_type: &str,
+        #[case] status: &str,
+        #[case] expected_market_type: LighterProductType,
+        #[case] expected_status: LighterMarketStatus,
+    ) {
+        let mut payload: serde_json::Value = serde_json::from_str(HTTP_ORDER_BOOKS).unwrap();
+        let mut unfamiliar = payload["order_books"][0].clone();
+        unfamiliar["symbol"] = serde_json::json!("BTC-UPDOWN");
+        unfamiliar["market_id"] = serde_json::json!(7001);
+        unfamiliar["market_type"] = serde_json::json!(market_type);
+        unfamiliar["status"] = serde_json::json!(status);
+        payload["order_books"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, unfamiliar);
+        let healthy: LighterOrderBooks = serde_json::from_str(HTTP_ORDER_BOOKS).unwrap();
+
+        let order_books: LighterOrderBooks = serde_json::from_value(payload).unwrap();
+
+        assert_eq!(order_books.order_books.len(), 2);
+        assert_eq!(order_books.order_books[0].symbol, Ustr::from("BTC-UPDOWN"));
+        assert_eq!(order_books.order_books[0].market_id, 7001);
+        assert_eq!(order_books.order_books[0].market_type, expected_market_type);
+        assert_eq!(order_books.order_books[0].status, expected_status);
+        assert_eq!(order_books.order_books[1], healthy.order_books[0]);
+    }
+
+    #[rstest]
+    fn test_orders_keeps_siblings_of_unfamiliar_classifications() {
+        let mut payload: serde_json::Value = serde_json::from_str(HTTP_ORDERS).unwrap();
+        let mut unfamiliar = payload["orders"][0].clone();
+        unfamiliar["order_id"] = serde_json::json!("900");
+        unfamiliar["order_index"] = serde_json::json!(900);
+        unfamiliar["type"] = serde_json::json!("future-type");
+        unfamiliar["time_in_force"] = serde_json::json!("future-tif");
+        unfamiliar["status"] = serde_json::json!("future-status");
+        unfamiliar["trigger_status"] = serde_json::json!("future-trigger");
+        payload["orders"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, unfamiliar);
+        let healthy: LighterOrders = serde_json::from_str(HTTP_ORDERS).unwrap();
+
+        let orders: LighterOrders = serde_json::from_value(payload).unwrap();
+
+        assert_eq!(orders.orders.len(), 2);
+        assert_eq!(orders.orders[0].order_id, "900");
+        assert_eq!(orders.orders[0].order_type, LighterOrderKind::Other);
+        assert_eq!(
+            orders.orders[0].time_in_force,
+            LighterOrderTimeInForce::Unknown
+        );
+        assert_eq!(orders.orders[0].status, LighterOrderStatus::Unknown);
+        assert_eq!(
+            orders.orders[0].trigger_status,
+            LighterTriggerStatus::Unknown
+        );
+        assert_eq!(
+            orders.orders[0].filled_base_amount,
+            healthy.orders[0].filled_base_amount
+        );
+        assert_eq!(orders.orders[1], healthy.orders[0]);
+    }
+
+    #[rstest]
+    fn test_trades_keeps_fill_data_of_unfamiliar_trade_type() {
+        let mut payload: serde_json::Value = serde_json::from_str(HTTP_RECENT_TRADES).unwrap();
+        let mut unfamiliar = payload["trades"][0].clone();
+        unfamiliar["trade_id"] = serde_json::json!(900);
+        unfamiliar["trade_id_str"] = serde_json::json!("900");
+        unfamiliar["type"] = serde_json::json!("future-trade");
+        payload["trades"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, unfamiliar);
+        let healthy: LighterTrades = serde_json::from_str(HTTP_RECENT_TRADES).unwrap();
+        let mut expected = healthy.trades[0].clone();
+        expected.trade_id = 900;
+        expected.trade_id_str = Some("900".to_string());
+        expected.trade_type = LighterTradeType::Other;
+
+        let trades: LighterTrades = serde_json::from_value(payload).unwrap();
+
+        assert_eq!(trades.trades.len(), 2);
+        assert_eq!(trades.trades[0], expected);
+        assert_eq!(trades.trades[1], healthy.trades[0]);
     }
 }
