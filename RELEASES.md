@@ -18,10 +18,20 @@ Released on TBD (UTC).
 - Added Hyperliquid `instrument_provider` filters by market type, base, quote, and symbol
 - Added Lighter Core ECDSA API key support for execution and private account streams
 - Added Lighter wire fields, account pagination, and trade, order, and candle query options
+- Added Lighter optional `order_version` checks on amendments
+- Added Lighter market selection for immediate cancel-all signing
+- Added Polymarket NEX sequence-gap detection and per-asset book recovery
 
 ### Breaking Changes
 
+- Removed `PortfolioAnalyzer::add_return` and Python `PortfolioAnalyzer.add_return()`. Use `add_position_return()`
+- Removed Python `peak_qty` from `PositionChanged` and `PositionClosed`. Use `peak_quantity`
+- Removed Python `StreamingFeatherWriter`'s unused `cache` argument. `clock` is now the second positional argument
 - Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
+- Removed deprecated Betfair first-32 reference lookup. Drain legacy orders and pending replacements before upgrading
+- Removed deprecated Binance Futures `*_ED25519_*` env vars. Use your environment's standard API key and secret vars
+- Removed deprecated `HyperliquidRejectCode::from_error_string`. Use `from_api_error`
+- Removed no-op Python `InteractiveBrokersInstrumentProvider.fetch_contract_details()`. Omit the call
 - Removed Lighter `LighterSortDirection::Asc`. Use `Desc` or omit the sort direction
 - Changed backtest and live runs to deliver canonical actor, strategy, and execution algorithm event callbacks after the publishing operation completes
 - Changed fatal callback dispatch failures to stop strategies without a market exit. Check and manage venue exposure before restarting a live node
@@ -44,12 +54,18 @@ Released on TBD (UTC).
 - Changed Lighter `DAY` expiry to UTC midnight. Submit at least 301 s early and match nonzero expiries in native groups
 - Changed Lighter client order indexes from upgrading `ahash`. Reconcile submissions and save venue order IDs first
 - Changed Lighter wire models, including `LighterWsFrame` position variants. Initialize new optional fields
+- Changed Lighter `CancelAllOrdersTxInfo` and `L2TxAttributes`. Initialize new fields in struct literals
+- Changed Lighter `LighterTxType` to include more venue kinds. Update exhaustive matches
+- Changed Lighter `TxInfoJson` renderers to return `Result`. Handle invalid transaction attribute errors
 - Changed price-derived order IDs from upgrading `ahash`. Replay old market-by-price data on its original build
 - Changed Kraken L3 order IDs from upgrading `ahash`. Use snapshots and deltas from one build
 - Changed `NO_PROXY` CIDRs from upgrading `ipnet`. Drop IPv4 leading zeros. IPv6 `::` must omit at least one group
 - Changed built-in Redis ingress to reject `AccountState`. Use custom ingress with account authorization
 - Changed catalog consolidation to bound each merge. Pass narrower `start` and `end` bounds for large directories
 - Changed new `EXTERNAL` NETTING IDs from `{instrument_id}-EXTERNAL` to account-scoped IDs. Read IDs from the cache
+- Changed `PolymarketBookSnapshot` and `PolymarketQuote` literals. Initialize optional `epoch` and `seq` fields
+- Changed Rust `FillReport` to add `is_settlement`. Update struct literals or call `FillReport::new`
+- Changed `PositionReplayEvent` to add `Settled`. Update exhaustive matches
 
 ### Security
 
@@ -90,6 +106,7 @@ Released on TBD (UTC).
 - Fixed Aperiodic WebSocket replay gaps caused by stopping after the first truncated page
 - Fixed Architect AX loading delisted instruments into the instrument catalog
 - Fixed Architect AX startup reconciliation marking working replacement orders canceled
+- Fixed missing Betfair positions at startup for partially matched external bets
 - Fixed Binance instrument provider config to raise `ValueError` for `None` filter values
 - Fixed Binance WebSocket signatures for non-ASCII symbols (#5796), thanks for reporting @vhuichen
 - Fixed blockchain restart recovery leaving partially filled BUY swap orders open
@@ -122,6 +139,7 @@ Released on TBD (UTC).
 - Fixed Hyperliquid order queries inferring fills without fees when a matching fill's fee is outside the `Money` range
 - Fixed Hyperliquid open-order checks inferring fills without recovering available venue trades and fees
 - Fixed Hyperliquid orders outside the product scope delaying periodic reconciliation (#5850), thanks @graceyangfan
+- Fixed Hyperliquid HIP-4 settlement across strategy and `EXTERNAL` positions (#5875), thanks for reporting @imbolc
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
 - Fixed Kalshi order submissions denied during account recovery (#5811), thanks for reporting @wangschien
 - Fixed Kalshi cold startup accepting cash updated in an earlier second than a fill during startup
@@ -129,11 +147,13 @@ Released on TBD (UTC).
 - Fixed Lighter transaction nonce reuse during reconnect and invalid-nonce recovery
 - Fixed Lighter late IOC acknowledgements misidentifying orders after client order index reuse
 - Fixed Lighter subscriptions stalling after a WebSocket in-flight limit rejection
+- Fixed Lighter signing to reject out-of-range attributes and fees without an integrator index
 - Fixed OKX REST order amendments retrying after ambiguous HTTP failures
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
 - Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees
 - Fixed Polymarket bounded fill recovery and terminal quantity normalization without `associate_trades`
 - Fixed Polymarket `GET /data/orders` to reject `asset_id` without `market`. Supply the condition ID in `market`
+- Fixed Polymarket book snapshots with empty hashes being rejected (#5905), thanks for reporting @imbolc
 
 ### Internal Improvements
 
