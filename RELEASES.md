@@ -17,10 +17,12 @@ Released on TBD (UTC).
 - Added Derive `request_instruments` support for all listed instruments when `currencies` is empty
 - Added Hyperliquid `instrument_provider` filters by market type, base, quote, and symbol
 - Added Lighter Core ECDSA API key support for execution and private account streams
+- Added Lighter wire fields, account pagination, and trade, order, and candle query options
 
 ### Breaking Changes
 
 - Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
+- Removed Lighter `LighterSortDirection::Asc`. Use `Desc` or omit the sort direction
 - Changed backtest and live runs to deliver canonical actor, strategy, and execution algorithm event callbacks after the publishing operation completes
 - Changed fatal callback dispatch failures to stop strategies without a market exit. Check and manage venue exposure before restarting a live node
 - Changed handlers to read a cache that can hold later events; use the event payload for what the event did
@@ -41,6 +43,7 @@ Released on TBD (UTC).
 - Changed Kalshi to leave funding and trading status checks to the venue; expect `OrderRejected`, not `OrderDenied`
 - Changed Lighter `DAY` expiry to UTC midnight. Submit at least 301 s early and match nonzero expiries in native groups
 - Changed Lighter client order indexes from upgrading `ahash`. Reconcile submissions and save venue order IDs first
+- Changed Lighter wire models, including `LighterWsFrame` position variants. Initialize new optional fields
 - Changed price-derived order IDs from upgrading `ahash`. Replay old market-by-price data on its original build
 - Changed Kraken L3 order IDs from upgrading `ahash`. Use snapshots and deltas from one build
 - Changed `NO_PROXY` CIDRs from upgrading `ipnet`. Drop IPv4 leading zeros. IPv6 `::` must omit at least one group
@@ -82,6 +85,7 @@ Released on TBD (UTC).
 - Fixed `UnixNanos` parsing and date arithmetic reporting overflowing timestamps as negative
 - Fixed `UnixNanos` parsing of an empty string reporting out of range instead of an invalid format
 - Fixed `min_increment_precision_from_str` disagreeing with the plain decimal form for scientific notation
+- Fixed book delta start snapshots omitting pre-start deltas from unsorted mixed-instrument responses
 - Fixed Aperiodic WebSocket Slippage row loss when `slippage_mean` cannot be represented exactly as a `Decimal`
 - Fixed Aperiodic WebSocket replay gaps caused by stopping after the first truncated page
 - Fixed Architect AX loading delisted instruments into the instrument catalog
@@ -129,6 +133,7 @@ Released on TBD (UTC).
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
 - Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees
 - Fixed Polymarket bounded fill recovery and terminal quantity normalization without `associate_trades`
+- Fixed Polymarket `GET /data/orders` to reject `asset_id` without `market`. Supply the condition ID in `market`
 
 ### Internal Improvements
 

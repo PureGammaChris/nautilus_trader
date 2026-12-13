@@ -380,6 +380,10 @@ shorter periods: subscriptions reject `1w` locally. REST requests accept it, but
 REST history skips gap rows with missing, null, or nonpositive OHLC values: they cannot form valid
 Nautilus bars. Later valid rows still load.
 
+Set `LighterCandlesQuery.merge_mark_price` to `true` to merge mark-price samples into REST trade candles.
+`LighterCandle` keeps optional uppercase `O`, `H`, `L`, and `C` fields for unadjusted prices that differ
+from lowercase OHLC. Nautilus bar history uses lowercase OHLC and leaves the option unset.
+
 ### Instrument status and trades
 
 Instrument status subscriptions replay cached `orderBookDetails` status or fetch a REST snapshot.
@@ -1125,6 +1129,20 @@ Create, cancel, modify, grouped orders, and leverage updates include market IDs 
   report generation fails as incomplete; mass status retains the collected reports.
 - **Fill reports**: order classification does not affect fill report mapping.
 
+**Raw REST queries**
+
+- **Trades.** `LighterTradesQuery.market_types` sends `market_type` as `all` or a comma-separated list
+  of `perp`, `spot`, and `bo` (binary options). The default sort key is `trade_id`. The endpoint accepts
+  only descending sort. [Trades API](https://docs.lighter.xyz/api/orders/trades)
+- **Trade exclusions.** Pass a decimal order ID string in `skip_ask_order_id` or `skip_bid_order_id`
+  to request exclusion of that order's fills on the corresponding side. The client forwards the IDs
+  and returns the venue's trades. Lighter Core mainnet tests returned the same trades with or without
+  the IDs, including with aggregation.
+- **Active and inactive orders.** `market_type` accepts `all`, `perp`, or `spot`.
+- **Accounts.** Pass `next_cursor` as `cursor` in the next `LighterAccountQuery`. `active_only` hides
+  market rows with saved leverage and margin settings and no open position. `LighterAccountDetail`
+  exposes only account identity and status, independent of the filter. [Accounts API](https://docs.lighter.xyz/api/account/account)
+
 Authenticated inactive-order and fill pagination rejects repeated cursors and stops after 1,000 pages.
 Fill reconciliation is repeatable across calls and suppresses fills already emitted by WebSocket.
 
@@ -1190,6 +1208,9 @@ It is available through `NautilusWsMessage::Raw` only without an execution conte
 not expose it in typed account or position reports. Frames are processed in receive order without
 timestamp filtering or deduplication, and report timestamps remain unchanged.
 
+`GET /api/v1/tx` and `account_tx` retain optional receipt timestamps. `queued_at` and `executed_at`
+use milliseconds. `transaction_time` uses microseconds. [Transaction API](https://docs.lighter.xyz/api/transactions/tx)
+
 `NautilusWsMessage::Raw` carries each frame as received, including its `subscribed/` or `update/`
 type and fields the adapter does not model.
 
@@ -1221,6 +1242,9 @@ as flat only with current coverage. Unmapped or malformed rows leave mass status
 
 Incremental `update/account_all_positions` frames replace nonzero positions, flatten explicit zeros,
 and retain omitted markets. Empty updates retain all positions.
+
+Snapshots and updates retain binary-options positions (`bo_positions`) as JSON. Nautilus perpetual
+position reports use the `positions` map.
 
 | Feature                 | Perpetuals | Spot | Notes                                                       |
 | ----------------------- | ---------- | ---- | ----------------------------------------------------------- |
@@ -1322,15 +1346,22 @@ Premium limits and fee discounts scale with staked LIT, including fee credits. T
 
 ### Robinhood Mainnet
 
-Use Robinhood's [account types](https://apidocs.rh.lighter.xyz/docs/account-types) and
-[rate limits](https://apidocs.rh.lighter.xyz/docs/rate-limits), which differ from Lighter Mainnet:
+See Lighter's [Robinhood Chain account tiers](https://docs.lighter.xyz/developers/robinhood-chain/overview#account-tiers)
+and [rate limits](https://docs.lighter.xyz/developers/reference/rate-limits).
 
-| Tier             | Maker / taker latency | Cancel latency | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
-| ---------------- | --------------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
-| Standard         | 200 ms / 300 ms       | 200 ms         | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
-| Premium/Advanced | 0 ms / [150, 200] ms  | 0 ms           | 24,000 weighted       | [4,000, 24,000] requests            | [0.84, 1.20] / [2.45, 3.50] bps |
-| Plus             | 200 ms / 300 ms       | 200 ms         | 120,000 weighted      | 8,000 requests                      | 1.5 / 1.5 bps                   |
-| Builder          | -                     | -              | 150,000 weighted      | 25,000 requests                     | -                               |
+| Tier             | Maker / taker latency | Cancel latency | Subaccount cap | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
+| ---------------- | --------------------- | -------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
+| Standard         | 0 ms / 300 ms         | 300 ms         | 4              | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
+| Premium/Advanced | 0 ms / 140 ms         | 0 ms           | 64             | 24,000 weighted       | [4,000, 24,000] requests            | [0.84, 1.20] / [2.45, 3.50] bps |
+| Plus             | 0 ms / 300 ms         | 300 ms         | 16             | 120,000 weighted      | 8,000 requests                      | 1.5 / 1.5 bps                   |
+| Builder          | -                     | -              | -              | 150,000 weighted      | 25,000 requests                     | -                               |
+
+Standard and Plus amendments have a 300 ms delay. The zero maker delay applies to post-only orders.
+Earlier transactions on the same API key can add
+[queue time](https://docs.lighter.xyz/developers/getting-started/core-concepts#use-separate-api-keys-for-independent-workloads).
+
+Existing subaccounts above the cap remain usable. Lighter blocks
+[new subaccount creation](https://t.me/lighter_api_updates/210) while the count is at or above the tier cap.
 
 Premium tiers depend on 14-day trading volume, with the best tier above $500 million. The Plus fee
 is 1.5 bps for all order types from
