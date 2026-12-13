@@ -262,6 +262,9 @@ in a virtual environment to isolate dependencies.
 1. Pre-built binary wheel from PyPI *or* the Nautech Systems package index.
 2. Build from source.
 
+PyPI and the Nautech Systems index distribute upstream builds. To install the code from this fork,
+follow [From source](#from-source) and build the revision you want to use.
+
 > [!TIP]
 >
 > We highly recommend installing using the [uv](https://docs.astral.sh/uv) package manager with a "vanilla" CPython.
@@ -467,7 +470,7 @@ It's possible to install from source using pip if you first install the build de
 5. Clone the source with `git`, then sync its dependencies from the project root:
 
     ```bash
-    git clone --branch develop --depth 1 https://github.com/nautechsystems/nautilus_trader
+    git clone --branch develop --depth 1 https://github.com/PureGammaChris/nautilus_trader.git
     cd nautilus_trader
     make sync
     ```
@@ -530,7 +533,8 @@ A `Makefile` is provided to automate most installation and build tasks for devel
 - `make sync-python-docs`: Installs the documentation dependencies on any supported Python version.
 - `make build`: Builds and installs the package in `release` mode (default).
 - `make build-debug`: Builds and installs the package in `debug` mode.
-- `make build-wheel`: Builds a wheel in `release` mode.
+- `make build-wheel`: Builds a release wheel for the checked-out revision in `dist/`. See the
+  [local wheel installation steps](docs/getting_started/installation.md#install-a-locally-built-wheel).
 - `make cargo-test`: Runs all Rust crate tests using `cargo-nextest`.
 - `make clean`: Deletes build artifacts, caches, and build directories.
 - `make distclean`: **CAUTION** Removes all artifacts not in the git index when run with
