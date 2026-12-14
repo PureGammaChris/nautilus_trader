@@ -199,6 +199,39 @@ and [cosign](https://github.com/sigstore/cosign) for Docker images.
 Development wheels from `develop` and `nightly` branches are also attested.
 :::
 
+## Upgrading the fork from rc6 to rc11
+
+The fork at `f11cdeaa` uses Python package `2.0.0rc6` and Rust crates `0.65.0`.
+The integration with upstream `468dd43d` uses `2.0.0rc11` and `0.70.0`.
+Use a separate checkout and virtual environment for each build. Both versions support
+Python 3.13 and 3.14. The newer build drops Python 3.12 and pins Rust 1.100.1.
+
+To keep the older code available for comparison, clone the compatibility branch into
+a separate directory and follow its build instructions.
+
+```bash
+git clone --branch compat/2.0.0rc6 --depth 1 https://github.com/PureGammaChris/nautilus_trader.git nautilus-rc6
+```
+
+You can make two changes before switching builds. Both versions support these names.
+
+- Replace `PortfolioAnalyzer.add_return(timestamp, value)` with
+  `add_position_return(timestamp, value)`. The same rename applies in Rust.
+- Read `peak_quantity` on Python `PositionChanged` and `PositionClosed` events.
+  Keep using `peak_qty` on the `Position` object.
+
+When switching builds, change `StreamingFeatherWriter(path, cache, clock)` to
+`StreamingFeatherWriter(path, clock)`. Use a local path and pass file rotation settings
+through `rotation_config`. See [Feather streaming](../concepts/data/catalog.md#feather-streaming-and-conversion).
+
+Review the [release notes](https://github.com/nautechsystems/nautilus_trader/blob/468dd43d2923b22f8f0d5265134ce967aabbdbd9/RELEASES.md)
+for each adapter you use. The BitMEX adapter was removed. Replay a representative backtest
+in both environments and compare event order, positions and daily returns before switching.
+
+Fork pushes to `develop` and `nightly` skip publication to the upstream wheel index.
+Scheduled nightly promotions also skip the fork. Test changes from your checkout with
+`make build-wheel` and install the wheel from `dist/` in a fresh environment.
+
 ## From source
 
 It's possible to install from source using pip if you first install the build dependencies as specified in the `pyproject.toml`.

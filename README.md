@@ -254,6 +254,10 @@ nautilus-model = { version = "*", features = ["high-precision"] }
 
 ## Installation
 
+If you use the fork's `2.0.0rc6` checkout, review the
+[upgrade notes](docs/getting_started/installation.md#upgrading-the-fork-from-rc6-to-rc11)
+before replacing your environment.
+
 For PyPI binary wheels, use Python 3.13-3.15. Install [nautilus_trader](https://pypi.org/project/nautilus_trader/)
 in a virtual environment to isolate dependencies.
 
