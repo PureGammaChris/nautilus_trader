@@ -73,6 +73,8 @@ test_policy_and_version() {
   local upstream_repo=nautechsystems/nautilus_trader
   local policy="$script_dir/publish-wheels-policy.bash"
   local base_version
+  local non_upstream_repo
+  local ref_name
   local version
 
   base_version="$(awk -F '"' '/^version = / { print $2; exit }' "${repo_root}/python/pyproject.toml" |
@@ -115,18 +117,22 @@ test_policy_and_version() {
   )
   assert_no_publication "$output"
 
-  : > "$output"
-  (
-    cd "$repo_root"
-    unset GITHUB_RUN_NUMBER
-    EVENT_NAME=push \
-      REF_NAME=develop \
-      GITHUB_REPOSITORY=example/nautilus_trader \
-      PUBLISH_DATE=20260803 \
-      GITHUB_OUTPUT="$output" \
-      bash scripts/ci/plan-wheel-publication.bash
-  )
-  assert_no_publication "$output"
+  for non_upstream_repo in example/nautilus_trader ""; do
+    for ref_name in develop nightly; do
+      : > "$output"
+      (
+        cd "$repo_root"
+        unset GITHUB_RUN_NUMBER
+        EVENT_NAME=push \
+          REF_NAME="$ref_name" \
+          GITHUB_REPOSITORY="$non_upstream_repo" \
+          PUBLISH_DATE=20260803 \
+          GITHUB_OUTPUT="$output" \
+          bash scripts/ci/plan-wheel-publication.bash
+      )
+      assert_no_publication "$output"
+    done
+  done
 
   : > "$output"
   (
