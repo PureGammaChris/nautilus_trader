@@ -18,17 +18,20 @@
 use std::collections::BTreeMap;
 
 use nautilus_core::correctness::{CorrectnessResult, CorrectnessResultExt};
+#[cfg(not(feature = "defi"))]
 use rust_decimal::Decimal;
 
 use super::{BookLevel, BookPrice, OrderBook};
+#[cfg(feature = "defi")]
+pub use crate::defi::orderbook::{
+    get_avg_px_for_quantity, get_avg_px_qty_for_exposure, get_worst_px_for_quantity,
+};
+#[cfg(not(feature = "defi"))]
+use crate::types::{fixed::FIXED_SCALAR, quantity::QuantityRaw};
 use crate::{
     enums::{BookType, OrderSide},
     orderbook::BookIntegrityError,
-    types::{
-        Price, Quantity,
-        fixed::{FIXED_SCALAR, check_fixed_precision},
-        quantity::QuantityRaw,
-    },
+    types::{Price, Quantity, fixed::check_fixed_precision},
 };
 
 /// Calculates the estimated fill quantity for a specified price from a set of
@@ -115,6 +118,7 @@ fn is_level_within_price(order_side: OrderSide, level_price: Price, limit_price:
 /// # Panics
 ///
 /// Panics if the calculated average price cannot be parsed as an `f64`.
+#[cfg(not(feature = "defi"))]
 #[must_use]
 pub fn get_avg_px_for_quantity(qty: Quantity, levels: &BTreeMap<BookPrice, BookLevel>) -> f64 {
     let mut cumulative_size_raw: QuantityRaw = 0;
@@ -148,6 +152,7 @@ pub fn get_avg_px_for_quantity(qty: Quantity, levels: &BTreeMap<BookPrice, BookL
 ///
 /// For buy-side traversal this is the highest ask touched; for sell-side traversal
 /// this is the lowest bid touched. Returns `None` when no quantity can be matched.
+#[cfg(not(feature = "defi"))]
 #[must_use]
 pub fn get_worst_px_for_quantity(
     qty: Quantity,
@@ -158,7 +163,6 @@ pub fn get_worst_px_for_quantity(
 
     for (book_price, level) in levels {
         let size_this_level = level.size_raw().min(qty.raw() - cumulative_size_raw);
-
         if size_this_level == 0 {
             continue;
         }
@@ -180,6 +184,7 @@ pub fn get_worst_px_for_quantity(
 
 /// Calculates the estimated average price for a specified exposure from a set of
 /// order book levels.
+#[cfg(not(feature = "defi"))]
 #[must_use]
 pub fn get_avg_px_qty_for_exposure(
     target_exposure: Quantity,
@@ -195,7 +200,6 @@ pub fn get_avg_px_qty_for_exposure(
 
     for (book_price, level) in levels {
         let price = book_price.value.as_f64();
-
         if price == 0.0 {
             continue;
         }
@@ -203,7 +207,6 @@ pub fn get_avg_px_qty_for_exposure(
         let level_exposure = price * level.size_raw() as f64;
         let exposure_this_level = level_exposure.min(target_exposure_raw - cumulative_exposure);
         let size_this_level = (exposure_this_level / price).floor() as QuantityRaw;
-
         if size_this_level == 0 {
             continue;
         }
@@ -221,6 +224,7 @@ pub fn get_avg_px_qty_for_exposure(
         (0.0, 0.0, final_price)
     } else {
         let avg_price = cumulative_exposure / cumulative_size_raw as f64;
+
         (
             avg_price,
             cumulative_size_raw as f64 / FIXED_SCALAR,
@@ -239,7 +243,6 @@ pub fn book_check_integrity(book: &OrderBook) -> Result<(), BookIntegrityError> 
         BookType::L1_MBP => {
             for (side, ladder) in [(OrderSide::Buy, &book.bids), (OrderSide::Sell, &book.asks)] {
                 let level_count = ladder.len();
-
                 if level_count > 1 {
                     return Err(BookIntegrityError::TooManyLevels(side, level_count));
                 }
@@ -249,7 +252,6 @@ pub fn book_check_integrity(book: &OrderBook) -> Result<(), BookIntegrityError> 
             for (side, ladder) in [(OrderSide::Buy, &book.bids), (OrderSide::Sell, &book.asks)] {
                 for level in ladder.levels.values() {
                     let order_count = level.orders.len();
-
                     if order_count > 1 {
                         return Err(BookIntegrityError::TooManyOrders(side, order_count));
                     }

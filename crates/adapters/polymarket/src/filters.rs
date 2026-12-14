@@ -15,9 +15,9 @@
 
 //! Instrument filters for the Polymarket adapter.
 
-use std::fmt::Debug;
+use std::{fmt::Debug, sync::Arc};
 
-use nautilus_core::UnixNanos;
+use nautilus_core::{Params, UnixNanos};
 use nautilus_model::instruments::{BinaryOption, Instrument, InstrumentAny};
 
 use crate::{
@@ -47,9 +47,12 @@ pub trait InstrumentFilter: Debug + Send + Sync {
         None
     }
 
-    /// Event query: two-phase fetch that resolves an event slug to condition IDs,
-    /// then queries `/markets` with those IDs and the given params.
-    /// Enables server-side sorting and limiting of markets within an event.
+    /// Event queries with client-side sorting and limiting of embedded markets.
+    ///
+    /// Only `order`, `ascending`, and `max_markets` are supported. Other parameters
+    /// and unsupported order fields cause an error when loading. See
+    /// [`PolymarketGammaHttpClient::request_instruments_by_event_query`](
+    /// crate::http::gamma::PolymarketGammaHttpClient::request_instruments_by_event_query).
     fn event_queries(&self) -> Option<Vec<(String, GetGammaMarketsParams)>> {
         None
     }
@@ -158,7 +161,7 @@ impl InstrumentFilter for EventSlugFilter {
 }
 
 /// Filter that provides Gamma API query parameters for bulk filtered fetching.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct GammaQueryFilter {
     params: GetGammaMarketsParams,
 }
@@ -176,12 +179,14 @@ impl InstrumentFilter for GammaQueryFilter {
     }
 }
 
-/// Two-phase event filter: resolves event slug → condition IDs, then queries
-/// `/markets` with those IDs and the given params (sorting, limiting, etc.).
+/// Event filter that sorts and limits an event's embedded markets client-side.
 ///
-/// This enables server-side sorting and limiting of markets within an event,
-/// unlike [`EventSlugFilter`] which returns all markets from the event.
-#[derive(Debug, Clone)]
+/// Only `order`, `ascending`, and `max_markets` are supported. Other parameters
+/// and unsupported order fields cause an error when loading. See
+/// [`PolymarketGammaHttpClient::request_instruments_by_event_query`](
+/// crate::http::gamma::PolymarketGammaHttpClient::request_instruments_by_event_query)
+/// for supported order fields. [`EventSlugFilter`] returns all markets from the event.
+#[derive(Clone, Debug)]
 pub struct EventQueryFilter {
     queries: Vec<(String, GetGammaMarketsParams)>,
 }
@@ -233,6 +238,7 @@ impl PredicateFilter {
     pub fn outcome(value: impl Into<String>) -> Self {
         let value: String = value.into();
         let label = format!("outcome={value}");
+
         Self::new(label, move |instrument| {
             if let InstrumentAny::BinaryOption(opt) = instrument {
                 opt.outcome.as_deref() == Some(value.as_str())
@@ -280,9 +286,12 @@ pub(crate) fn binary_market_closed(instrument: &BinaryOption) -> Option<bool> {
 }
 
 pub(crate) fn set_market_closed(instrument: &mut BinaryOption, closed: bool) {
-    let mut info = instrument.info.clone().unwrap_or_default();
-    info.insert(MARKET_CLOSED_KEY.to_string(), closed.into());
-    instrument.info = Some(info);
+    let mut info = instrument
+        .info
+        .as_ref()
+        .map_or_default(Params::to_shared_map);
+    info.insert(MARKET_CLOSED_KEY.to_string(), Arc::new(closed.into()));
+    instrument.info = Some(Params::from_shared(info));
 }
 
 /// Returns whether `instrument` is past its expiration without Gamma reporting it still open.
@@ -312,7 +321,7 @@ impl InstrumentFilter for PredicateFilter {
 }
 
 /// Filter that queries the Gamma events endpoint with full params.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct EventParamsFilter {
     params: GetGammaEventsParams,
 }
@@ -331,7 +340,7 @@ impl InstrumentFilter for EventParamsFilter {
 }
 
 /// Filter that uses the Gamma public search endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SearchFilter {
     params: GetSearchParams,
 }
@@ -360,7 +369,7 @@ impl InstrumentFilter for SearchFilter {
 }
 
 /// Filter that queries markets by tag ID.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TagFilter {
     inner: GammaQueryFilter,
 }
@@ -408,6 +417,7 @@ impl NewMarketPredicateFilter {
     pub fn keyword(keyword: impl Into<String>) -> Self {
         let kw = keyword.into().to_lowercase();
         let label = format!("keyword={kw}");
+
         Self::new(label, move |nm| {
             nm.question.to_lowercase().contains(&kw) || nm.description.to_lowercase().contains(&kw)
         })
@@ -474,27 +484,27 @@ mod tests {
 
     #[rstest]
     fn test_not_expired_accepts_future_expiration() {
-        let now = UnixNanos::from(1_000_000u64);
+        let now = UnixNanos::from(1_000_000_u64);
         let instrument =
-            stub_binary_option_with_expiration(Some("Yes"), UnixNanos::from(2_000_000u64));
+            stub_binary_option_with_expiration(Some("Yes"), UnixNanos::from(2_000_000_u64));
         let filter = PredicateFilter::not_expired(now);
         assert!(filter.accept(&instrument));
     }
 
     #[rstest]
     fn test_not_expired_rejects_past_expiration() {
-        let now = UnixNanos::from(2_000_000u64);
+        let now = UnixNanos::from(2_000_000_u64);
         let instrument =
-            stub_binary_option_with_expiration(Some("Yes"), UnixNanos::from(1_000_000u64));
+            stub_binary_option_with_expiration(Some("Yes"), UnixNanos::from(1_000_000_u64));
         let filter = PredicateFilter::not_expired(now);
         assert!(!filter.accept(&instrument));
     }
 
     #[rstest]
     fn test_not_expired_rejects_equal_expiration() {
-        let now = UnixNanos::from(1_000_000u64);
+        let now = UnixNanos::from(1_000_000_u64);
         let instrument =
-            stub_binary_option_with_expiration(Some("Yes"), UnixNanos::from(1_000_000u64));
+            stub_binary_option_with_expiration(Some("Yes"), UnixNanos::from(1_000_000_u64));
         let filter = PredicateFilter::not_expired(now);
         assert!(!filter.accept(&instrument));
     }
@@ -503,8 +513,8 @@ mod tests {
     fn test_not_expired_works_with_simulated_clock() {
         // Simulates a backtest scenario: clock is set to a historical time,
         // instrument expires in the "future" relative to the simulated clock
-        let simulated_now = UnixNanos::from(1_000_000_000_000_000_000u64); // ~2001
-        let expiration = UnixNanos::from(1_100_000_000_000_000_000u64); // ~2004
+        let simulated_now = UnixNanos::from(1_000_000_000_000_000_000_u64); // ~2001
+        let expiration = UnixNanos::from(1_100_000_000_000_000_000_u64); // ~2004
         let instrument = stub_binary_option_with_expiration(Some("Yes"), expiration);
         let filter = PredicateFilter::not_expired(simulated_now);
         assert!(filter.accept(&instrument));
@@ -513,8 +523,8 @@ mod tests {
     #[rstest]
     fn test_not_expired_accepts_zero_sentinel_expiration() {
         // A zero expiration is the "no expiration" sentinel, so it must be treated as not expired
-        let now = UnixNanos::from(1_000_000u64);
-        let instrument = stub_binary_option_with_expiration(Some("Yes"), UnixNanos::from(0u64));
+        let now = UnixNanos::from(1_000_000_u64);
+        let instrument = stub_binary_option_with_expiration(Some("Yes"), UnixNanos::from(0_u64));
         let filter = PredicateFilter::not_expired(now);
         assert!(filter.accept(&instrument));
     }
@@ -531,6 +541,7 @@ mod tests {
     ) {
         let mut instrument =
             stub_binary_option_with_expiration(Some("Yes"), UnixNanos::from(1_000_000));
+
         if let (Some(closed), InstrumentAny::BinaryOption(binary)) = (closed, &mut instrument) {
             set_market_closed(binary, closed);
         }

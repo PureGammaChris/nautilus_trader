@@ -82,7 +82,7 @@ pub struct KrakenSpotAddOrderParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub displayvol: Option<String>,
 
-    /// Partner/broker attribution ID.
+    /// Integration ID.
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broker: Option<Ustr>,
@@ -111,6 +111,7 @@ impl KrakenSpotAddOrderParamsBuilder {
         // Validate price is present for limit-type orders
         if let Some(
             KrakenOrderType::Limit
+            | KrakenOrderType::Iceberg
             | KrakenOrderType::StopLossLimit
             | KrakenOrderType::TakeProfitLimit,
         ) = self.order_type
@@ -136,7 +137,7 @@ impl KrakenSpotAddOrderParamsBuilder {
 /// A single order payload for `POST /0/private/AddOrderBatch`.
 ///
 /// This mirrors `KrakenSpotAddOrderParams` without the shared top-level `pair`
-/// and broker fields.
+/// and `broker` fields.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenSpotBatchOrderParams {
     /// Order side: "buy" or "sell".
@@ -254,9 +255,14 @@ pub struct KrakenSpotCancelOrderParams {
 /// - <https://docs.kraken.com/api/docs/rest-api/cancel-order-batch>
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenSpotCancelOrderBatchParams {
-    /// List of transaction IDs (venue order IDs) or client order IDs to cancel.
-    /// Maximum 50 IDs.
+    /// Transaction IDs (venue order IDs) to cancel.
+    ///
+    /// Kraken accepts transaction IDs and user references here, not client order IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orders: Vec<String>,
+    /// Client order IDs to cancel, which Kraken requires in this separate field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cl_ord_ids: Vec<String>,
 }
 
 /// Parameters for editing an order via `POST /0/private/EditOrder`.
@@ -277,7 +283,7 @@ pub struct KrakenSpotEditOrderParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub txid: Option<String>,
 
-    /// Client order ID of the order to edit. Note: Not supported by Kraken EditOrder.
+    /// Client order ID of the order to edit. Note: Not supported by Kraken `EditOrder`.
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cl_ord_id: Option<String>,
@@ -409,11 +415,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_add_order_params_limit_requires_price() {
+    #[case::limit(KrakenOrderType::Limit)]
+    #[case::iceberg(KrakenOrderType::Iceberg)]
+    fn test_add_order_params_limit_requires_price(#[case] order_type: KrakenOrderType) {
         let result = KrakenSpotAddOrderParamsBuilder::default()
             .pair("XXBTZUSD")
             .side(KrakenOrderSide::Buy)
-            .order_type(KrakenOrderType::Limit)
+            .order_type(order_type)
             .volume("0.01")
             .build();
 

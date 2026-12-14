@@ -21,7 +21,7 @@ use futures_util::{SinkExt, StreamExt};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::BarType,
-    enums::{OrderSide, OrderType, PositionSide, TimeInForce},
+    enums::{OrderSide, OrderType, PositionSide, TimeInForce, TriggerType},
     identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId},
     instruments::InstrumentAny,
     types::{Price, Quantity},
@@ -107,7 +107,7 @@ fn load_spot_instruments() -> Vec<InstrumentAny> {
         .data
         .iter()
         .filter_map(|raw| {
-            parse_instrument_any(raw, None, None, None, None, UnixNanos::default())
+            parse_instrument_any(raw, None, None, UnixNanos::default())
                 .ok()
                 .flatten()
         })
@@ -450,6 +450,206 @@ async fn private_batch_submit_preserves_input_order_on_wire() {
     .unwrap();
 }
 
+#[madsim::test]
+async fn private_order_amend_sends_exact_wire_fields() {
+    madsim::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:18096").await.unwrap();
+
+        let peer = madsim::task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let _login = socket.next().await.unwrap().unwrap();
+            socket
+                .send(Message::text(
+                    r#"{"event":"login","code":"0","msg":"","connId":"dst-conn"}"#,
+                ))
+                .await
+                .unwrap();
+            socket.next().await.unwrap().unwrap()
+        });
+
+        let mut client = private_client("ws://127.0.0.1:18096");
+        client.cache_instruments(&load_spot_instruments());
+        client.cache_inst_id_code(Ustr::from("BTC-USD"), 10_459);
+        client.connect().await.unwrap();
+        client.wait_until_active(5.0).await.unwrap();
+
+        client
+            .modify_order(
+                TraderId::from("TRADER-001"),
+                StrategyId::from("STRATEGY-001"),
+                InstrumentId::from("BTC-USD.OKX"),
+                Some(ClientOrderId::from("Odstspotamendorder0001")),
+                Some(Price::from("64999.5")),
+                Some(Quantity::from("0.5")),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let frame = parse_frame(peer.await.unwrap());
+        client.close().await.unwrap();
+
+        assert_eq!(
+            frame,
+            json!({
+                "id": "1",
+                "op": "amend-order",
+                "args": [{
+                    "instIdCode": 10_459,
+                    "clOrdId": "Odstspotamendorder0001",
+                    "newPx": "64999.5",
+                    "newSz": "0.5",
+                }],
+            })
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[madsim::test]
+async fn private_order_cancel_sends_exact_wire_fields() {
+    madsim::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:18097").await.unwrap();
+
+        let peer = madsim::task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let _login = socket.next().await.unwrap().unwrap();
+            socket
+                .send(Message::text(
+                    r#"{"event":"login","code":"0","msg":"","connId":"dst-conn"}"#,
+                ))
+                .await
+                .unwrap();
+            socket.next().await.unwrap().unwrap()
+        });
+
+        let mut client = private_client("ws://127.0.0.1:18097");
+        client.cache_instruments(&load_spot_instruments());
+        client.cache_inst_id_code(Ustr::from("BTC-USD"), 10_459);
+        client.connect().await.unwrap();
+        client.wait_until_active(5.0).await.unwrap();
+
+        client
+            .cancel_order(
+                TraderId::from("TRADER-001"),
+                StrategyId::from("STRATEGY-001"),
+                InstrumentId::from("BTC-USD.OKX"),
+                Some(ClientOrderId::from("Odstspotcancelorder001")),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let frame = parse_frame(peer.await.unwrap());
+        client.close().await.unwrap();
+
+        assert_eq!(
+            frame,
+            json!({
+                "id": "1",
+                "op": "cancel-order",
+                "args": [{
+                    "instIdCode": 10_459,
+                    "clOrdId": "Odstspotcancelorder001",
+                }],
+            })
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[madsim::test]
+async fn private_algo_submit_requires_http_before_connect() {
+    let client = private_client("ws://127.0.0.1:18098");
+    let error = client
+        .submit_algo_order(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("STRATEGY-001"),
+            InstrumentId::from("BTC-USD.OKX"),
+            OKXTradeMode::Cash,
+            ClientOrderId::from("Odstalgoorder00000001"),
+            OrderSide::Buy,
+            OrderType::StopMarket,
+            Quantity::from("0.25"),
+            Some(Price::from("64000.0")),
+            Some(TriggerType::LastPrice),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Client error: OKX algo placement requires HTTP; use OKXHttpClient::place_algo_order_with_domain_types"
+    );
+}
+
+#[madsim::test]
+async fn private_algo_cancel_sends_exact_wire_fields() {
+    madsim::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:18099").await.unwrap();
+
+        let peer = madsim::task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let _login = socket.next().await.unwrap().unwrap();
+            socket
+                .send(Message::text(
+                    r#"{"event":"login","code":"0","msg":"","connId":"dst-conn"}"#,
+                ))
+                .await
+                .unwrap();
+            socket.next().await.unwrap().unwrap()
+        });
+
+        let mut client = private_client("ws://127.0.0.1:18099");
+        client.cache_instruments(&load_spot_instruments());
+        client.cache_inst_id_code(Ustr::from("BTC-USD"), 10_459);
+        client.connect().await.unwrap();
+        client.wait_until_active(5.0).await.unwrap();
+
+        client
+            .cancel_algo_order(
+                TraderId::from("TRADER-001"),
+                StrategyId::from("STRATEGY-001"),
+                InstrumentId::from("BTC-USD.OKX"),
+                Some(ClientOrderId::from("Odstalgocancel0000001")),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let frame = parse_frame(peer.await.unwrap());
+        client.close().await.unwrap();
+
+        assert_eq!(
+            frame,
+            json!({
+                "id": "1",
+                "op": "cancel-algos",
+                "args": [{
+                    "instIdCode": 10_459,
+                    "algoClOrdId": "Odstalgocancel0000001",
+                }],
+            })
+        );
+    })
+    .await
+    .unwrap();
+}
+
 #[expect(clippy::type_complexity)]
 fn spot_limit_order(
     client_order_id: &str,
@@ -468,6 +668,7 @@ fn spot_limit_order(
     Option<Price>,
     Option<bool>,
     Option<bool>,
+    Option<bool>,
     Option<String>,
     Option<bool>,
     Option<bool>,
@@ -483,6 +684,7 @@ fn spot_limit_order(
         OrderType::Limit,
         Quantity::from("0.25"),
         Some(Price::from(px)),
+        None,
         None,
         None,
         None,

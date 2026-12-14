@@ -34,6 +34,7 @@ use nautilus_core::string::secret::REDACTED;
 use nautilus_core::{AtomicMap, string::secret::SecretString};
 use nautilus_live::{
     SocketControl,
+    book::snapshot::SnapshotGate,
     task::{TaskJoinOutcome, TaskSlot, finish_task},
 };
 use nautilus_model::{
@@ -42,6 +43,8 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
 };
 use nautilus_network::{
+    ConnectionUrl,
+    http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     ratelimiter::quota::Quota,
     websocket::{
@@ -49,6 +52,7 @@ use nautilus_network::{
         channel_message_handler,
     },
 };
+use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use crate::{
@@ -61,6 +65,7 @@ use crate::{
         enums::CoinbaseWsChannel,
     },
     websocket::{
+        error::CoinbaseWsError,
         handler::{FeedHandler, HandlerCommand, NautilusWsMessage},
         messages::{CoinbaseWsAction, CoinbaseWsSubscription},
     },
@@ -89,7 +94,7 @@ pub static COINBASE_WS_SUBSCRIPTION_KEYS: LazyLock<[Ustr; 1]> =
 /// Spawns a [`FeedHandler`] task that parses raw messages into Nautilus types.
 #[derive(Debug)]
 pub struct CoinbaseWebSocketClient {
-    url: String,
+    url: ConnectionUrl,
     connection_mode: Arc<ArcSwap<AtomicU8>>,
     signal: Arc<AtomicBool>,
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
@@ -140,7 +145,7 @@ impl CoinbaseWebSocketClient {
         let (placeholder_tx, _) = tokio::sync::mpsc::unbounded_channel();
 
         Self {
-            url: url.to_string(),
+            url: url.into(),
             connection_mode: Arc::new(ArcSwap::from_pointee(AtomicU8::new(
                 ConnectionMode::Closed.as_u8(),
             ))),
@@ -193,21 +198,13 @@ impl CoinbaseWebSocketClient {
         }
     }
 
-    /// Bulk-populates the instrument cache.
-    ///
-    /// Safe to call before or after [`Self::connect`]. When called before
-    /// connect, instruments are picked up by the initial `InitializeInstruments`
-    /// command the client sends to the handler; when called after, a fresh
-    /// `InitializeInstruments` command is sent to refresh the handler's cache.
+    /// Adds instruments to the cache shared with the WebSocket parser.
+    #[expect(
+        clippy::unused_async,
+        reason = "preserves the public WebSocket client API"
+    )]
     pub async fn initialize_instruments(&self, instruments: Vec<InstrumentAny>) {
-        for instrument in &instruments {
-            self.instruments.insert(instrument.id(), instrument.clone());
-        }
-
-        let cmd_tx = self.cmd_tx.read().await;
-        if let Err(e) = cmd_tx.send(HandlerCommand::InitializeInstruments(instruments)) {
-            log::debug!("Failed to send InitializeInstruments: {e}");
-        }
+        self.cache_instruments(&instruments);
     }
 
     // Coinbase closes clients that idle without a subscribe inside 5s, and
@@ -247,9 +244,11 @@ impl CoinbaseWebSocketClient {
         self.signal.store(false, Ordering::Relaxed);
 
         let (message_handler, raw_rx) = channel_message_handler();
+        let headers = create_standard_nautilus_headers();
+
         let cfg = WebSocketConfig {
-            url: self.url.clone(),
-            headers: vec![],
+            url: self.url.expose().to_owned(),
+            headers,
             // Coinbase uses TCP control-frame pings for transport keep-alive;
             // application-layer liveness comes from the heartbeats channel.
             heartbeat_interval_secs: Some(WS_HEARTBEAT_SECS),
@@ -262,11 +261,14 @@ impl CoinbaseWebSocketClient {
             reconnect_max_attempts: None,
             heartbeat_timeout_secs: None,
             idle_timeout_ms: None,
+            writer_capacity: None,
             backend: self.transport_backend,
             proxy_url: self
                 .proxy_url
                 .as_ref()
                 .map(|value| value.expose_secret().to_owned()),
+            max_message_size_bytes: None,
+            max_frame_size_bytes: None,
         };
 
         let keyed_quotas = vec![(
@@ -286,11 +288,10 @@ impl CoinbaseWebSocketClient {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<NautilusWsMessage>();
 
-        *self.cmd_tx.write().await = cmd_tx.clone();
         self.out_rx = Some(out_rx);
-        self.connection_mode.store(client.connection_mode_atomic());
+        let connection_mode = client.connection_mode_atomic();
         let reconnect_handle = client.reconnect_handle();
-        log::debug!("Coinbase WebSocket connected: {}", self.url);
+        log::debug!("Coinbase WebSocket connected: {}", self.url.origin());
 
         if let Err(e) = cmd_tx.send(HandlerCommand::SetClient(client)) {
             anyhow::bail!("Failed to send SetClient command: {e}");
@@ -300,49 +301,50 @@ impl CoinbaseWebSocketClient {
             control.register(move || reconnect_handle.request_reconnect());
         }
 
-        let instruments_vec: Vec<InstrumentAny> =
-            self.instruments.load().values().cloned().collect();
-
-        if !instruments_vec.is_empty()
-            && let Err(e) = cmd_tx.send(HandlerCommand::InitializeInstruments(instruments_vec))
         {
-            log::error!("Failed to send InitializeInstruments: {e}");
-        }
+            let mut command_sender = self.cmd_tx.write().await;
 
-        // Restore bar type registrations from previous session
-        for (key, bar_type) in &self.bar_types {
-            if let Err(e) = cmd_tx.send(HandlerCommand::AddBarType {
-                key: key.clone(),
-                bar_type: *bar_type,
-            }) {
-                log::error!("Failed to restore bar type {key}: {e}");
+            // Restore bar type registrations from previous session
+            for (key, bar_type) in &self.bar_types {
+                if let Err(e) = cmd_tx.send(HandlerCommand::AddBarType {
+                    key: key.clone(),
+                    bar_type: *bar_type,
+                }) {
+                    log::error!("Failed to restore bar type {key}: {e}");
+                }
             }
+
+            if let Some(account_id) = self.account_id
+                && let Err(e) = cmd_tx.send(HandlerCommand::SetAccountId(account_id))
+            {
+                log::error!("Failed to restore account_id: {e}");
+            }
+
+            self.prime_default_subscriptions();
+
+            // Replay retained subscriptions from previous session
+            resubscribe_all(
+                &self.subscriptions,
+                &self.credential,
+                &cmd_tx,
+                Some(&out_tx),
+            );
+
+            *command_sender = cmd_tx.clone();
+            drop(command_sender);
+            self.connection_mode.store(connection_mode);
         }
-
-        if let Some(account_id) = self.account_id
-            && let Err(e) = cmd_tx.send(HandlerCommand::SetAccountId(account_id))
-        {
-            log::error!("Failed to restore account_id: {e}");
-        }
-
-        self.prime_default_subscriptions();
-
-        // Replay retained subscriptions from previous session
-        resubscribe_all(
-            &self.subscriptions,
-            &self.credential,
-            &cmd_tx,
-            Some(&out_tx),
-        );
 
         let signal = Arc::clone(&self.signal);
         let subscriptions = self.subscriptions.clone();
         let credential = self.credential.clone();
         let cmd_tx_reconnect = cmd_tx.clone();
         let aliases_for_handler = Arc::clone(&self.subscription_aliases);
+        let instruments = Arc::clone(&self.instruments);
 
         if let Err(e) = self.task_handle.spawn(async move {
-            let mut handler = FeedHandler::new(signal, cmd_rx, raw_rx, aliases_for_handler);
+            let mut handler = FeedHandler::new(signal, cmd_rx, raw_rx, aliases_for_handler)
+                .with_instruments(instruments);
 
             loop {
                 match handler.next().await {
@@ -458,6 +460,98 @@ impl CoinbaseWebSocketClient {
                 payload: unsub.payload,
             })
             .map_err(|e| anyhow::anyhow!("Failed to send Unsubscribe command: {e}"))
+    }
+
+    /// Subscribes to the `level2` channel for one product and waits for the write.
+    ///
+    /// `gate` opens once the subscribe frame is written; the book snapshot follows on the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the payload cannot be built, the feed handler is unavailable, the
+    /// write fails, or `cancel` ends the write first.
+    pub(crate) async fn subscribe_book(
+        &self,
+        product_id: Ustr,
+        cancel: CancellationToken,
+        gate: SnapshotGate,
+    ) -> Result<(), CoinbaseWsError> {
+        let subscribe = self.book_payload(CoinbaseWsAction::Subscribe, product_id)?;
+        let channel = CoinbaseWsChannel::Level2;
+        self.subscriptions
+            .mark_subscribe(&format!("{}|{product_id}", channel.as_ref()));
+
+        self.send_book_subscription(vec![subscribe], cancel, gate)
+            .await
+    }
+
+    /// Replaces the `level2` subscription for one product with an unsubscribe and subscribe pair.
+    ///
+    /// Coinbase sends a fresh snapshot only for a new subscription, so a duplicate subscribe
+    /// cannot recover a book. The retained subscription state is left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a payload cannot be built, the feed handler is unavailable, a write
+    /// fails, or `cancel` ends the writes first.
+    pub(crate) async fn resubscribe_book(
+        &self,
+        product_id: Ustr,
+        cancel: CancellationToken,
+        gate: SnapshotGate,
+    ) -> Result<(), CoinbaseWsError> {
+        let unsubscribe = self.book_payload(CoinbaseWsAction::Unsubscribe, product_id)?;
+        let subscribe = self.book_payload(CoinbaseWsAction::Subscribe, product_id)?;
+
+        self.send_book_subscription(vec![unsubscribe, subscribe], cancel, gate)
+            .await
+    }
+
+    fn book_payload(
+        &self,
+        action: CoinbaseWsAction,
+        product_id: Ustr,
+    ) -> Result<SecretString, CoinbaseWsError> {
+        let jwt = self.credential.as_ref().and_then(|c| c.build_ws_jwt().ok());
+
+        protect_subscription(CoinbaseWsSubscription {
+            msg_type: action,
+            product_ids: vec![product_id],
+            channel: CoinbaseWsChannel::Level2,
+            jwt,
+        })
+        .map(|subscription| subscription.payload)
+        .map_err(|e| CoinbaseWsError::MessageSerialization(e.to_string()))
+    }
+
+    async fn send_book_subscription(
+        &self,
+        payloads: Vec<SecretString>,
+        cancel: CancellationToken,
+        gate: SnapshotGate,
+    ) -> Result<(), CoinbaseWsError> {
+        let (completion, receiver) = tokio::sync::oneshot::channel();
+        let cmd_tx = self.cmd_tx.read().await;
+
+        if cancel.is_cancelled() {
+            return Err(CoinbaseWsError::ChannelSend(
+                "book subscription cancelled".to_string(),
+            ));
+        }
+
+        cmd_tx
+            .send(HandlerCommand::BookSubscription {
+                payloads,
+                cancel,
+                gate,
+                completion,
+            })
+            .map_err(|e| CoinbaseWsError::ChannelSend(e.to_string()))?;
+
+        drop(cmd_tx);
+        receiver
+            .await
+            .map_err(|e| CoinbaseWsError::ChannelSend(e.to_string()))?
     }
 
     /// Returns the next parsed message from the feed handler.
@@ -585,16 +679,29 @@ impl CoinbaseWebSocketClient {
         &self.subscriptions
     }
 
-    /// Updates an instrument in the cache and notifies the handler.
+    pub(crate) fn cache_instrument(&self, instrument: InstrumentAny) {
+        self.instruments.insert(instrument.id(), instrument);
+    }
+
+    /// Updates an instrument in the cache shared with the WebSocket parser.
+    #[expect(
+        clippy::unused_async,
+        reason = "preserves the public WebSocket client API"
+    )]
     pub async fn update_instrument(&self, instrument: InstrumentAny) {
-        let id = instrument.id();
-        self.instruments.insert(id, instrument.clone());
+        self.cache_instrument(instrument);
+    }
 
-        let cmd_tx = self.cmd_tx.read().await;
-
-        if let Err(e) = cmd_tx.send(HandlerCommand::UpdateInstrument(Box::new(instrument))) {
-            log::debug!("Failed to send UpdateInstrument: {e}");
+    pub(crate) fn cache_instruments(&self, instruments: &[InstrumentAny]) {
+        if instruments.is_empty() {
+            return;
         }
+
+        self.instruments.rcu(|cache| {
+            for instrument in instruments {
+                cache.insert(instrument.id(), instrument.clone());
+            }
+        });
     }
 
     /// Takes the output message receiver, leaving `None` in its place.
@@ -694,6 +801,7 @@ fn resubscribe_all(
                             "JWT required for {channel} but build failed: {e}; topic {topic} not restored"
                         );
                         log::error!("{msg}");
+
                         if let Some(tx) = out_tx {
                             let _ = tx.send(NautilusWsMessage::Error(msg));
                         }
@@ -708,6 +816,7 @@ fn resubscribe_all(
                         "JWT required for {channel} but no credentials configured; topic {topic} not restored"
                     );
                     log::error!("{msg}");
+
                     if let Some(tx) = out_tx {
                         let _ = tx.send(NautilusWsMessage::Error(msg));
                     }
@@ -749,10 +858,130 @@ fn resubscribe_all(
 
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
     use nautilus_network::websocket::SubscriptionState;
+    use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[tokio::test]
+    async fn instrument_cache_updates_do_not_depend_on_the_command_sender() {
+        let ws = CoinbaseWebSocketClient::new("wss://test", TransportBackend::default(), None);
+        let retained = InstrumentAny::CryptoPerpetual(
+            nautilus_model::instruments::stubs::crypto_perpetual_ethusdt(),
+        );
+
+        let mut first = match retained.clone() {
+            InstrumentAny::CryptoPerpetual(instrument) => instrument,
+            _ => unreachable!(),
+        };
+
+        first.id = "BTCUSDT.COINBASE".into();
+        first.ts_event = 17.into();
+        let mut latest = first.clone();
+        latest.ts_event = 29.into();
+        let first = InstrumentAny::CryptoPerpetual(first);
+        let latest = InstrumentAny::CryptoPerpetual(latest);
+        let _sender = ws.cmd_tx.write().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            ws.initialize_instruments(vec![retained.clone(), first])
+                .await;
+            ws.update_instrument(latest.clone()).await;
+        })
+        .await
+        .unwrap();
+
+        let snapshot = ws.instruments.load();
+        assert_eq!(snapshot.len(), 2);
+
+        for expected in [&retained, &latest] {
+            assert!(snapshot[&expected.id()].same_definition(expected));
+            assert_eq!(snapshot[&expected.id()].ts_event(), expected.ts_event());
+        }
+
+        ws.initialize_instruments(Vec::new()).await;
+        assert!(Arc::ptr_eq(&snapshot, &ws.instruments.load()));
+    }
+
+    #[tokio::test]
+    async fn command_during_sender_publication_reaches_initialized_handler() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let payload: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                    let _ = received_tx.send(payload);
+                }
+            }
+        });
+
+        let url = format!("ws://{addr}");
+        let mut ws_client = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None);
+        let observer = ws_client.clone();
+        let expected = serde_json::json!({
+            "type": "subscribe",
+            "channel": "market_trades",
+            "product_ids": [
+                "BTC-USD"
+            ]
+        });
+
+        let command = HandlerCommand::Subscribe {
+            channel: CoinbaseWsChannel::MarketTrades,
+            product_ids: vec![Ustr::from("BTC-USD")],
+            payload: SecretString::from(expected.to_string()),
+        };
+
+        race_command_with_publication(
+            Arc::clone(&ws_client.cmd_tx),
+            ws_client.connect(),
+            move || command,
+            || observer.is_active(),
+        )
+        .await
+        .expect("connect failed");
+
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            let heartbeat = received_rx.recv().await.unwrap();
+            let command = received_rx.recv().await.unwrap();
+            (heartbeat, command)
+        })
+        .await;
+
+        ws_client.disconnect().await.expect("disconnect failed");
+        server.abort();
+
+        let (heartbeat, payload) = received.expect("startup command must reach server");
+        assert_eq!(
+            heartbeat,
+            serde_json::json!({
+                "type": "subscribe",
+                "channel": "heartbeats"
+            })
+        );
+        assert_eq!(payload, expected);
+    }
+
+    #[rstest]
+    #[case("wss://stream.example.com/feed", "wss://stream.example.com")]
+    #[case(
+        "wss://SYN-user:SYN-password@stream.example.com:9443/SYN-path?token=SYN-query#SYN-fragment",
+        "wss://stream.example.com:9443"
+    )]
+    fn test_debug_preserves_url_origin(#[case] url: &str, #[case] origin: &str) {
+        let client = CoinbaseWebSocketClient::new(url, TransportBackend::default(), None);
+        let debug = format!("{client:?}");
+        assert!(debug.contains(&format!("url: {origin:?}")));
+        assert!(!debug.contains("SYN-"));
+        assert_eq!(client.url.expose(), url);
+    }
 
     #[rstest]
     fn test_debug_redacts_proxy_url() {
@@ -954,6 +1183,7 @@ mod tests {
         let msg = out_rx
             .try_recv()
             .expect("Error event must be emitted when auth channel cannot resubscribe");
+
         match msg {
             NautilusWsMessage::Error(text) => {
                 assert!(
@@ -990,6 +1220,7 @@ mod tests {
         let msg = out_rx
             .try_recv()
             .expect("Error event must be emitted when JWT build fails for an auth channel");
+
         match msg {
             NautilusWsMessage::Error(text) => {
                 assert!(text.contains("user"), "error must mention channel: {text}");

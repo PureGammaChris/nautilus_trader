@@ -26,14 +26,15 @@ use jiff::{Timestamp, civil::Date, tz::Offset};
 use nautilus_core::{UnixNanos, datetime::unix_nanos_to_iso8601, string::formatting::Separable};
 use nautilus_model::{
     data::{
-        Bar, BarType, CatalogPathPrefix, Data, OptionGreeks, OrderBookDelta, OrderBookDeltas,
-        OrderBookDepth10, QuoteTick, TradeTick,
+        Bar, BarType, Data, OptionGreeks, OrderBookDelta, OrderBookDeltas, OrderBookDepth,
+        QuoteTick, TradeTick,
     },
     identifiers::InstrumentId,
 };
+use nautilus_persistence::common::paths::CatalogPathPrefix;
 use nautilus_serialization::arrow::{
     bars_to_arrow_record_batch_bytes, book_deltas_to_arrow_record_batch_bytes,
-    book_depth10_to_arrow_record_batch_bytes, option_greeks_to_arrow_record_batch_bytes,
+    book_depths_to_arrow_record_batch_bytes, option_greeks_to_arrow_record_batch_bytes,
     quotes_to_arrow_record_batch_bytes, trades_to_arrow_record_batch_bytes,
 };
 use parquet::{arrow::ArrowWriter, basic::Compression, file::properties::WriterProperties};
@@ -75,8 +76,8 @@ fn utc_timestamp(date: Date, hour: i8, minute: i8, second: i8, nanosecond: i32) 
 ///
 /// # Errors
 ///
-/// Returns an error if reading or parsing the config file fails,
-/// or if any downstream replay operation fails.
+/// Returns an error if reading or parsing the config file fails, replay selections contain
+/// duplicates, or any downstream replay operation fails.
 ///
 /// # Panics
 ///
@@ -90,6 +91,7 @@ pub async fn run_tardis_machine_replay_from_config(config_filepath: &Path) -> an
         .with_context(|| format!("Failed to read config file: {}", config_filepath.display()))?;
     let config: TardisReplayConfig = serde_json::from_str(&config_data)
         .context("failed to parse config JSON into TardisReplayConfig")?;
+    config.validate()?;
 
     let path = config
         .output_path
@@ -126,7 +128,10 @@ pub async fn run_tardis_machine_replay_from_config(config_filepath: &Path) -> an
 
     let http_client = TardisHttpClient::new(
         None,
-        None,
+        config
+            .tardis_http_url
+            .as_ref()
+            .map(|value| value.expose_secret()),
         None,
         normalize_symbols,
         config
@@ -168,7 +173,7 @@ pub async fn run_tardis_machine_replay_from_config(config_filepath: &Path) -> an
 
     // Initialize date collection maps
     let mut deltas_map: AHashMap<InstrumentId, Vec<OrderBookDelta>> = AHashMap::new();
-    let mut depths_map: AHashMap<InstrumentId, Vec<OrderBookDepth10>> = AHashMap::new();
+    let mut depths_map: AHashMap<InstrumentId, Vec<OrderBookDepth>> = AHashMap::new();
     let mut quotes_map: AHashMap<InstrumentId, Vec<QuoteTick>> = AHashMap::new();
     let mut trades_map: AHashMap<InstrumentId, Vec<TradeTick>> = AHashMap::new();
     let mut bars_map: AHashMap<BarType, Vec<Bar>> = AHashMap::new();
@@ -195,8 +200,8 @@ pub async fn run_tardis_machine_replay_from_config(config_filepath: &Path) -> an
                             compression,
                         );
                     }
-                    Data::BookDepth10(msg) => {
-                        handle_depth10_msg(
+                    Data::BookDepth(msg) => {
+                        handle_depth_msg(
                             *msg,
                             &mut depths_map,
                             &mut depths_cursors,
@@ -258,7 +263,7 @@ pub async fn run_tardis_machine_replay_from_config(config_filepath: &Path) -> an
                 }
             }
             Err(e) => {
-                log::error!("Stream error: {e:?}");
+                e.log_stream_error();
                 break;
             }
         }
@@ -333,34 +338,34 @@ fn handle_deltas_msg(
         .extend(&*deltas.deltas);
 }
 
-fn handle_depth10_msg(
-    depth10: OrderBookDepth10,
-    map: &mut AHashMap<InstrumentId, Vec<OrderBookDepth10>>,
+fn handle_depth_msg(
+    depth: OrderBookDepth,
+    map: &mut AHashMap<InstrumentId, Vec<OrderBookDepth>>,
     cursors: &mut AHashMap<InstrumentId, DateCursor>,
     path: &Path,
     compression: Compression,
 ) {
     let cursor = cursors
-        .entry(depth10.instrument_id)
-        .or_insert_with(|| DateCursor::new(depth10.ts_init));
+        .entry(depth.instrument_id)
+        .or_insert_with(|| DateCursor::new(depth.ts_init));
 
-    if depth10.ts_init > cursor.end_ns {
-        if let Some(depths_vec) = map.remove(&depth10.instrument_id) {
+    if depth.ts_init > cursor.end_ns {
+        if let Some(depths_vec) = map.remove(&depth.instrument_id) {
             batch_and_write_depths(
                 &depths_vec,
-                &depth10.instrument_id,
+                &depth.instrument_id,
                 cursor.date_utc,
                 path,
                 compression,
             );
         }
         // Update cursor
-        *cursor = DateCursor::new(depth10.ts_init);
+        *cursor = DateCursor::new(depth.ts_init);
     }
 
-    map.entry(depth10.instrument_id)
+    map.entry(depth.instrument_id)
         .or_insert_with(|| Vec::with_capacity(100_000))
-        .push(depth10);
+        .push(depth);
 }
 
 fn handle_quote_msg(
@@ -500,23 +505,23 @@ fn batch_and_write_deltas(
 }
 
 fn batch_and_write_depths(
-    depths: &[OrderBookDepth10],
+    depths: &[OrderBookDepth],
     instrument_id: &InstrumentId,
     date: Date,
     path: &Path,
     compression: Compression,
 ) {
-    match book_depth10_to_arrow_record_batch_bytes(depths) {
+    match book_depths_to_arrow_record_batch_bytes(depths) {
         Ok(batch) => write_batch(
             &batch,
-            OrderBookDepth10::path_prefix(),
+            OrderBookDepth::path_prefix(),
             instrument_id,
             date,
             path,
             compression,
         ),
         Err(e) => {
-            log::error!("Error converting OrderBookDepth10 to Arrow: {e:?}");
+            log::error!("Error converting OrderBookDepth to Arrow: {e:?}");
         }
     }
 }
@@ -615,7 +620,7 @@ fn batch_and_write_greeks(
 /// # Panics
 ///
 /// Panics if the date is before 1970-01-01, as pre-epoch dates cannot be
-/// reliably represented as UnixNanos without overflow issues.
+/// reliably represented as `UnixNanos` without overflow issues.
 fn assert_post_epoch(date: Date) {
     let epoch = Date::constant(1970, 1, 1);
     assert!(
@@ -723,7 +728,7 @@ mod tests {
     use std::sync::Arc;
 
     use nautilus_core::DurationNanos;
-    use nautilus_persistence::backend::catalog::ParquetDataCatalog;
+    use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     use rstest::rstest;
 
     use super::*;
@@ -875,13 +880,22 @@ mod tests {
             batch_and_write_greeks(greeks, id, cursor.date_utc, &data_path, compression);
         }
 
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
         let identifiers = Some(vec![instrument_id.to_string()]);
 
         let quotes_out = catalog
-            .quote_ticks(identifiers.clone(), None, None)
+            .quotes()
+            .maybe_identifiers(identifiers.clone())
+            .execute()
             .unwrap();
-        let greeks_out = catalog.option_greeks(identifiers, None, None).unwrap();
+        let greeks_out = catalog
+            .option_greeks()
+            .maybe_identifiers(identifiers)
+            .execute()
+            .unwrap();
 
         assert_eq!(greeks_out, vec![greeks_1, greeks_2]);
         assert_eq!(greeks_out[0].instrument_id, instrument_id);
@@ -944,9 +958,14 @@ mod tests {
         assert!(data_path.join(TradeTick::path_prefix()).exists());
         assert!(!data_path.join("trade_tick").exists());
 
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
         let trades_out = catalog
-            .trade_ticks(Some(vec![instrument_id.to_string()]), None, None)
+            .trades()
+            .identifiers(vec![instrument_id.to_string()])
+            .execute()
             .unwrap();
 
         assert_eq!(trades_out, vec![trade_1, trade_2]);
@@ -1011,8 +1030,11 @@ mod tests {
         assert!(data_path.join(Bar::path_prefix()).exists());
         assert!(!data_path.join("bar").exists());
 
-        let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
-        let bars_out = catalog.bars(None, None, None).unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(temp_dir.path())
+            .build()
+            .unwrap();
+        let bars_out = catalog.bars().execute().unwrap();
 
         assert_eq!(bars_out, vec![bar_1, bar_2]);
         assert_eq!(bars_out[0].bar_type, bar_type);

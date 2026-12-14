@@ -15,16 +15,20 @@
 
 //! Data transfer objects for deserializing OKX HTTP API payloads.
 
-use nautilus_core::serialization::deserialize_optional_decimal;
+use nautilus_core::serialization::{
+    deserialize_optional_decimal, deserialize_optional_decimal_from_str,
+    serialize_optional_decimal_as_str,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
 use ustr::Ustr;
 
 use crate::common::{
-    models::OKXRpiBookLevel,
+    models::{OKXChaseParams, OKXRpiBookLevel},
     parse::{
         deserialize_empty_string_as_none, deserialize_empty_ustr_as_none,
-        deserialize_optional_string_to_u64, deserialize_target_currency_as_none,
+        deserialize_optional_order_enum, deserialize_optional_string_to_u64,
+        deserialize_target_currency_as_none,
     },
 };
 
@@ -51,7 +55,7 @@ pub struct OKXTrade {
 }
 
 /// Represents a candlestick from the GET /api/v5/market/history-candles endpoint.
-/// The tuple contains [timestamp(ms), open, high, low, close, volume, turnover, `base_volume`, count].
+/// The tuple contains [timestamp(ms), open, high, low, close, volume, turnover, `base_volume`, confirm].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OKXCandlestick(
     /// Timestamp in milliseconds.
@@ -70,16 +74,17 @@ pub struct OKXCandlestick(
     pub String,
     /// Base volume.
     pub String,
-    /// Record count.
+    /// Confirmation flag: `1` for a completed candle, `0` for one still forming.
     pub String,
 );
 
 use crate::common::{
     enums::{
-        OKXAccountLevel, OKXAlgoOrderStatus, OKXAlgoOrderType, OKXApiKeyPermission, OKXExecType,
-        OKXFeeType, OKXInstrumentType, OKXMarginMode, OKXOrderCategory, OKXOrderStatus,
-        OKXOrderType, OKXPositionMode, OKXPositionSide, OKXSide, OKXSpreadState, OKXSpreadType,
-        OKXTargetCurrency, OKXTradeMode, OKXTriggerType, OKXVipLevel,
+        OKXAccountLevel, OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXAlgoOrderType,
+        OKXApiKeyPermission, OKXExecType, OKXFeeType, OKXInstrumentType, OKXMarginMode,
+        OKXOrderCategory, OKXOrderStatus, OKXOrderType, OKXPositionMode, OKXPositionSide, OKXSide,
+        OKXSpreadState, OKXSpreadType, OKXTargetCurrency, OKXTradeMode, OKXTriggerType,
+        OKXVipLevel,
     },
     parse::deserialize_string_to_u64,
 };
@@ -549,6 +554,112 @@ pub struct OKXAccountConfiguration {
     pub permissions: Vec<OKXApiKeyPermission>,
 }
 
+/// Represents a trading-account bill from the recent or archived bills endpoint.
+///
+/// Numeric values and identifiers retain the exact strings returned by OKX.
+/// Bill codes are not restricted to known values. Optional fields preserve empty strings
+/// separately from absent fields, including trade fields on transfer bills.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OKXAccountBill {
+    /// Bill ID.
+    pub bill_id: String,
+    /// Account balance currency.
+    pub ccy: String,
+    /// Balance update time, as a Unix timestamp in milliseconds.
+    pub ts: String,
+    /// Balance at the account level.
+    pub bal: String,
+    /// Signed change in account balance, in `ccy`.
+    pub bal_chg: String,
+    /// Bill type code, including unrecognized codes.
+    #[serde(rename = "type")]
+    pub bill_type: String,
+    /// Bill subtype code, including unrecognized codes.
+    pub sub_type: String,
+    /// Instrument type; empty for non-trading bills.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inst_type: Option<String>,
+    /// Instrument ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inst_id: Option<String>,
+    /// Margin mode: cross, isolated, cash, or empty for non-trading bills.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mgn_mode: Option<String>,
+    /// Balance at the position level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pos_bal: Option<String>,
+    /// Change in balance at the position level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pos_bal_chg: Option<String>,
+    /// Quantity, in contracts for derivatives or in `ccy` otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sz: Option<String>,
+    /// Price associated with the bill subtype.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub px: Option<String>,
+    /// Profit and loss; includes funding payments for funding-fee bills.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pnl: Option<String>,
+    /// Fee: negative for charges, positive for rebates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee: Option<String>,
+    /// Auto earn amount, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earn_amt: Option<String>,
+    /// Auto earn APR, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earn_apr: Option<String>,
+    /// Order ID; empty when there is no order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ord_id: Option<String>,
+    /// Client order ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cl_ord_id: Option<String>,
+    /// Last trade ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trade_id: Option<String>,
+    /// Liquidity role: T for taker, M for maker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exec_type: Option<String>,
+    /// Remitting account for transfers: 6 for funding, 18 for trading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Beneficiary account for transfers: 6 for funding, 18 for trading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Bill notes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    /// Interest amount.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interest: Option<String>,
+    /// Order tag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// Last fill time in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_time: Option<String>,
+    /// Index price at execution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_idx_px: Option<String>,
+    /// Mark price at execution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_mark_px: Option<String>,
+    /// Implied volatility at execution, for options.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_px_vol: Option<String>,
+    /// Option price at execution, in USD.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_px_usd: Option<String>,
+    /// Mark volatility at execution, for options.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_mark_vol: Option<String>,
+    /// Forward price at execution, for options.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_fwd_px: Option<String>,
+}
+
 /// Represents an account balance snapshot from `GET /api/v5/account/balance`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -790,6 +901,17 @@ pub struct OKXPosition {
     /// Black-Scholes vega in dollars, only applicable to OPTION.
     #[serde(default)]
     pub vega_bs: String,
+    /// Algo orders placed with `closeFraction` to close this position.
+    #[serde(default)]
+    pub close_order_algo: Vec<OKXCloseOrderAlgo>,
+}
+
+/// Represents an algo order that closes an OKX position through `closeFraction`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OKXCloseOrderAlgo {
+    /// Algo order ID.
+    pub algo_id: String,
 }
 
 /// Represents the response from `POST /api/v5/trade/order` (place order).
@@ -1179,7 +1301,7 @@ pub struct OKXOrderAlgo {
     /// Regular order IDs created after the algo order triggers.
     #[serde(default)]
     pub ord_id_list: Vec<String>,
-    /// Child algo order IDs created for split take-profit orders.
+    /// Spawned algo order IDs, including the chase algo ID after a chase trigger fires.
     #[serde(default)]
     pub sub_algo_id_list: Vec<String>,
     /// Instrument ID, e.g. `ETH-USDT-SWAP`.
@@ -1265,6 +1387,12 @@ pub struct OKXOrderAlgo {
     /// Activation price for trailing stop.
     #[serde(default)]
     pub active_px: String,
+    /// Execution type selected by the trigger.
+    #[serde(default, deserialize_with = "deserialize_optional_order_enum")]
+    pub advance_ord_type: Option<OKXAdvanceOrderType>,
+    /// Chase parameters for a trigger that spawns a chase order.
+    #[serde(default)]
+    pub adv_chase_params: Vec<OKXChaseParams>,
 }
 
 /// Represents a transaction detail (fill) from `GET /api/v5/trade/fills`.
@@ -1289,6 +1417,9 @@ pub struct OKXTransactionDetail {
     pub fill_sz: String,
     /// Trade side: buy or sell.
     pub side: OKXSide,
+    /// Position side for futures and swaps.
+    #[serde(default)]
+    pub pos_side: Option<OKXPositionSide>,
     /// Execution type.
     pub exec_type: OKXExecType,
     /// Fee currency.
@@ -1397,7 +1528,7 @@ pub struct OKXPlaceAlgoOrderRequest {
     /// Trigger price.
     #[serde(rename = "triggerPx", skip_serializing_if = "Option::is_none")]
     pub trigger_px: Option<String>,
-    /// Order price (for limit orders).
+    /// Order price when the trigger fires. Omit for a chase.
     #[serde(rename = "orderPx", skip_serializing_if = "Option::is_none")]
     pub order_px: Option<String>,
     /// Trigger type (last, mark, index).
@@ -1451,6 +1582,15 @@ pub struct OKXPlaceAlgoOrderRequest {
     /// activates immediately when placed.
     #[serde(rename = "activePx", skip_serializing_if = "Option::is_none")]
     pub active_px: Option<String>,
+    /// Margin currency for spot margin orders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ccy: Option<String>,
+    /// Execution type selected by the trigger. Chase is available for FUTURES and SWAP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advance_ord_type: Option<OKXAdvanceOrderType>,
+    /// Chase parameters required when the trigger selects chase execution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adv_chase_params: Vec<OKXChaseParams>,
 }
 
 /// Represents the response from `POST /api/v5/trade/order-algo` (place algo order).
@@ -1521,6 +1661,9 @@ pub struct OKXAmendAlgoOrderRequest {
     /// New trigger price (for `trigger` algo orders).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_trigger_px: Option<String>,
+    /// New trigger price type (last, mark, index) for `trigger` algo orders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_trigger_px_type: Option<String>,
     /// New take-profit trigger price (for attached/OCO TP legs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_tp_trigger_px: Option<String>,
@@ -1541,8 +1684,9 @@ pub struct OKXAmendAlgoOrderRequest {
     /// New stop-loss trigger price type (last, mark, index).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_sl_trigger_px_type: Option<String>,
-    /// New order price (for limit orders after trigger).
+    /// New order price (`-1` for market).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "newOrdPx")]
     pub new_order_px: Option<String>,
     /// New callback ratio for trailing stop (e.g., "0.01" for 1%).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1553,6 +1697,31 @@ pub struct OKXAmendAlgoOrderRequest {
     /// New activation price for trailing stop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_active_px: Option<String>,
+    /// Chase parameters to amend while the trigger is pending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adv_chase_params: Vec<OKXAmendChaseParams>,
+}
+
+/// Changes to the chase distances of a pending FUTURES or SWAP chase trigger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OKXAmendChaseParams {
+    /// Distance in the existing unit. The new value must preserve the zero or nonzero mode.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        serialize_with = "serialize_optional_decimal_as_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub new_chase_val: Option<Decimal>,
+    /// Positive distance in the existing maximum distance unit, if a maximum is configured.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_from_str",
+        serialize_with = "serialize_optional_decimal_as_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub new_max_chase_val: Option<Decimal>,
 }
 
 /// Represents the response from `POST /api/v5/trade/amend-algos` (amend algo order).
@@ -1584,6 +1753,29 @@ pub struct OKXServerTime {
     pub ts: u64,
 }
 
+/// Represents a fee group from `GET /api/v5/account/trade-fee`.
+///
+/// Rates retain OKX signs: positive values are rebates and negative values are commissions.
+/// Missing or empty rates are `None`, distinct from an explicit zero rate.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OKXFeeGroup {
+    /// Fee group ID, interpreted together with the parent response's instrument type.
+    pub group_id: String,
+    /// Maker fee rate.
+    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    pub maker: Option<Decimal>,
+    /// Taker fee rate.
+    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    pub taker: Option<Decimal>,
+    /// Maker fee rate for RPI orders.
+    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    pub rpi_maker: Option<Decimal>,
+    /// Legacy ELP maker fee rate, retained independently when both names are present.
+    #[serde(default, deserialize_with = "deserialize_optional_decimal")]
+    pub elp_maker: Option<Decimal>,
+}
+
 /// Represents a fee rate entry from `GET /api/v5/account/trade-fee`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1591,14 +1783,21 @@ pub struct OKXFeeRate {
     /// Fee level (VIP tier) - indicates the user's VIP tier (0-9).
     #[serde(deserialize_with = "crate::common::parse::deserialize_vip_level")]
     pub level: OKXVipLevel,
-    /// Taker fee rate for crypto-margined contracts.
+    /// Legacy taker fee rate for crypto-margined contracts; empty when absent.
+    #[serde(default)]
     pub taker: String,
-    /// Maker fee rate for crypto-margined contracts.
+    /// Legacy maker fee rate for crypto-margined contracts; empty when absent.
+    #[serde(default)]
     pub maker: String,
-    /// Taker fee rate for USDT-margined contracts.
+    /// Legacy taker fee rate for USDT-margined contracts; empty when absent.
+    #[serde(default)]
     pub taker_u: String,
-    /// Maker fee rate for USDT-margined contracts.
+    /// Legacy maker fee rate for USDT-margined contracts; empty when absent.
+    #[serde(default)]
     pub maker_u: String,
+    /// Fee groups returned for the requested scope, without selecting a rate.
+    #[serde(default)]
+    pub fee_group: Vec<OKXFeeGroup>,
     /// Maker fee rate for RPI orders.
     #[serde(
         default,
@@ -1615,7 +1814,7 @@ pub struct OKXFeeRate {
     /// Event contract settlement fee rate.
     #[serde(default)]
     pub settle: String,
-    /// Instrument type (SPOT, MARGIN, SWAP, FUTURES, OPTION).
+    /// Instrument type (SPOT, MARGIN, SWAP, FUTURES, OPTION, EVENTS).
     pub inst_type: OKXInstrumentType,
     /// Fee schedule category (being deprecated).
     #[serde(default)]
@@ -1672,6 +1871,109 @@ mod tests {
     use serde_json;
 
     use super::*;
+    use crate::common::enums::OKXChaseType;
+
+    #[rstest]
+    fn test_place_chase_trigger_serialization() {
+        let request = OKXPlaceAlgoOrderRequest {
+            inst_id: "BTC-USDT-SWAP".to_string(),
+            inst_id_code: None,
+            td_mode: OKXTradeMode::Cross,
+            side: OKXSide::Buy,
+            ord_type: OKXAlgoOrderType::Trigger,
+            sz: Some("0.01".to_string()),
+            algo_cl_ord_id: Some("ChaseTrigger001".to_string()),
+            trigger_px: Some("96000".to_string()),
+            order_px: None,
+            trigger_px_type: Some(OKXTriggerType::Mark),
+            sl_trigger_px: None,
+            sl_ord_px: None,
+            sl_trigger_px_type: None,
+            tp_trigger_px: None,
+            tp_ord_px: None,
+            tp_trigger_px_type: None,
+            tgt_ccy: None,
+            pos_side: None,
+            close_position: None,
+            tag: None,
+            reduce_only: None,
+            close_fraction: None,
+            callback_ratio: None,
+            callback_spread: None,
+            active_px: None,
+            ccy: None,
+            advance_ord_type: Some(OKXAdvanceOrderType::Chase),
+            adv_chase_params: vec![OKXChaseParams {
+                chase_type: Some(OKXChaseType::Ratio),
+                chase_val: Some(Decimal::new(2, 3)),
+                max_chase_type: Some(OKXChaseType::Distance),
+                max_chase_val: Some(Decimal::new(12550, 2)),
+            }],
+        };
+
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_data/http_place_algo_chase_request.json"
+        ))
+        .unwrap();
+
+        assert_eq!(serde_json::to_value(request).unwrap(), expected);
+    }
+
+    #[rstest]
+    fn test_amend_chase_trigger_serialization() {
+        let request = OKXAmendAlgoOrderRequest {
+            inst_id: "BTC-USD-261225".to_string(),
+            algo_id: "706620792746729473".to_string(),
+            algo_cl_ord_id: None,
+            new_sz: None,
+            new_trigger_px: None,
+            new_trigger_px_type: None,
+            new_tp_trigger_px: None,
+            new_tp_ord_px: None,
+            new_tp_trigger_px_type: None,
+            new_sl_trigger_px: None,
+            new_sl_ord_px: None,
+            new_sl_trigger_px_type: None,
+            new_order_px: None,
+            new_callback_ratio: None,
+            new_callback_spread: None,
+            new_active_px: None,
+            adv_chase_params: vec![OKXAmendChaseParams {
+                new_chase_val: Some(Decimal::new(4, 3)),
+                new_max_chase_val: Some(Decimal::new(16525, 2)),
+            }],
+        };
+
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_data/http_amend_algo_chase_request.json"
+        ))
+        .unwrap();
+
+        assert_eq!(serde_json::to_value(request).unwrap(), expected);
+    }
+
+    #[rstest]
+    fn test_chase_trigger_rest_response_preserves_spawned_algo_id() {
+        let response: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/ws_orders_algo_chase.json"))
+                .unwrap();
+        let order: OKXOrderAlgo = serde_json::from_value(response["data"][1].clone()).unwrap();
+
+        assert_eq!(order.algo_id, "706620792746729473");
+        assert_eq!(order.advance_ord_type, Some(OKXAdvanceOrderType::Chase));
+        assert_eq!(order.ord_id, "");
+        assert!(order.ord_id_list.is_empty());
+        assert_eq!(order.sub_algo_id_list, ["706620792746729999"]);
+        assert_eq!(
+            order.adv_chase_params,
+            [OKXChaseParams {
+                chase_type: Some(OKXChaseType::Ratio),
+                chase_val: Some(Decimal::new(4, 3)),
+                max_chase_type: Some(OKXChaseType::Distance),
+                max_chase_val: Some(Decimal::new(16525, 2)),
+            }],
+        );
+    }
 
     #[rstest]
     fn test_algo_order_deserializes_current_child_identifier_lists() {
@@ -1726,6 +2028,9 @@ mod tests {
             callback_ratio: None,
             callback_spread: None,
             active_px: None,
+            ccy: None,
+            advance_ord_type: None,
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1757,6 +2062,7 @@ mod tests {
             algo_cl_ord_id: None,
             new_sz: None,
             new_trigger_px: None,
+            new_trigger_px_type: None,
             new_tp_trigger_px: None,
             new_tp_ord_px: None,
             new_tp_trigger_px_type: None,
@@ -1767,6 +2073,7 @@ mod tests {
             new_callback_ratio: None,
             new_callback_spread: None,
             new_active_px: None,
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1787,6 +2094,7 @@ mod tests {
             algo_cl_ord_id: None,
             new_sz: None,
             new_trigger_px: None,
+            new_trigger_px_type: None,
             new_tp_trigger_px: Some("0.10495".to_string()),
             new_tp_ord_px: Some("-1".to_string()),
             new_tp_trigger_px_type: Some("last".to_string()),
@@ -1797,6 +2105,7 @@ mod tests {
             new_callback_ratio: None,
             new_callback_spread: None,
             new_active_px: None,
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1839,6 +2148,9 @@ mod tests {
             callback_ratio: None,
             callback_spread: None,
             active_px: None,
+            ccy: None,
+            advance_ord_type: None,
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1881,6 +2193,9 @@ mod tests {
             callback_ratio: None,
             callback_spread: None,
             active_px: None,
+            ccy: None,
+            advance_ord_type: None,
+            adv_chase_params: Vec::new(),
         };
 
         // OKX expects an array of requests
@@ -1945,6 +2260,7 @@ mod tests {
             algo_cl_ord_id: None,
             new_sz: None,
             new_trigger_px: Some("3500".to_string()),
+            new_trigger_px_type: None,
             new_tp_trigger_px: None,
             new_tp_ord_px: None,
             new_tp_trigger_px_type: None,
@@ -1955,6 +2271,7 @@ mod tests {
             new_callback_ratio: None,
             new_callback_spread: None,
             new_active_px: None,
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1962,7 +2279,7 @@ mod tests {
         assert!(json.contains("\"instId\":\"ETH-USDT-SWAP\""));
         assert!(json.contains("\"algoId\":\"123456\""));
         assert!(json.contains("\"newTriggerPx\":\"3500\""));
-        assert!(json.contains("\"newOrderPx\":\"3490\""));
+        assert!(json.contains("\"newOrdPx\":\"3490\""));
         assert!(!json.contains("newSz"));
         assert!(!json.contains("algoClOrdId"));
         assert!(!json.contains("newCallbackRatio"));
@@ -1976,6 +2293,7 @@ mod tests {
             algo_cl_ord_id: Some("client456".to_string()),
             new_sz: Some("0.1".to_string()),
             new_trigger_px: None,
+            new_trigger_px_type: None,
             new_tp_trigger_px: None,
             new_tp_ord_px: None,
             new_tp_trigger_px_type: None,
@@ -1986,6 +2304,7 @@ mod tests {
             new_callback_ratio: Some("0.02".to_string()),
             new_callback_spread: None,
             new_active_px: Some("50000".to_string()),
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1997,7 +2316,7 @@ mod tests {
         assert!(json.contains("\"newCallbackRatio\":\"0.02\""));
         assert!(json.contains("\"newActivePx\":\"50000\""));
         assert!(!json.contains("newTriggerPx"));
-        assert!(!json.contains("newOrderPx"));
+        assert!(!json.contains("newOrdPx"));
     }
 
     #[rstest]
@@ -2028,6 +2347,9 @@ mod tests {
             callback_ratio: Some("0.01".to_string()),
             callback_spread: None,
             active_px: None,
+            ccy: None,
+            advance_ord_type: None,
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -2066,6 +2388,9 @@ mod tests {
             callback_ratio: None,
             callback_spread: Some("50.5".to_string()),
             active_px: None,
+            ccy: None,
+            advance_ord_type: None,
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -2103,6 +2428,9 @@ mod tests {
             callback_ratio: Some("0.005".to_string()),
             callback_spread: None,
             active_px: Some("65000".to_string()),
+            ccy: None,
+            advance_ord_type: None,
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -2120,6 +2448,7 @@ mod tests {
             algo_cl_ord_id: None,
             new_sz: None,
             new_trigger_px: None,
+            new_trigger_px_type: None,
             new_tp_trigger_px: None,
             new_tp_ord_px: None,
             new_tp_trigger_px_type: None,
@@ -2130,6 +2459,7 @@ mod tests {
             new_callback_ratio: None,
             new_callback_spread: Some("25.0".to_string()),
             new_active_px: Some("4000".to_string()),
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -2149,6 +2479,7 @@ mod tests {
             algo_cl_ord_id: None,
             new_sz: Some("0.5".to_string()),
             new_trigger_px: None,
+            new_trigger_px_type: None,
             new_tp_trigger_px: None,
             new_tp_ord_px: None,
             new_tp_trigger_px_type: None,
@@ -2159,13 +2490,14 @@ mod tests {
             new_callback_ratio: None,
             new_callback_spread: None,
             new_active_px: None,
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
 
         assert!(json.contains("\"newSz\":\"0.5\""));
         assert!(!json.contains("newTriggerPx"));
-        assert!(!json.contains("newOrderPx"));
+        assert!(!json.contains("newOrdPx"));
         assert!(!json.contains("newCallbackRatio"));
         assert!(!json.contains("newCallbackSpread"));
         assert!(!json.contains("newActivePx"));
@@ -2179,6 +2511,7 @@ mod tests {
             algo_cl_ord_id: Some("client789".to_string()),
             new_sz: Some("1.0".to_string()),
             new_trigger_px: Some("60000".to_string()),
+            new_trigger_px_type: None,
             new_tp_trigger_px: None,
             new_tp_ord_px: None,
             new_tp_trigger_px_type: None,
@@ -2189,6 +2522,7 @@ mod tests {
             new_callback_ratio: Some("0.015".to_string()),
             new_callback_spread: Some("100".to_string()),
             new_active_px: Some("62000".to_string()),
+            adv_chase_params: Vec::new(),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -2198,7 +2532,7 @@ mod tests {
         assert!(json.contains("\"algoClOrdId\":\"client789\""));
         assert!(json.contains("\"newSz\":\"1.0\""));
         assert!(json.contains("\"newTriggerPx\":\"60000\""));
-        assert!(json.contains("\"newOrderPx\":\"59900\""));
+        assert!(json.contains("\"newOrdPx\":\"59900\""));
         assert!(json.contains("\"newCallbackRatio\":\"0.015\""));
         assert!(json.contains("\"newCallbackSpread\":\"100\""));
         assert!(json.contains("\"newActivePx\":\"62000\""));
@@ -2651,6 +2985,118 @@ mod tests {
 
         assert_eq!(fee_rate.settle, "-0.001");
         assert_eq!(fee_rate.inst_type, OKXInstrumentType::Events);
+    }
+
+    #[rstest]
+    #[case::missing(None, None)]
+    #[case::empty(Some(""), None)]
+    #[case::zero(Some("0"), Some(Decimal::ZERO))]
+    #[case::commission(Some("-0.001"), Some(Decimal::from_str_exact("-0.001").unwrap()))]
+    #[case::rebate(Some("0.0002"), Some(Decimal::from_str_exact("0.0002").unwrap()))]
+    fn test_fee_group_rates_preserve_unavailable_zero_and_signs(
+        #[case] value: Option<&str>,
+        #[case] expected: Option<Decimal>,
+    ) {
+        let mut payload = serde_json::json!({"groupId": "1"});
+
+        if let Some(value) = value {
+            for field in ["maker", "taker", "rpiMaker", "elpMaker"] {
+                payload[field] = serde_json::json!(value);
+            }
+        }
+
+        let group: OKXFeeGroup = serde_json::from_value(payload).unwrap();
+
+        assert_eq!(group.group_id, "1");
+        assert_eq!(group.maker, expected);
+        assert_eq!(group.taker, expected);
+        assert_eq!(group.rpi_maker, expected);
+        assert_eq!(group.elp_maker, expected);
+    }
+
+    #[rstest]
+    #[case::rpi_only(Some("-0.00015"), None)]
+    #[case::elp_only(None, Some("-0.00016"))]
+    #[case::both_equal(Some("-0.00015"), Some("-0.00015"))]
+    #[case::both_distinct(Some("-0.00015"), Some("-0.00016"))]
+    fn test_fee_group_preserves_rpi_and_elp_independently(
+        #[case] rpi: Option<&str>,
+        #[case] elp: Option<&str>,
+    ) {
+        let mut payload = serde_json::json!({"groupId": "1"});
+        if let Some(value) = rpi {
+            payload["rpiMaker"] = serde_json::json!(value);
+        }
+
+        if let Some(value) = elp {
+            payload["elpMaker"] = serde_json::json!(value);
+        }
+
+        let group: OKXFeeGroup = serde_json::from_value(payload).unwrap();
+
+        assert_eq!(
+            group.rpi_maker,
+            rpi.map(|value| Decimal::from_str_exact(value).unwrap())
+        );
+        assert_eq!(
+            group.elp_maker,
+            elp.map(|value| Decimal::from_str_exact(value).unwrap())
+        );
+    }
+
+    #[rstest]
+    fn test_fee_rate_preserves_legacy_scalars_alongside_groups() {
+        let fee_rate: OKXFeeRate = serde_json::from_value(serde_json::json!({
+            "level": "Lv1",
+            "maker": "-0.0008",
+            "taker": "-0.001",
+            "makerU": "",
+            "takerU": "0",
+            "feeGroup": [{"groupId": "1", "maker": "0.0002", "taker": "-0.0005"}],
+            "instType": "SPOT",
+            "ts": "1763979985847"
+        }))
+        .unwrap();
+
+        assert_eq!(fee_rate.maker, "-0.0008");
+        assert_eq!(fee_rate.taker, "-0.001");
+        assert_eq!(fee_rate.maker_u, "");
+        assert_eq!(fee_rate.taker_u, "0");
+        assert_eq!(fee_rate.fee_group.len(), 1);
+        assert_eq!(
+            fee_rate.fee_group[0].maker,
+            Some(Decimal::from_str_exact("0.0002").unwrap())
+        );
+        assert_eq!(
+            fee_rate.fee_group[0].taker,
+            Some(Decimal::from_str_exact("-0.0005").unwrap())
+        );
+    }
+
+    #[rstest]
+    fn test_fee_rate_missing_scalars_do_not_imply_zero() {
+        let fee_rate: OKXFeeRate = serde_json::from_value(serde_json::json!({
+            "level": "Lv1",
+            "instType": "SPOT",
+            "ts": "1763979985847"
+        }))
+        .unwrap();
+
+        assert!(fee_rate.maker.is_empty());
+        assert!(fee_rate.taker.is_empty());
+        assert!(fee_rate.maker_u.is_empty());
+        assert!(fee_rate.taker_u.is_empty());
+        assert!(fee_rate.fee_group.is_empty());
+    }
+
+    #[rstest]
+    fn test_fee_group_rejects_invalid_rates(
+        #[values("maker", "taker", "rpiMaker", "elpMaker")] field: &str,
+    ) {
+        let mut payload = serde_json::json!({"groupId": "1"});
+        payload[field] = serde_json::json!("invalid");
+
+        assert!(serde_json::from_value::<OKXFeeGroup>(payload).is_err());
     }
 
     #[rstest]

@@ -18,6 +18,7 @@
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
+use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_model::{enums::AccountType, identifiers::AccountId};
 use nautilus_network::websocket::TransportBackend;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,7 @@ use crate::common::{
 };
 
 /// Configuration for the Coinbase data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -43,15 +44,15 @@ pub struct CoinbaseDataClientConfig {
     pub api_key: Option<SecretString>,
     /// CDP API secret in PEM format (falls back to `COINBASE_API_SECRET` env var).
     pub api_secret: Option<SecretString>,
+    /// The Coinbase environment to connect to.
+    #[builder(default)]
+    pub environment: CoinbaseEnvironment,
     /// Override for the REST API base URL.
     pub base_url_rest: Option<String>,
     /// Override for the WebSocket market data URL.
     pub base_url_ws: Option<String>,
     /// Optional proxy URL for HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
-    /// The Coinbase environment to connect to.
-    #[builder(default)]
-    pub environment: CoinbaseEnvironment,
     /// HTTP timeout in seconds.
     #[builder(default = 10)]
     pub http_timeout_secs: u64,
@@ -67,6 +68,10 @@ pub struct CoinbaseDataClientConfig {
     /// from periodic `/products/{id}` fetches.
     #[builder(default = 15)]
     pub derivatives_poll_interval_secs: u64,
+    /// Maximum time to wait for an initial, post-reconnect, or recovery order book
+    /// snapshot in seconds. Set to 0 to disable snapshot deadlines.
+    #[builder(default = DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS)]
+    pub book_snapshot_timeout_secs: u64,
     /// WebSocket transport backend (defaults to `Tungstenite`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
@@ -74,13 +79,14 @@ pub struct CoinbaseDataClientConfig {
 
 #[cfg(feature = "python")]
 nautilus_core::impl_pyo3_config_getters!(CoinbaseDataClientConfig {
+    environment: CoinbaseEnvironment,
     base_url_rest: Option<String>,
     base_url_ws: Option<String>,
-    environment: CoinbaseEnvironment,
     http_timeout_secs: u64,
     ws_timeout_secs: u64,
     update_instruments_interval_mins: u64,
     derivatives_poll_interval_secs: u64,
+    book_snapshot_timeout_secs: u64,
     transport_backend: TransportBackend,
 });
 
@@ -129,7 +135,7 @@ impl CoinbaseDataClientConfig {
 }
 
 /// Configuration for the Coinbase execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -147,16 +153,16 @@ pub struct CoinbaseExecutionClientConfig {
     pub api_key: Option<SecretString>,
     /// CDP API secret in PEM format (falls back to `COINBASE_API_SECRET` env var).
     pub api_secret: Option<SecretString>,
-    /// Override for the REST API base URL.
+    /// Environment to connect to.
+    #[builder(default)]
+    pub environment: CoinbaseEnvironment,
+    /// Optional override for the REST API base URL.
     pub base_url_rest: Option<String>,
-    /// Override for the WebSocket user data URL.
+    /// Optional override for the WebSocket user data URL.
     pub base_url_ws: Option<String>,
     /// Optional proxy URL for HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
-    /// The Coinbase environment to connect to.
-    #[builder(default)]
-    pub environment: CoinbaseEnvironment,
-    /// HTTP timeout in seconds.
+    /// Timeout in seconds for HTTP requests.
     #[builder(default = 10)]
     pub http_timeout_secs: u64,
     /// Maximum number of retry attempts for HTTP requests.
@@ -165,7 +171,8 @@ pub struct CoinbaseExecutionClientConfig {
     /// Initial retry delay in milliseconds.
     #[builder(default = 100)]
     pub retry_delay_initial_ms: u64,
-    /// Maximum retry delay in milliseconds.
+    /// Maximum HTTP retry delay and recovery polling interval, in milliseconds.
+    /// Recovery polls use at least 1 ms and continue while connected.
     #[builder(default = 5000)]
     pub retry_delay_max_ms: u64,
     /// Selects the execution scope: `Cash` for spot, `Margin` for CFM
@@ -191,9 +198,9 @@ pub struct CoinbaseExecutionClientConfig {
 #[cfg(feature = "python")]
 nautilus_core::impl_pyo3_config_getters!(CoinbaseExecutionClientConfig {
     account_id: AccountId,
+    environment: CoinbaseEnvironment,
     base_url_rest: Option<String>,
     base_url_ws: Option<String>,
-    environment: CoinbaseEnvironment,
     http_timeout_secs: u64,
     max_retries: u32,
     retry_delay_initial_ms: u64,
@@ -293,6 +300,7 @@ mod tests {
         assert_eq!(config.http_timeout_secs, 10);
         assert_eq!(config.ws_timeout_secs, 30);
         assert_eq!(config.update_instruments_interval_mins, 60);
+        assert_eq!(config.book_snapshot_timeout_secs, 10);
         assert!(!config.has_credentials());
     }
 

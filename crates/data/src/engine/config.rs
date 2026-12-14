@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.data")
 )]
-#[derive(Clone, Debug, Deserialize, Serialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 pub struct DataEngineConfig {
     /// If time bar aggregators will build and emit bars with no new market updates.
@@ -54,6 +54,8 @@ pub struct DataEngineConfig {
     /// A dictionary mapping time bar aggregations to their origin time offsets.
     #[builder(default)]
     pub time_bars_origin_offset: HashMap<BarAggregation, Duration>,
+    /// The IANA time zone for day and longer bars, defaulting to UTC.
+    pub time_bars_time_zone: Option<String>,
     /// If data objects timestamp sequencing will be validated and handled.
     #[builder(default)]
     pub validate_data_sequence: bool,

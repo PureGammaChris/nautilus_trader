@@ -43,11 +43,11 @@ use crate::{
     enums::LogLevel,
     messages::{
         data::{
-            SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth10, SubscribeCustomData,
+            SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData,
             SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeInstruments,
             SubscribeMarkPrices, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth10, UnsubscribeCustomData,
+            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
             UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrument,
             UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus, UnsubscribeInstruments,
             UnsubscribeMarkPrices, UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
@@ -61,8 +61,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeCustomData {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -110,8 +110,8 @@ impl SubscribeCustomData {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeInstruments {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -153,8 +153,8 @@ impl SubscribeInstruments {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeInstrument {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -196,14 +196,14 @@ impl SubscribeInstrument {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeBookDeltas {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -245,9 +245,9 @@ impl SubscribeBookDeltas {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 
     #[getter]
@@ -269,9 +269,9 @@ impl SubscribeBookDeltas {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl SubscribeBookDepth10 {
+#[pymethods]
+impl SubscribeBookDepth {
     #[getter]
     #[pyo3(name = "client_id")]
     fn py_client_id(&self) -> Option<ClientId> {
@@ -312,9 +312,9 @@ impl SubscribeBookDepth10 {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 
     #[getter]
@@ -336,8 +336,8 @@ impl SubscribeBookDepth10 {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeQuotes {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -379,14 +379,14 @@ impl SubscribeQuotes {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeTrades {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -428,14 +428,14 @@ impl SubscribeTrades {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeMarkPrices {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -477,14 +477,14 @@ impl SubscribeMarkPrices {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeIndexPrices {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -526,14 +526,14 @@ impl SubscribeIndexPrices {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeFundingRates {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -575,14 +575,14 @@ impl SubscribeFundingRates {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeBars {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -624,14 +624,14 @@ impl SubscribeBars {
     }
 
     #[getter]
-    #[pyo3(name = "bar_type")]
-    fn py_bar_type(&self) -> BarType {
-        self.bar_type
+    #[pyo3(name = "bar_types")]
+    fn py_bar_types(&self) -> Vec<BarType> {
+        self.bar_types.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeInstrumentStatus {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -673,14 +673,14 @@ impl SubscribeInstrumentStatus {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeInstrumentClose {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -722,14 +722,14 @@ impl SubscribeInstrumentClose {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubscribeOptionGreeks {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -771,14 +771,14 @@ impl SubscribeOptionGreeks {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeCustomData {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -826,8 +826,8 @@ impl UnsubscribeCustomData {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeInstruments {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -869,8 +869,8 @@ impl UnsubscribeInstruments {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeInstrument {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -912,14 +912,14 @@ impl UnsubscribeInstrument {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeBookDeltas {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -961,15 +961,15 @@ impl UnsubscribeBookDeltas {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
-impl UnsubscribeBookDepth10 {
+#[pymethods]
+impl UnsubscribeBookDepth {
     #[getter]
     #[pyo3(name = "client_id")]
     fn py_client_id(&self) -> Option<ClientId> {
@@ -1010,14 +1010,14 @@ impl UnsubscribeBookDepth10 {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeQuotes {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1059,14 +1059,14 @@ impl UnsubscribeQuotes {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeTrades {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1108,14 +1108,14 @@ impl UnsubscribeTrades {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeMarkPrices {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1157,14 +1157,14 @@ impl UnsubscribeMarkPrices {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeIndexPrices {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1206,14 +1206,14 @@ impl UnsubscribeIndexPrices {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeFundingRates {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1255,14 +1255,14 @@ impl UnsubscribeFundingRates {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeBars {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1304,14 +1304,14 @@ impl UnsubscribeBars {
     }
 
     #[getter]
-    #[pyo3(name = "bar_type")]
-    fn py_bar_type(&self) -> BarType {
-        self.bar_type
+    #[pyo3(name = "bar_types")]
+    fn py_bar_types(&self) -> Vec<BarType> {
+        self.bar_types.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeInstrumentStatus {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1353,14 +1353,14 @@ impl UnsubscribeInstrumentStatus {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeInstrumentClose {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1402,14 +1402,14 @@ impl UnsubscribeInstrumentClose {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl UnsubscribeOptionGreeks {
     #[getter]
     #[pyo3(name = "client_id")]
@@ -1451,14 +1451,14 @@ impl UnsubscribeOptionGreeks {
     }
 
     #[getter]
-    #[pyo3(name = "instrument_id")]
-    fn py_instrument_id(&self) -> InstrumentId {
-        self.instrument_id
+    #[pyo3(name = "instrument_ids")]
+    fn py_instrument_ids(&self) -> Vec<InstrumentId> {
+        self.instrument_ids.clone()
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubmitOrder {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1549,8 +1549,8 @@ impl SubmitOrder {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SubmitOrderList {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1634,8 +1634,8 @@ impl SubmitOrderList {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl ModifyOrder {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1725,8 +1725,8 @@ impl ModifyOrder {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BatchModifyOrders {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1792,8 +1792,8 @@ impl BatchModifyOrders {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CancelOrder {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1865,8 +1865,8 @@ impl CancelOrder {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CancelAllOrders {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1932,8 +1932,8 @@ impl CancelAllOrders {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl BatchCancelOrders {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -1999,8 +1999,8 @@ impl BatchCancelOrders {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl QueryAccount {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2054,8 +2054,8 @@ impl QueryAccount {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl QueryOrder {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2127,8 +2127,8 @@ impl QueryOrder {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GenerateOrderStatusReport {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2182,8 +2182,8 @@ impl GenerateOrderStatusReport {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GenerateOrderStatusReports {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2249,8 +2249,8 @@ impl GenerateOrderStatusReports {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GenerateFillReports {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2316,8 +2316,8 @@ impl GenerateFillReports {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl GeneratePositionStatusReports {
     #[getter]
     #[pyo3(name = "command_id")]
@@ -2379,11 +2379,77 @@ impl GeneratePositionStatusReports {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_core::Params;
+    use nautilus_core::{Params, UnixNanos};
     use pyo3::{exceptions::PyAttributeError, types::PyList};
     use rstest::rstest;
 
     use super::*;
+
+    macro_rules! identifier_property_tests {
+        ($test_name:ident, $subscribe:ident, $unsubscribe:ident) => {
+            #[rstest]
+            #[case::subscribe(true)]
+            #[case::unsubscribe(false)]
+            fn $test_name(#[case] subscribe: bool) {
+                Python::initialize();
+                let first = InstrumentId::from("ESM4.GLBX");
+                let second = InstrumentId::from("NQM4.GLBX");
+
+                let command = $subscribe::new(
+                    [second, first],
+                    Some(ClientId::from("QUOTE-CLIENT")),
+                    Some(first.venue),
+                    UUID4::new(),
+                    UnixNanos::from(37),
+                    Some(UUID4::new()),
+                    None,
+                );
+                Python::attach(|py| {
+                    let object = if subscribe {
+                        Py::new(py, command).unwrap().into_any()
+                    } else {
+                        let command = $unsubscribe::new(
+                            command.instrument_ids,
+                            command.client_id,
+                            command.venue,
+                            command.command_id,
+                            command.ts_init,
+                            command.correlation_id,
+                            command.params,
+                        );
+                        Py::new(py, command).unwrap().into_any()
+                    };
+
+                    let object = object.bind(py);
+                    let ids = object.getattr("instrument_ids").unwrap();
+                    let before = ids.extract::<Vec<InstrumentId>>().unwrap();
+                    ids.call_method0("clear").unwrap();
+                    let after = object
+                        .getattr("instrument_ids")
+                        .unwrap()
+                        .extract::<Vec<InstrumentId>>()
+                        .unwrap();
+                    let old_field = object.getattr("instrument_id").unwrap_err();
+                    let assignment = object.setattr("instrument_ids", vec![first]).unwrap_err();
+                    assert_eq!(before, vec![second, first]);
+                    assert_eq!(after, vec![second, first]);
+                    assert!(old_field.is_instance_of::<PyAttributeError>(py));
+                    assert!(assignment.is_instance_of::<PyAttributeError>(py));
+                });
+            }
+        };
+    }
+
+    identifier_property_tests!(
+        test_quote_command_identifier_lists_are_isolated_and_read_only,
+        SubscribeQuotes,
+        UnsubscribeQuotes
+    );
+    identifier_property_tests!(
+        test_trade_command_identifier_lists_are_isolated_and_read_only,
+        SubscribeTrades,
+        UnsubscribeTrades
+    );
 
     #[rstest]
     #[case(Some(7), Some(19))]
@@ -2395,12 +2461,10 @@ mod tests {
         Python::initialize();
 
         let params = parameter.map(|value| {
-            let mut params = Params::default();
-            params.insert("limit".to_owned(), serde_json::Value::from(value));
-            params
+            Params::new([("limit".to_owned(), serde_json::Value::from(value))].into())
         });
 
-        let command = SubscribeBookDepth10::new(
+        let command = SubscribeBookDepth::new(
             InstrumentId::from("AUD/USD.SIM"),
             BookType::L2_MBP,
             Some(ClientId::from("CLIENT")),
@@ -2412,6 +2476,7 @@ mod tests {
             Some(UUID4::new()),
             params,
         );
+
         Python::attach(|py| {
             let bound = Py::new(py, command.clone()).unwrap().into_bound(py);
             let values = bound.getattr("params").unwrap();
@@ -2436,7 +2501,7 @@ mod tests {
                 assert!(values.is_none());
             }
 
-            assert_eq!(bound.get_type().name().unwrap(), "SubscribeBookDepth10");
+            assert_eq!(bound.get_type().name().unwrap(), "SubscribeBookDepth");
             assert_eq!(
                 bound
                     .get_type()
@@ -2448,11 +2513,11 @@ mod tests {
             );
             assert_eq!(
                 bound
-                    .getattr("instrument_id")
+                    .getattr("instrument_ids")
                     .unwrap()
-                    .extract::<InstrumentId>()
+                    .extract::<Vec<InstrumentId>>()
                     .unwrap(),
-                command.instrument_id
+                command.instrument_ids
             );
             assert_eq!(
                 bound
@@ -2531,6 +2596,7 @@ mod tests {
             None,
             Some(UUID4::new()),
         );
+
         let mut second = first.clone();
         second.client_order_id = ClientOrderId::from("ORDER-002");
         second.command_id = UUID4::new();
@@ -2549,6 +2615,7 @@ mod tests {
             None,
             Some(UUID4::new()),
         );
+
         Python::attach(|py| {
             let bound = Py::new(py, batch).unwrap().into_bound(py);
             let children = bound.getattr("modifies").unwrap();
@@ -2605,4 +2672,39 @@ mod tests {
             );
         });
     }
+    identifier_property_tests!(
+        instrument_identifiers_are_owned_and_read_only,
+        SubscribeInstrument,
+        UnsubscribeInstrument
+    );
+    identifier_property_tests!(
+        mark_prices_identifiers_are_owned_and_read_only,
+        SubscribeMarkPrices,
+        UnsubscribeMarkPrices
+    );
+    identifier_property_tests!(
+        index_prices_identifiers_are_owned_and_read_only,
+        SubscribeIndexPrices,
+        UnsubscribeIndexPrices
+    );
+    identifier_property_tests!(
+        funding_rates_identifiers_are_owned_and_read_only,
+        SubscribeFundingRates,
+        UnsubscribeFundingRates
+    );
+    identifier_property_tests!(
+        instrument_status_identifiers_are_owned_and_read_only,
+        SubscribeInstrumentStatus,
+        UnsubscribeInstrumentStatus
+    );
+    identifier_property_tests!(
+        instrument_close_identifiers_are_owned_and_read_only,
+        SubscribeInstrumentClose,
+        UnsubscribeInstrumentClose
+    );
+    identifier_property_tests!(
+        option_greeks_identifiers_are_owned_and_read_only,
+        SubscribeOptionGreeks,
+        UnsubscribeOptionGreeks
+    );
 }

@@ -21,6 +21,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
+from strategies.backtest_surface import BookChurn
 from strategies.backtest_surface import DoubleSpawnExecutionAlgorithm
 from strategies.backtest_surface import MarketDataAuditActor
 from strategies.backtest_surface import MarketDataAuditActorConfig
@@ -39,6 +40,7 @@ from nautilus_trader.backtest import SimulationModule
 from nautilus_trader.backtest import SimulationModuleContext
 from nautilus_trader.common import ImportableActorConfig
 from nautilus_trader.execution import BestPriceFillModel
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.execution import OneTickSlippageFillModel
 from nautilus_trader.execution import StaticLatencyModel
 from nautilus_trader.model import AccountType
@@ -53,20 +55,23 @@ from nautilus_trader.model import BookAction
 from nautilus_trader.model import BookOrder
 from nautilus_trader.model import BookType
 from nautilus_trader.model import Currency
+from nautilus_trader.model import Equity
 from nautilus_trader.model import ExecAlgorithmId
 from nautilus_trader.model import FundingRateUpdate
 from nautilus_trader.model import IndexPriceUpdate
 from nautilus_trader.model import InstrumentClose
 from nautilus_trader.model import InstrumentCloseType
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import LeveragedMarginModel
 from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import MarkPriceUpdate
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import OrderBook
 from nautilus_trader.model import OrderBookDelta
 from nautilus_trader.model import OrderBookDeltas
-from nautilus_trader.model import OrderBookDepth10
+from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
 from nautilus_trader.model import Price
@@ -75,11 +80,11 @@ from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import StandardMarginModel
 from nautilus_trader.model import StrategyId
+from nautilus_trader.model import Symbol
 from nautilus_trader.model import TradeId
 from nautilus_trader.model import TradeTick
 from nautilus_trader.model import Venue
 from nautilus_trader.risk import RiskEngineConfig
-from nautilus_trader.trading import BookImbalanceActorConfig
 from nautilus_trader.trading import CompositeMarketMakerConfig
 from nautilus_trader.trading import Controller
 from nautilus_trader.trading import EmaCrossConfig
@@ -88,6 +93,7 @@ from nautilus_trader.trading import GridMarketMakerConfig
 from nautilus_trader.trading import ImportableControllerConfig
 from nautilus_trader.trading import ImportableExecutionAlgorithmConfig
 from nautilus_trader.trading import ImportableStrategyConfig
+from nautilus_trader.trading import OrderBookImbalanceConfig
 from tests.providers import TestInstrumentProvider
 from tests.unit.common.actor import ActorLifecycleController
 from tests.unit.common.actor import ConfiguredIdProbeStrategy
@@ -138,6 +144,10 @@ def test_add_venue_runs_python_simulation_module_with_read_only_context() -> Non
         account_type=AccountType.MARGIN,
         starting_balances=[Money.from_str("1_000 USD")],
         base_currency=USD,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
         modules=[module],
     )
 
@@ -170,6 +180,10 @@ def test_python_simulation_module_exception_propagates_from_run() -> None:
         oms_type=OmsType.NETTING,
         account_type=AccountType.MARGIN,
         starting_balances=[Money.from_str("1_000 USD")],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
         modules=[FailingSimulationModule()],
     )
 
@@ -195,6 +209,10 @@ def test_add_venue_uses_margin_account_default_leverage() -> None:
         account_type=AccountType.MARGIN,
         starting_balances=[Money.from_str("1_000_000 USD")],
         base_currency=USD,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.run()
     account = engine.cache.account_for_venue(venue)
@@ -227,6 +245,10 @@ def test_add_venue_installs_margin_model(
         starting_balances=[Money(1_000_000.0, USD)],
         base_currency=USD,
         default_leverage=Decimal(10),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
         margin_model=margin_model,
     )
     engine.run()
@@ -256,6 +278,10 @@ def test_add_venue_applies_static_latency_model() -> None:
         account_type=AccountType.MARGIN,
         starting_balances=[Money(1_000_000.0, USD)],
         base_currency=USD,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
         latency_model=StaticLatencyModel(base_latency_nanos=1_000_000_000),
     )
     engine.add_instrument(instrument)
@@ -272,6 +298,49 @@ def test_add_venue_applies_static_latency_model() -> None:
     engine.run()
 
     assert engine.backtest_end == quotes[-1].ts_event + 1_000_000_000
+    engine.dispose()
+
+
+def _aapl_equity(lot_size: int, ts_init: int) -> Equity:
+    return Equity(
+        instrument_id=InstrumentId.from_str("AAPL.XNAS"),
+        raw_symbol=Symbol("AAPL"),
+        isin="US0378331005",
+        currency=USD,
+        price_precision=2,
+        price_increment=Price.from_str("0.01"),
+        lot_size=Quantity.from_int(lot_size),
+        ts_event=ts_init,
+        ts_init=ts_init,
+    )
+
+
+def test_add_instrument_twice_keeps_the_first_definition() -> None:
+    """
+    Test re-adding an identical instrument is a no-op and a changed one raises.
+    """
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    engine.add_venue(
+        venue=Venue("XNAS"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money(1_000_000.0, USD)],
+        base_currency=USD,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
+    )
+    instrument = _aapl_equity(lot_size=100, ts_init=0)
+    engine.add_instrument(instrument)
+
+    engine.add_instrument(_aapl_equity(lot_size=100, ts_init=1))
+    with pytest.raises(RuntimeError, match="already registered with a different definition"):
+        engine.add_instrument(_aapl_equity(lot_size=1, ts_init=0))
+
+    cached = engine.cache.instrument(instrument.id)
+    assert cached.lot_size == Quantity.from_int(100)
+    assert cached.ts_init == 0
     engine.dispose()
 
 
@@ -298,9 +367,28 @@ def test_add_venue_rejects_unsupported_models(
             account_type=AccountType.MARGIN,
             starting_balances=[Money(1_000_000.0, USD)],
             **{model_field: object()},
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal(0),
+            ),
         )
 
     engine.dispose()
+
+
+def test_add_venue_rejects_missing_fee_model() -> None:
+    """
+    Test add venue rejects missing fee model.
+    """
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    with pytest.raises(ValueError, match="explicit fee_model"):
+        engine.add_venue(
+            venue=Venue("SIM"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("USD"),
+            starting_balances=[Money(1_000_000.0, Currency.from_str("USD"))],
+        )
 
 
 def test_native_grid_market_maker_requotes_from_python_surface() -> None:
@@ -316,6 +404,10 @@ def test_native_grid_market_maker_requotes_from_python_surface() -> None:
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
         fill_model=BestPriceFillModel(prob_fill_on_limit=1.0, prob_slippage=0.0),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
         latency_model=StaticLatencyModel(base_latency_nanos=1_000),
     )
     engine.add_instrument(instrument)
@@ -356,6 +448,10 @@ def test_native_composite_market_maker_reacts_to_signal_instrument() -> None:
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
         fill_model=BestPriceFillModel(prob_fill_on_limit=1.0, prob_slippage=0.0),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(traded)
     engine.add_instrument(signal)
@@ -403,6 +499,10 @@ def test_native_ema_cross_trades_whipsaw_quote_data() -> None:
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
         fill_model=BestPriceFillModel(prob_fill_on_limit=1.0, prob_slippage=0.0),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_builtin_strategy(
@@ -426,9 +526,9 @@ def test_native_ema_cross_trades_whipsaw_quote_data() -> None:
     engine.dispose()
 
 
-def test_builtin_book_imbalance_actor_consumes_l2_book_deltas(capfd: object) -> None:
+def test_builtin_orderbook_imbalance_dry_run_consumes_l2_book_deltas(capfd: object) -> None:
     """
-    Test builtin book imbalance actor consumes l2 book deltas.
+    Test the native dry-run strategy consumes L2 book deltas without orders.
     """
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
     instrument = TestInstrumentProvider.ethusdt_binance()
@@ -439,11 +539,20 @@ def test_builtin_book_imbalance_actor_consumes_l2_book_deltas(capfd: object) -> 
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
         book_type=BookType.L2_MBP,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
-    engine.add_builtin_actor(
-        "BookImbalanceActor",
-        BookImbalanceActorConfig(instrument_ids=[instrument.id], log_interval=1),
+    engine.add_builtin_strategy(
+        "OrderBookImbalance",
+        OrderBookImbalanceConfig(
+            instrument_id=instrument.id,
+            max_trade_size=Quantity.from_str("1.00000"),
+            dry_run=True,
+            log_interval=1,
+        ),
     )
 
     engine.add_data(_book_deltas(instrument))
@@ -451,10 +560,7 @@ def test_builtin_book_imbalance_actor_consumes_l2_book_deltas(capfd: object) -> 
     result = engine.get_result()
     captured = capfd.readouterr()
 
-    assert (
-        "ETHUSDT.BINANCE  updates: 5  bid_vol: 50.00  ask_vol: 50.00  imbalance: 0.0000"
-        in captured.out
-    )
+    assert "[ETHUSDT.BINANCE] summary: updates=5 signals=0 dry_run=true" in captured.out
     assert result.iterations == 5
     assert result.total_orders == 0
     assert result.total_positions == 0
@@ -464,9 +570,9 @@ def test_builtin_book_imbalance_actor_consumes_l2_book_deltas(capfd: object) -> 
     engine.dispose()
 
 
-def test_importable_actor_receives_quotes_and_depth_snapshot_books() -> None:
+def test_importable_actor_receives_quotes_and_interval_books() -> None:
     """
-    Test importable actor receives quotes and depth snapshot books.
+    Test importable actor receives quotes and interval books.
     """
     MarketDataAuditActor.reset_observations()
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
@@ -478,6 +584,10 @@ def test_importable_actor_receives_quotes_and_depth_snapshot_books() -> None:
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
         book_type=BookType.L2_MBP,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_actor_from_config(
@@ -493,7 +603,7 @@ def test_importable_actor_receives_quotes_and_depth_snapshot_books() -> None:
 
     data = []
     data.extend(_crypto_quotes(instrument, count=4, mid_start=Decimal("2000.00")))
-    data.extend(_book_depths(instrument, count=4))
+    data.extend(_book_snapshot_deltas(instrument, count=4))
     engine.add_data(data)
     engine.run()
     result = engine.get_result()
@@ -514,6 +624,7 @@ def test_importable_controller_creates_strategy_on_start() -> None:
     """
     StrategyCreatingController.reset()
     ControllerCreatedStrategy.reset()
+
     engine = BacktestEngine(
         BacktestEngineConfig(
             bypass_logging=True,
@@ -540,6 +651,7 @@ def test_importable_controller_creates_strategy_with_string_id() -> None:
     """
     CustomFieldStrategyCreatingController.reset()
     ConfiguredIdProbeStrategy.reset()
+
     engine = BacktestEngine(
         BacktestEngineConfig(
             bypass_logging=True,
@@ -593,6 +705,7 @@ def test_importable_controller_preserves_strategy_start_flag_on_start() -> None:
     """
     NonStartingStrategyCreatingController.reset()
     ControllerCreatedStrategy.reset()
+
     engine = BacktestEngine(
         BacktestEngineConfig(
             bypass_logging=True,
@@ -622,6 +735,7 @@ def test_importable_controller_drives_actor_lifecycle_through_id_aliases() -> No
     """
     ActorLifecycleController.reset()
     ControllerCreatedActor.reset()
+
     engine = BacktestEngine(
         BacktestEngineConfig(
             bypass_logging=True,
@@ -656,6 +770,7 @@ def test_importable_controller_drives_strategy_lifecycle() -> None:
     """
     StrategyLifecycleController.reset()
     ControllerCreatedStrategy.reset()
+
     engine = BacktestEngine(
         BacktestEngineConfig(
             bypass_logging=True,
@@ -756,6 +871,10 @@ def test_importable_strategy_routes_synthetic_bars_through_native_twap() -> None
             Money(10.0, Currency.from_str("BTC")),
             Money(10_000_000.0, USDT),
         ],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_native_exec_algorithm(
@@ -789,6 +908,7 @@ def test_importable_strategy_routes_synthetic_bars_through_native_twap() -> None
         Decimal("50200.00"),
         Decimal("50300.00"),
     ]
+
     engine.add_data(_btc_bars(instrument, bar_type, closes))
     engine.run()
     result = engine.get_result()
@@ -835,6 +955,10 @@ def test_importable_strategy_routes_orders_through_importable_exec_algorithm() -
         account_type=AccountType.MARGIN,
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_exec_algorithm_from_config(
@@ -891,6 +1015,10 @@ def test_importable_strategy_routes_orders_through_importable_execution_algorith
         account_type=AccountType.MARGIN,
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_exec_algorithm_from_config(
@@ -952,6 +1080,10 @@ def test_execution_algorithm_spawn_reuses_cached_primary_order_state() -> None:
         account_type=AccountType.MARGIN,
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_exec_algorithm_from_config(
@@ -999,6 +1131,10 @@ def test_execution_algorithm_spawn_rejects_quantity_above_primary_leaves_qty() -
         account_type=AccountType.MARGIN,
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_exec_algorithm_from_config(
@@ -1045,6 +1181,10 @@ def test_run_window_uses_inclusive_bounds_after_clear_data() -> None:
         account_type=AccountType.MARGIN,
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     quotes = _crypto_quotes(instrument, count=10, mid_start=Decimal("2000.00"))
@@ -1073,11 +1213,13 @@ def test_importable_strategy_processes_bars_trades_and_reference_data() -> None:
     Test importable strategy processes bars trades and reference data.
     """
     instrument = TestInstrumentProvider.audusd_sim()
+
     bar_type = BarType(
         instrument.id,
         BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST),
         AggregationSource.EXTERNAL,
     )
+
     engine = _signal_harvest_engine(instrument, bar_type)
 
     engine.add_data(_reference_data(instrument))
@@ -1098,11 +1240,13 @@ def test_importable_strategy_reruns_after_reset_and_report_generation() -> None:
     Test importable strategy reruns after reset and report generation.
     """
     instrument = TestInstrumentProvider.audusd_sim()
+
     bar_type = BarType(
         instrument.id,
         BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST),
         AggregationSource.EXTERNAL,
     )
+
     engine = _signal_harvest_engine(instrument, bar_type)
     engine.add_data(_reference_data(instrument))
     engine.add_data(_audusd_trades(instrument, count=6))
@@ -1137,10 +1281,19 @@ def test_importable_strategy_reruns_after_reset_and_report_generation() -> None:
     engine.dispose()
 
 
-def test_importable_strategy_runs_from_l2_book_deltas() -> None:
+def test_importable_strategy_runs_from_l2_book_deltas(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    Test importable strategy runs from l2 book deltas.
+    Test importable strategy consumes L2 deltas and interval books.
     """
+    book_sequences = []
+    on_book = BookChurn.on_book
+
+    def record_book(strategy: BookChurn, book: OrderBook) -> None:
+        on_book(strategy, book)
+        book_sequences.append(book.sequence)
+
+    monkeypatch.setattr(BookChurn, "on_book", record_book)
+
     engine = BacktestEngine(
         BacktestEngineConfig(
             bypass_logging=True,
@@ -1148,6 +1301,7 @@ def test_importable_strategy_runs_from_l2_book_deltas() -> None:
             risk_engine=RiskEngineConfig(bypass=True),
         ),
     )
+
     instrument = TestInstrumentProvider.ethusdt_binance()
     engine.add_venue(
         venue=Venue("BINANCE"),
@@ -1157,6 +1311,10 @@ def test_importable_strategy_runs_from_l2_book_deltas() -> None:
         base_currency=USDT,
         book_type=BookType.L2_MBP,
         fill_model=BestPriceFillModel(prob_fill_on_limit=1.0, prob_slippage=0.0),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_strategy_from_config(
@@ -1175,6 +1333,7 @@ def test_importable_strategy_runs_from_l2_book_deltas() -> None:
     result = engine.get_result()
 
     assert result.iterations == 5
+    assert book_sequences == [6, 8, 10]
     assert result.total_orders >= 3
     assert result.total_positions >= 1
     assert result.summary["orders.open"] == "0"
@@ -1194,6 +1353,10 @@ def test_streaming_run_keeps_strategy_state_across_batches() -> None:
         starting_balances=[Money(1_000_000.0, USD)],
         base_currency=USD,
         fill_model=BestPriceFillModel(prob_fill_on_limit=1.0, prob_slippage=0.0),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_strategy_from_config(
@@ -1263,6 +1426,10 @@ def test_add_actor_with_constructed_instance_consumes_quotes() -> None:
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
         book_type=BookType.L2_MBP,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
 
@@ -1272,7 +1439,7 @@ def test_add_actor_with_constructed_instance_consumes_quotes() -> None:
 
     data = []
     data.extend(_crypto_quotes(instrument, count=4, mid_start=Decimal("2000.00")))
-    data.extend(_book_depths(instrument, count=4))
+    data.extend(_book_snapshot_deltas(instrument, count=4))
     engine.add_data(data)
     engine.run()
     result = engine.get_result()
@@ -1281,6 +1448,60 @@ def test_add_actor_with_constructed_instance_consumes_quotes() -> None:
     assert result.total_orders == 0
     assert MarketDataAuditActor.quote_count == 4
     assert MarketDataAuditActor.book_count >= 1
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("taker_rate", "ask_size", "rejected_total"),
+    [
+        (Decimal(0), 250, r"-21\.50"),
+        (Decimal("0.0001"), 2500, r"-24\.00"),
+    ],
+    ids=["slippage", "commission"],
+)
+def test_run_raises_when_fill_cost_exceeds_cash_balance(
+    taker_rate: Decimal,
+    ask_size: int,
+    rejected_total: str,
+) -> None:
+    """
+    Test a fill the cash account cannot pay for fails the run.
+    """
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    instrument = TestInstrumentProvider.aapl_equity()
+    engine.add_venue(
+        venue=Venue("XNAS"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money(250_001.0, USD)],
+        fee_model=MakerTakerFeeModel(maker_rate=taker_rate, taker_rate=taker_rate),
+    )
+    engine.add_instrument(instrument)
+    engine.add_strategy(
+        StreamingWhipsaw(
+            StreamingWhipsawConfig(instrument_id=str(instrument.id), trade_size="2500"),
+        ),
+    )
+    engine.add_data(
+        [
+            QuoteTick(
+                instrument_id=instrument.id,
+                bid_price=Price.from_str("99.99"),
+                ask_price=Price.from_str("100.00"),
+                bid_size=Quantity.from_int(ask_size),
+                ask_size=Quantity.from_int(ask_size),
+                ts_event=0,
+                ts_init=0,
+            ),
+        ],
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match=rf"balance would become negative: {rejected_total} USD",
+    ):
+        engine.run()
+
     engine.dispose()
 
 
@@ -1297,6 +1518,10 @@ def test_add_strategy_with_constructed_instance_submits_orders() -> None:
         starting_balances=[Money(1_000_000.0, USD)],
         base_currency=USD,
         fill_model=BestPriceFillModel(prob_fill_on_limit=1.0, prob_slippage=0.0),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
 
@@ -1328,6 +1553,10 @@ def test_add_exec_algorithm_and_strategy_instances_route_orders() -> None:
         account_type=AccountType.MARGIN,
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
 
@@ -1338,6 +1567,7 @@ def test_add_exec_algorithm_and_strategy_instances_route_orders() -> None:
             log_commands=False,
         ),
     )
+
     engine.add_exec_algorithm(algo)
 
     probe = RoutedOrderProbe(
@@ -1347,6 +1577,7 @@ def test_add_exec_algorithm_and_strategy_instances_route_orders() -> None:
             exec_algorithm_id=str(algo_id),
         ),
     )
+
     engine.add_strategy(probe)
 
     engine.add_data(_crypto_quotes(instrument, count=3, mid_start=Decimal("2000.00")))
@@ -1375,6 +1606,10 @@ def test_add_actors_registers_multiple_constructed_instances() -> None:
         starting_balances=[Money(1_000_000.0, USDT)],
         base_currency=USDT,
         book_type=BookType.L2_MBP,
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
 
@@ -1399,7 +1634,7 @@ def test_add_actors_registers_multiple_constructed_instances() -> None:
 
     data = []
     data.extend(_crypto_quotes(instrument, count=4, mid_start=Decimal("2000.00")))
-    data.extend(_book_depths(instrument, count=4))
+    data.extend(_book_snapshot_deltas(instrument, count=4))
     engine.add_data(data)
     engine.run()
     result = engine.get_result()
@@ -1419,6 +1654,10 @@ def _signal_harvest_engine(instrument: object, bar_type: BarType) -> BacktestEng
         starting_balances=[Money(1_000_000.0, USD)],
         base_currency=USD,
         fill_model=OneTickSlippageFillModel(prob_fill_on_limit=1.0, prob_slippage=1.0),
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
     )
     engine.add_instrument(instrument)
     engine.add_strategy_from_config(
@@ -1527,7 +1766,6 @@ def _audusd_bars(instrument: object, bar_type: BarType, count: int) -> list[Bar]
 def _btc_bars(instrument: object, bar_type: BarType, closes: list[Decimal]) -> list[Bar]:
     base_ns = 1_600_000_020_000_000_000
     bars = []
-
     for i, close in enumerate(closes):
         bars.append(
             Bar(
@@ -1567,6 +1805,7 @@ def _audusd_trades(instrument: object, count: int) -> list[TradeTick]:
 def _reference_data(instrument: object) -> list:
     base_ns = 1_600_000_000_000_000_000
     price = Price.from_str("0.70000")
+
     return [
         InstrumentStatus(instrument.id, MarketStatusAction.TRADING, base_ns, base_ns),
         MarkPriceUpdate(instrument.id, price, base_ns + 1, base_ns + 1),
@@ -1628,7 +1867,7 @@ def _book_deltas(instrument: object) -> list[OrderBookDeltas]:
     return batches
 
 
-def _book_depths(instrument: object, count: int) -> list[OrderBookDepth10]:
+def _book_depths(instrument: object, count: int) -> list[OrderBookDepth]:
     base_ns = 1_600_000_150_000_000_000
     depths = []
 
@@ -1660,7 +1899,7 @@ def _book_depths(instrument: object, count: int) -> list[OrderBookDepth10]:
 
         ts = base_ns + (i * 1_000_000_000)
         depths.append(
-            OrderBookDepth10(
+            OrderBookDepth(
                 instrument_id=instrument.id,
                 bids=bids,
                 asks=asks,
@@ -1673,3 +1912,13 @@ def _book_depths(instrument: object, count: int) -> list[OrderBookDepth10]:
             ),
         )
     return depths
+
+
+def _book_snapshot_deltas(instrument: object, count: int) -> list[OrderBookDeltas]:
+    book = OrderBook(instrument.id, BookType.L2_MBP)
+    batches = []
+
+    for depth in _book_depths(instrument, count):
+        book.apply_depth(depth)
+        batches.append(book.to_deltas(depth.ts_event, depth.ts_init))
+    return batches

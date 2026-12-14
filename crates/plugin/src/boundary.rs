@@ -91,7 +91,7 @@ impl<'a> BorrowedStr<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error when the bytes are not valid UTF-8.
+    /// Returns an error if the bytes are not valid UTF-8.
     ///
     /// # Safety
     ///
@@ -249,10 +249,8 @@ impl OwnedBytes {
     /// side sees its own copy linked against its own allocator.
     #[must_use]
     pub fn from_vec(v: Vec<u8>) -> Self {
-        let mut v = core::mem::ManuallyDrop::new(v);
-        let ptr = v.as_mut_ptr();
-        let len = v.len();
-        let cap = v.capacity();
+        let (ptr, len, cap) = v.into_raw_parts();
+
         Self {
             ptr,
             len,
@@ -302,7 +300,8 @@ pub unsafe extern "C" fn drop_owned_bytes(ptr: *mut u8, len: usize, cap: usize) 
     if ptr.is_null() {
         return;
     }
-    // SAFETY: pointer originates from `Vec::into_raw_parts`-style leak.
+
+    // SAFETY: pointer originates from `Vec::into_raw_parts` in `from_vec`.
     unsafe {
         let _ = Vec::from_raw_parts(ptr, len, cap);
     }
@@ -376,7 +375,8 @@ impl<T> PluginResult<T> {
     ///
     /// # Errors
     ///
-    /// Returns the contained [`PluginError`] when the boundary result is `Err`.
+    /// Returns an error if the boundary result is `Err`. The error is taken from the boundary
+    /// result.
     pub fn into_result(self) -> Result<T, PluginError> {
         match self {
             Self::Ok(t) => Ok(t),
@@ -415,7 +415,7 @@ mod tests {
 
     #[rstest]
     fn borrowed_str_try_as_str_rejects_invalid_utf8() {
-        static INVALID_UTF8: [u8; 1] = [0xFF];
+        static INVALID_UTF8: [u8; 1] = [0xff];
         let mut b = BorrowedStr::empty();
         b.ptr = INVALID_UTF8.as_ptr();
         b.len = INVALID_UTF8.len();
@@ -428,7 +428,7 @@ mod tests {
 
     #[rstest]
     fn borrowed_str_to_string_lossy_replaces_invalid_utf8() {
-        static INVALID_UTF8: [u8; 1] = [0xFF];
+        static INVALID_UTF8: [u8; 1] = [0xff];
         let mut b = BorrowedStr::empty();
         b.ptr = INVALID_UTF8.as_ptr();
         b.len = INVALID_UTF8.len();
@@ -445,7 +445,7 @@ mod tests {
         let s = Slice::from_slice(&data);
         // SAFETY: storage lives for the duration of this test.
         let back = unsafe { s.as_slice() };
-        assert_eq!(back, &[1u32, 2, 3]);
+        assert_eq!(back, &[1_u32, 2, 3]);
     }
 
     #[rstest]
@@ -480,10 +480,8 @@ mod tests {
         }
 
         COUNTER.store(0, Ordering::SeqCst);
-        let mut v = core::mem::ManuallyDrop::new(vec![1u8, 2, 3, 4]);
-        let ptr = v.as_mut_ptr();
-        let len = v.len();
-        let cap = v.capacity();
+        let (ptr, len, cap) = vec![1_u8, 2, 3, 4].into_raw_parts();
+
         let owned = OwnedBytes {
             ptr,
             len,
@@ -588,10 +586,8 @@ mod tests {
 
     #[rstest]
     fn drop_owned_bytes_frees_vec_leaked_with_from_vec_layout() {
-        let mut v = core::mem::ManuallyDrop::new(vec![1u8, 2, 3, 4, 5]);
-        let ptr = v.as_mut_ptr();
-        let len = v.len();
-        let cap = v.capacity();
+        let (ptr, len, cap) = vec![1_u8, 2, 3, 4, 5].into_raw_parts();
+
         // SAFETY: pointer/len/cap originate from a `Vec<u8>` leaked above;
         // `drop_owned_bytes` reconstructs and drops it with the matching
         // layout.
@@ -623,7 +619,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::ok(PluginErrorCode::Ok, 0u32)]
+    #[case::ok(PluginErrorCode::Ok, 0_u32)]
     #[case::generic(PluginErrorCode::Generic, 1)]
     #[case::panic(PluginErrorCode::Panic, 2)]
     #[case::invalid_argument(PluginErrorCode::InvalidArgument, 3)]

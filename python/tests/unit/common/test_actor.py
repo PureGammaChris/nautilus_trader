@@ -86,6 +86,7 @@ from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TradeTick
 from nautilus_trader.model import Venue
+from nautilus_trader.trading import Strategy
 from tests.providers import TestInstrumentProvider
 from tests.unit.common.actor import TestActor
 from tests.unit.common.actor import TestActorConfig
@@ -164,10 +165,12 @@ LIFECYCLE_HOOK_SIGNATURES = [
     ("on_degrade", NO_PARAMETERS),
     ("on_fault", NO_PARAMETERS),
 ]
+
 SAVE_LOAD_HOOK_SIGNATURES = [
     ("on_save", NO_PARAMETERS),
     ("on_load", STATE_PARAMETERS),
 ]
+
 DATA_CALLBACK_SIGNATURES = [
     ("on_time_event", ("event",)),
     ("on_data", ("data",)),
@@ -188,6 +191,7 @@ DATA_CALLBACK_SIGNATURES = [
     ("on_option_greeks", ("greeks",)),
     ("on_option_chain", ("slice",)),
 ]
+
 HISTORICAL_CALLBACK_SIGNATURES = [
     ("on_historical_data", ("data",)),
     ("on_historical_quotes", ("quotes",)),
@@ -197,6 +201,7 @@ HISTORICAL_CALLBACK_SIGNATURES = [
     ("on_historical_mark_prices", ("mark_prices",)),
     ("on_historical_index_prices", ("index_prices",)),
 ]
+
 DEFI_CALLBACK_SIGNATURES = [
     ("on_block", ("block",)),
     ("on_pool", ("pool",)),
@@ -205,6 +210,7 @@ DEFI_CALLBACK_SIGNATURES = [
     ("on_pool_fee_collect", ("update",)),
     ("on_pool_flash", ("flash",)),
 ]
+
 CALLBACK_SIGNATURES = (
     LIFECYCLE_HOOK_SIGNATURES
     + SAVE_LOAD_HOOK_SIGNATURES
@@ -220,6 +226,7 @@ SIGNAL_UNSUBSCRIBE_PARAMETERS = ("name",)
 VENUE_SUBSCRIPTION_PARAMETERS = ("venue", "client_id", "params")
 VENUE_REQUEST_PARAMETERS = ("venue", "start", "end", "client_id", "params")
 INSTRUMENT_SUBSCRIPTION_PARAMETERS = ("instrument_id", "client_id", "params")
+
 BOOK_DELTAS_SUBSCRIPTION_PARAMETERS = (
     "instrument_id",
     "book_type",
@@ -228,13 +235,16 @@ BOOK_DELTAS_SUBSCRIPTION_PARAMETERS = (
     "managed",
     "params",
 )
-BOOK_DEPTH10_SUBSCRIPTION_PARAMETERS = (
+
+BOOK_DEPTH_SUBSCRIPTION_PARAMETERS = (
     "instrument_id",
     "book_type",
+    "depth",
     "client_id",
     "managed",
     "params",
 )
+
 BOOK_INTERVAL_SUBSCRIPTION_PARAMETERS = (
     "instrument_id",
     "book_type",
@@ -243,9 +253,11 @@ BOOK_INTERVAL_SUBSCRIPTION_PARAMETERS = (
     "client_id",
     "params",
 )
+
 BOOK_INTERVAL_UNSUBSCRIBE_PARAMETERS = ("instrument_id", "interval_ms", "client_id", "params")
 BAR_SUBSCRIPTION_PARAMETERS = ("bar_type", "client_id", "params")
 BLOCK_SUBSCRIPTION_PARAMETERS = ("chain", "client_id", "params")
+
 OPTION_CHAIN_SUBSCRIPTION_PARAMETERS = (
     "series_id",
     "strike_range",
@@ -253,9 +265,11 @@ OPTION_CHAIN_SUBSCRIPTION_PARAMETERS = (
     "client_id",
     "params",
 )
+
 INSTRUMENT_REQUEST_PARAMETERS = ("instrument_id", "start", "end", "client_id", "params")
 BOOK_SNAPSHOT_REQUEST_PARAMETERS = ("instrument_id", "depth", "client_id", "params")
 BOOK_DELTAS_REQUEST_PARAMETERS = ("instrument_id", "start", "end", "limit", "client_id", "params")
+
 BOOK_DEPTH_REQUEST_PARAMETERS = (
     "instrument_id",
     "start",
@@ -265,6 +279,7 @@ BOOK_DEPTH_REQUEST_PARAMETERS = (
     "client_id",
     "params",
 )
+
 INSTRUMENT_HISTORY_REQUEST_PARAMETERS = (
     "instrument_id",
     "start",
@@ -273,6 +288,7 @@ INSTRUMENT_HISTORY_REQUEST_PARAMETERS = (
     "client_id",
     "params",
 )
+
 BAR_REQUEST_PARAMETERS = ("bar_type", "start", "end", "limit", "client_id", "params")
 OPTION_CHAIN_UNSUBSCRIBE_PARAMETERS = ("series_id", "client_id")
 PUBLISH_DATA_PARAMETERS = ("data_type", "data")
@@ -294,7 +310,7 @@ REGISTRATION_REQUIRED_SIGNATURES = [
     ("subscribe_instruments", VENUE_SUBSCRIPTION_PARAMETERS),
     ("subscribe_instrument", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
     ("subscribe_book_deltas", BOOK_DELTAS_SUBSCRIPTION_PARAMETERS),
-    ("subscribe_book_depth10", BOOK_DEPTH10_SUBSCRIPTION_PARAMETERS),
+    ("subscribe_book_depth", BOOK_DEPTH_SUBSCRIPTION_PARAMETERS),
     ("subscribe_book_at_interval", BOOK_INTERVAL_SUBSCRIPTION_PARAMETERS),
     ("subscribe_quotes", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
     ("subscribe_trades", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
@@ -319,7 +335,7 @@ REGISTRATION_REQUIRED_SIGNATURES = [
     ("unsubscribe_instruments", VENUE_SUBSCRIPTION_PARAMETERS),
     ("unsubscribe_instrument", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
     ("unsubscribe_book_deltas", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
-    ("unsubscribe_book_depth10", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
+    ("unsubscribe_book_depth", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
     ("unsubscribe_book_at_interval", BOOK_INTERVAL_UNSUBSCRIBE_PARAMETERS),
     ("unsubscribe_quotes", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
     ("unsubscribe_trades", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
@@ -337,17 +353,18 @@ REGISTRATION_REQUIRED_SIGNATURES = [
     ("unsubscribe_pool_liquidity_updates", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
     ("unsubscribe_pool_fee_collects", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
     ("unsubscribe_pool_flash_events", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
-    ("request_data", DATA_REQUEST_PARAMETERS),
-    ("request_instrument", INSTRUMENT_REQUEST_PARAMETERS),
-    ("request_instruments", VENUE_REQUEST_PARAMETERS),
-    ("request_book_snapshot", BOOK_SNAPSHOT_REQUEST_PARAMETERS),
-    ("request_book_deltas", BOOK_DELTAS_REQUEST_PARAMETERS),
-    ("request_book_depth", BOOK_DEPTH_REQUEST_PARAMETERS),
-    ("request_quotes", INSTRUMENT_HISTORY_REQUEST_PARAMETERS),
-    ("request_trades", INSTRUMENT_HISTORY_REQUEST_PARAMETERS),
-    ("request_funding_rates", INSTRUMENT_HISTORY_REQUEST_PARAMETERS),
-    ("request_bars", BAR_REQUEST_PARAMETERS),
+    ("request_data", (*DATA_REQUEST_PARAMETERS, "callback")),
+    ("request_instrument", (*INSTRUMENT_REQUEST_PARAMETERS, "callback")),
+    ("request_instruments", (*VENUE_REQUEST_PARAMETERS, "callback")),
+    ("request_book_snapshot", (*BOOK_SNAPSHOT_REQUEST_PARAMETERS, "callback")),
+    ("request_book_deltas", (*BOOK_DELTAS_REQUEST_PARAMETERS, "callback")),
+    ("request_book_depth", (*BOOK_DEPTH_REQUEST_PARAMETERS, "callback")),
+    ("request_quotes", (*INSTRUMENT_HISTORY_REQUEST_PARAMETERS, "callback")),
+    ("request_trades", (*INSTRUMENT_HISTORY_REQUEST_PARAMETERS, "callback")),
+    ("request_funding_rates", (*INSTRUMENT_HISTORY_REQUEST_PARAMETERS, "callback")),
+    ("request_bars", (*BAR_REQUEST_PARAMETERS, "callback")),
 ]
+
 REMOVED_ORDER_EVENT_METHODS = [
     "on_order_filled",
     "on_order_canceled",
@@ -356,6 +373,7 @@ REMOVED_ORDER_EVENT_METHODS = [
     "unsubscribe_order_fills",
     "unsubscribe_order_cancels",
 ]
+
 HISTORICAL_REQUEST_DATETIME_CASES = [
     pytest.param("datetime-utc", id="datetime-utc"),
     pytest.param("pandas-timestamp-utc", id="pandas-timestamp-utc"),
@@ -375,7 +393,6 @@ def _make_recording_method(method_name: str) -> object:
 
 def _create_recording_actor_type() -> object:
     attrs = {}
-
     for method_name in HOOK_METHODS:
         attrs[method_name] = _make_recording_method(method_name)
 
@@ -811,7 +828,7 @@ def _subscription_registration_cases() -> object:
         ("subscribe_instruments", (Venue("SIM"),)),
         ("subscribe_instrument", (instrument_id,)),
         ("subscribe_book_deltas", (instrument_id, BookType.L2_MBP)),
-        ("subscribe_book_depth10", (instrument_id, BookType.L2_MBP)),
+        ("subscribe_book_depth", (instrument_id, BookType.L2_MBP)),
         ("subscribe_book_at_interval", (instrument_id, BookType.L2_MBP, 100)),
         ("subscribe_quotes", (instrument_id,)),
         ("subscribe_trades", (instrument_id,)),
@@ -836,7 +853,7 @@ def _subscription_registration_cases() -> object:
         ("unsubscribe_instruments", (Venue("SIM"),)),
         ("unsubscribe_instrument", (instrument_id,)),
         ("unsubscribe_book_deltas", (instrument_id,)),
-        ("unsubscribe_book_depth10", (instrument_id,)),
+        ("unsubscribe_book_depth", (instrument_id,)),
         ("unsubscribe_book_at_interval", (instrument_id, 100)),
         ("unsubscribe_quotes", (instrument_id,)),
         ("unsubscribe_trades", (instrument_id,)),
@@ -1136,7 +1153,6 @@ def _historical_request_time(request_time: object) -> object:
         return dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 
     pd = pytest.importorskip("pandas")
-
     if request_time == "pandas-timestamp-utc":
         return pd.Timestamp("1970-01-01T00:00:00Z")
 
@@ -1156,6 +1172,7 @@ def actor() -> object:
         log_events=False,
         log_commands=False,
     )
+
     return TestActor(config)
 
 
@@ -1169,6 +1186,7 @@ def recording_actor() -> object:
         log_events=False,
         log_commands=False,
     )
+
     actor = RecordingActor(config)
     actor.calls = []
     return actor
@@ -1193,6 +1211,7 @@ def sample_objects() -> object:
     mark_price = MarkPriceUpdate(instrument.id, Price.from_str("1.00000"), 1, 2)
     index_price = IndexPriceUpdate(instrument.id, Price.from_str("1.00000"), 1, 2)
     funding_rate = FundingRateUpdate(instrument.id, Decimal("0.0001"), 1, 2, interval=480)
+
     queue_state_changed = QueueStateChanged(
         TraderId("TRADER-001"),
         SystemChannel.EXEC_COMMANDS,
@@ -1204,6 +1223,7 @@ def sample_objects() -> object:
         7,
         8,
     )
+
     socket_state_changed = SocketStateChanged(
         TraderId("TRADER-001"),
         ClientId("BINANCE"),
@@ -1282,6 +1302,7 @@ def _make_trade(instrument_id: InstrumentId) -> object:
 
 def _make_bar(instrument_id: InstrumentId) -> object:
     bar_type = BarType.from_str(f"{instrument_id}-1-MINUTE-LAST-EXTERNAL")
+
     return Bar(
         bar_type,
         Price.from_str("1.00000"),
@@ -1304,6 +1325,7 @@ def _make_book_deltas(instrument_id: InstrumentId) -> object:
 
 def _make_option_greeks() -> object:
     instrument_id = InstrumentId.from_str("BTC-20240329-50000-C.DERIBIT")
+
     return OptionGreeks(
         instrument_id,
         0.5,
@@ -1344,6 +1366,7 @@ def _make_pool() -> object:
     dex = _make_dex(chain)
     token0 = _make_token0(chain)
     token1 = _make_token1(chain)
+
     return Pool(
         chain=chain,
         dex=dex,
@@ -1473,3 +1496,160 @@ def _make_token1(chain: object) -> object:
         symbol="WETH",
         decimals=18,
     )
+
+
+@pytest.mark.parametrize("fanout", [False, True], ids=["self_publication", "nested_fanout"])
+def test_reentrant_signal_publication_preserves_callback_order(fanout: bool) -> None:
+    """
+    Deliver the outer publication to its recipients before the nested signal.
+    """
+    trace: list[str] = []
+
+    class PublishingActor(DataActor):
+        def on_start(self) -> None:
+            self.subscribe_signal("reentry", priority=100)
+
+        def on_signal(self, signal: Signal) -> None:
+            trace.append(f"A:{signal.value}:enter")
+            if signal.value == "outer":
+                self.publish_signal("reentry", "inner", ts_event=2)
+            trace.append(f"A:{signal.value}:exit")
+
+    class ObservingActor(DataActor):
+        def on_start(self) -> None:
+            self.subscribe_signal("reentry", priority=10)
+
+        def on_signal(self, signal: Signal) -> None:
+            trace.append(f"B:{signal.value}:enter")
+            trace.append(f"B:{signal.value}:exit")
+
+    class InitialPublisher(DataActor):
+        def on_start(self) -> None:
+            self.publish_signal("reentry", "outer", ts_event=1)
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    actor = PublishingActor()
+    engine.add_actor(actor)
+    try:
+        if fanout:
+            observer = ObservingActor()
+            engine.add_actor(observer)
+        engine.add_actor(InitialPublisher())
+        engine.run()
+
+        names = ["A", "B"] if fanout else ["A"]
+        expected = [
+            f"{name}:{value}:{boundary}"
+            for value in ("outer", "inner")
+            for name in names
+            for boundary in ("enter", "exit")
+        ]
+        assert trace == expected, f"Callback trace: {trace!r}"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("operation", ["subscribe_signal", "unsubscribe_signal"])
+def test_signal_subscription_from_python_start_hook(operation: str) -> None:
+    """
+    Accept a signal subscription change from the start hook of a direct Python start.
+    """
+    results = []
+
+    class SubscribingActor(DataActor):
+        def on_start(self) -> None:
+            results.append(getattr(self, operation)("reentry"))
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    actor = SubscribingActor()
+    engine.add_actor(actor)
+    try:
+        actor.start()
+
+        assert results == [None]
+        assert actor.is_running()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("operation", ["subscribe_signal", "unsubscribe_signal"])
+def test_signal_subscription_shared_borrow_conflict_names_operation(operation: str) -> None:
+    """
+    Report nested publication conflicts and allow the same operation after publication.
+    """
+    trace: list[str] = []
+
+    class BorrowingActor(DataActor):
+        def on_start(self) -> None:
+            self.subscribe_signal("reentry")
+
+        def on_signal(self, signal: Signal) -> None:
+            trace.append(f"{signal.value}:enter")
+            if signal.value == "outer":
+                self.publish_signal("reentry", "inner", ts_event=2)
+            else:
+                try:
+                    getattr(self, operation)("reentry")
+                except RuntimeError as e:
+                    trace.append(str(e))
+            trace.append(f"{signal.value}:exit")
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    actor = BorrowingActor()
+    engine.add_actor(actor)
+    try:
+        engine.run(streaming=True)
+        actor.publish_signal("reentry", "outer", ts_event=1)
+
+        assert trace == [
+            "outer:enter",
+            "inner:enter",
+            f"Cannot modify Python actor during {operation}: it is already borrowed. "
+            "Release existing borrows before accessing it mutably; "
+            "callback reentry can cause this conflict",
+            "inner:exit",
+            "outer:exit",
+        ]
+        assert getattr(actor, operation)("reentry") is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("component_type", [DataActor, Strategy])
+@pytest.mark.parametrize("interval", [0, None, 1])
+def test_option_chain_snapshot_interval_validation(
+    component_type: type,
+    interval: int | None,
+) -> None:
+    """
+    Reject zero snapshot intervals and accept raw and positive intervals.
+    """
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    component = component_type()
+    if component_type is Strategy:
+        engine.add_strategy(component)
+    else:
+        engine.add_actor(component)
+    series_id = OptionSeriesId.from_expiry("DERIBIT", "BTC", "USD", "2027-03-26")
+    try:
+        engine.run(streaming=True)
+
+        if interval == 0:
+            with pytest.raises(ValueError, match="snapshot_interval_ms") as error:
+                component.subscribe_option_chain(
+                    series_id,
+                    StrikeRange.fixed([]),
+                    snapshot_interval_ms=interval,
+                )
+            assert str(error.value) == "invalid u64 for 'snapshot_interval_ms' not positive, was 0"
+        else:
+            assert (
+                component.subscribe_option_chain(
+                    series_id,
+                    StrikeRange.fixed([]),
+                    snapshot_interval_ms=interval,
+                )
+                is None
+            )
+    finally:
+        engine.dispose()

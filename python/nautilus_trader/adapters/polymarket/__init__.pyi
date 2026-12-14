@@ -14,9 +14,12 @@ __all__ = [
     "POLYMARKET",
     "POLYMARKET_CLIENT_ID",
     "POLYMARKET_VENUE",
+    "PolymarketCryptoPrice",
+    "PolymarketCryptoTwap",
     "PolymarketDataClientConfig",
     "PolymarketDataClientFactory",
     "PolymarketDataLoader",
+    "PolymarketEquityPrice",
     "PolymarketExecutionClientConfig",
     "PolymarketExecutionClientFactory",
     "PolymarketFeeModel",
@@ -24,16 +27,80 @@ __all__ = [
     "PolymarketPositionClient",
     "PolymarketPositionOutcome",
     "PolymarketPositionTransaction",
-    "PolymarketRtdsCryptoPrice",
-    "PolymarketRtdsCryptoTwap",
-    "PolymarketRtdsEquityPrice",
+    "PolymarketSessionKey",
+    "PolymarketSessionKeyClient",
+    "PolymarketSessionKeyClientConfig",
+    "PolymarketSignatureType",
+    "PolymarketSignerType",
     "PolymarketUpDownEventSlugConfig",
-    "SignatureType",
 ]
 
 POLYMARKET: str
 POLYMARKET_CLIENT_ID: model.ClientId
 POLYMARKET_VENUE: model.Venue
+
+@typing.final
+class PolymarketCryptoPrice:
+    @property
+    def symbol(self) -> str: ...
+    @property
+    def source(self) -> str: ...
+    @property
+    def value(self) -> typing.Any: ...
+    @property
+    def price_timestamp_ms(self) -> int: ...
+    @property
+    def message_timestamp_ms(self) -> int: ...
+    @property
+    def ts_event(self) -> int: ...
+    @property
+    def ts_init(self) -> int: ...
+    def __new__(
+        cls,
+        symbol: str,
+        source: str,
+        value: typing.Any,
+        price_timestamp_ms: int,
+        message_timestamp_ms: int,
+        ts_event: int,
+        ts_init: int,
+    ) -> PolymarketCryptoPrice: ...
+    def to_json(self) -> str: ...
+    @classmethod
+    def from_json(cls, data: typing.Any) -> typing.Any: ...
+
+@typing.final
+class PolymarketCryptoTwap:
+    @property
+    def symbol(self) -> str: ...
+    @property
+    def source(self) -> str: ...
+    @property
+    def window_seconds(self) -> int: ...
+    @property
+    def value(self) -> typing.Any: ...
+    @property
+    def observation_timestamp_ms(self) -> int: ...
+    @property
+    def message_timestamp_ms(self) -> int: ...
+    @property
+    def ts_event(self) -> int: ...
+    @property
+    def ts_init(self) -> int: ...
+    def __new__(
+        cls,
+        symbol: str,
+        source: str,
+        window_seconds: int,
+        value: typing.Any,
+        observation_timestamp_ms: int,
+        message_timestamp_ms: int,
+        ts_event: int,
+        ts_init: int,
+    ) -> PolymarketCryptoTwap: ...
+    def to_json(self) -> str: ...
+    @classmethod
+    def from_json(cls, data: typing.Any) -> typing.Any: ...
 
 @typing.final
 class PolymarketDataClientConfig:
@@ -49,6 +116,8 @@ class PolymarketDataClientConfig:
     def base_url_data_api(self) -> str | None: ...
     @property
     def http_timeout_secs(self) -> int: ...
+    @property
+    def gamma_http_max_retries(self) -> int: ...
     @property
     def ws_timeout_secs(self) -> int: ...
     @property
@@ -78,23 +147,31 @@ class PolymarketDataClientConfig:
     @property
     def resolve_poll_max_wait_secs(self) -> int: ...
     @property
-    def base_url_rtds(self) -> str | None: ...
+    def base_url_reference_prices(self) -> str | None: ...
     @property
     def transport_backend(self) -> network.TransportBackend: ...
     @property
     def drop_quotes_missing_side(self) -> bool: ...
     @property
     def compute_effective_deltas(self) -> bool: ...
-    def __init__(
-        self,
-        instrument_config: PolymarketInstrumentProviderConfig | None = ...,
-        base_url_http: str | None = ...,
-        base_url_ws: str | None = ...,
-        base_url_gamma: str | None = ...,
-        base_url_data_api: str | None = ...,
-        http_timeout_secs: int | None = ...,
-        ws_timeout_secs: int | None = ...,
-        ws_max_subscriptions: int | None = ...,
+    @property
+    def book_snapshot_timeout_secs(self) -> int: ...
+    @property
+    def book_stale_check_interval_secs(self) -> int: ...
+    @property
+    def book_stale_threshold_secs(self) -> int: ...
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
+        instrument_config: PolymarketInstrumentProviderConfig | None = None,
+        base_url_http: str | None = None,
+        base_url_ws: str | None = None,
+        base_url_gamma: str | None = None,
+        base_url_data_api: str | None = None,
+        http_timeout_secs: int | None = None,
+        ws_timeout_secs: int | None = None,
+        ws_max_subscriptions: int | None = None,
         update_instruments_interval_mins: int | None = ...,
         subscribe_new_markets: bool | None = None,
         auto_load_missing_instruments: bool | None = None,
@@ -107,234 +184,35 @@ class PolymarketDataClientConfig:
         resolve_poll_interval_secs: int | None = None,
         resolve_poll_grace_secs: int | None = None,
         resolve_poll_max_wait_secs: int | None = None,
-        base_url_rtds: str | None = None,
+        base_url_reference_prices: str | None = None,
         transport_backend: network.TransportBackend | None = None,
         drop_quotes_missing_side: bool | None = None,
         proxy_url: str | None = None,
         compute_effective_deltas: bool | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
-
-@typing.final
-class PolymarketDataClientFactory:
-    def __init__(self) -> None: ...
-    def name(self) -> str: ...
-
-@typing.final
-class PolymarketExecutionClientConfig:
-    @property
-    def account_id(self) -> model.AccountId: ...
-    @property
-    def funder(self) -> str | None: ...
-    @property
-    def signature_type(self) -> SignatureType: ...
-    @property
-    def base_url_http(self) -> str | None: ...
-    @property
-    def base_url_ws(self) -> str | None: ...
-    @property
-    def base_url_data_api(self) -> str | None: ...
-    @property
-    def http_timeout_secs(self) -> int: ...
-    @property
-    def max_retries(self) -> int: ...
-    @property
-    def retry_delay_initial_ms(self) -> int: ...
-    @property
-    def retry_delay_max_ms(self) -> int: ...
-    @property
-    def heartbeat_enabled(self) -> bool: ...
-    @property
-    def transport_backend(self) -> network.TransportBackend: ...
-    @property
-    def instrument_config(self) -> PolymarketInstrumentProviderConfig | None: ...
-    def __init__(
-        self,
-        account_id: str | None = None,
-        private_key: str | None = None,
+        book_snapshot_timeout_secs: int | None = None,
+        book_stale_check_interval_secs: int | None = None,
+        book_stale_threshold_secs: int | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
         passphrase: str | None = None,
-        funder: str | None = None,
-        signature_type: SignatureType | None = None,
-        base_url_http: str | None = None,
-        base_url_ws: str | None = None,
-        base_url_data_api: str | None = None,
-        http_timeout_secs: int | None = None,
-        max_retries: int | None = None,
-        retry_delay_initial_ms: int | None = None,
-        retry_delay_max_ms: int | None = None,
-        heartbeat_enabled: bool | None = None,
-        transport_backend: network.TransportBackend | None = None,
-        proxy_url: str | None = None,
-        instrument_config: PolymarketInstrumentProviderConfig | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
+        gamma_http_max_retries: int | None = None,
+    ) -> PolymarketDataClientConfig: ...
 
 @typing.final
-class PolymarketExecutionClientFactory:
-    def __init__(self) -> None: ...
+class PolymarketDataClientFactory:
+    def __new__(cls) -> PolymarketDataClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final
-class PolymarketFeeModel(execution.FeeModel):
-    def __new__(cls) -> typing.Self: ...
-    def get_commission(
-        self,
-        order: typing.Any,
-        fill_quantity: model.Quantity,
-        fill_px: model.Price,
-        instrument: typing.Any,
-    ) -> model.Money: ...
-
-@typing.final
-class PolymarketInstrumentProviderConfig:
-    @property
-    def load_all(self) -> bool: ...
-    @property
-    def load_ids(self) -> list[model.InstrumentId] | None: ...
-    @property
-    def filters(self) -> dict[str, str] | None: ...
-    @property
-    def event_slugs(self) -> list[str] | None: ...
-    @property
-    def market_slugs(self) -> list[str] | None: ...
-    @property
-    def event_slug_builder(self) -> PolymarketUpDownEventSlugConfig | None: ...
-    @property
-    def series_ids(self) -> list[int] | None: ...
-    @property
-    def log_warnings(self) -> bool: ...
-    @property
-    def use_gamma_markets(self) -> bool: ...
-    def __init__(
-        self,
-        load_all: bool | None = None,
-        load_ids: typing.Sequence[model.InstrumentId] | None = None,
-        filters: typing.Mapping[str, str] | None = None,
-        event_slugs: typing.Sequence[str] | None = None,
-        market_slugs: typing.Sequence[str] | None = None,
-        event_slug_builder: PolymarketUpDownEventSlugConfig | None = None,
-        log_warnings: bool | None = None,
-        use_gamma_markets: bool | None = None,
-        series_ids: typing.Sequence[int] | None = None,
-    ) -> None: ...
-
-@typing.final
-class PolymarketRtdsCryptoPrice:
-    @property
-    def symbol(self) -> str: ...
-    @property
-    def value(self) -> typing.Any: ...
-    @property
-    def price_timestamp_ms(self) -> int: ...
-    @property
-    def message_timestamp_ms(self) -> int: ...
-    @property
-    def ts_event(self) -> int: ...
-    @property
-    def ts_init(self) -> int: ...
-    def __new__(
-        cls,
-        symbol: str,
-        value: typing.Any,
-        price_timestamp_ms: int,
-        message_timestamp_ms: int,
-        ts_event: int,
-        ts_init: int,
-    ) -> PolymarketRtdsCryptoPrice: ...
-    def to_json(self) -> str: ...
-    @classmethod
-    def from_json(cls, data: typing.Any) -> typing.Any: ...
-
-@typing.final
-class PolymarketRtdsCryptoTwap:
-    @property
-    def symbol(self) -> str: ...
-    @property
-    def window_seconds(self) -> int: ...
-    @property
-    def value(self) -> typing.Any: ...
-    @property
-    def observation_timestamp_ms(self) -> int: ...
-    @property
-    def message_timestamp_ms(self) -> int: ...
-    @property
-    def ts_event(self) -> int: ...
-    @property
-    def ts_init(self) -> int: ...
-    def __new__(
-        cls,
-        symbol: str,
-        window_seconds: int,
-        value: typing.Any,
-        observation_timestamp_ms: int,
-        message_timestamp_ms: int,
-        ts_event: int,
-        ts_init: int,
-    ) -> PolymarketRtdsCryptoTwap: ...
-    def to_json(self) -> str: ...
-    @classmethod
-    def from_json(cls, data: typing.Any) -> typing.Any: ...
-
-@typing.final
-class PolymarketRtdsEquityPrice:
-    @property
-    def symbol(self) -> str: ...
-    @property
-    def value(self) -> typing.Any: ...
-    @property
-    def full_accuracy_value(self) -> typing.Any: ...
-    @property
-    def price_timestamp_ms(self) -> int: ...
-    @property
-    def message_timestamp_ms(self) -> int: ...
-    @property
-    def received_at_ms(self) -> typing.Any: ...
-    @property
-    def is_carried_forward(self) -> bool: ...
-    @property
-    def ts_event(self) -> int: ...
-    @property
-    def ts_init(self) -> int: ...
-    def __new__(
-        cls,
-        symbol: str,
-        value: typing.Any,
-        full_accuracy_value: typing.Any,
-        price_timestamp_ms: int,
-        message_timestamp_ms: int,
-        received_at_ms: typing.Any,
-        is_carried_forward: bool,
-        ts_event: int,
-        ts_init: int,
-    ) -> PolymarketRtdsEquityPrice: ...
-    def to_json(self) -> str: ...
-    @classmethod
-    def from_json(cls, data: typing.Any) -> typing.Any: ...
-
-@typing.final
-class PolymarketUpDownEventSlugConfig:
-    @property
-    def assets(self) -> list[str]: ...
-    @property
-    def interval_mins(self) -> int: ...
-    @property
-    def periods(self) -> int: ...
-    @property
-    def start_offset_periods(self) -> int: ...
-    def __init__(
-        self,
-        assets: typing.Sequence[str] | None = None,
-        interval_mins: int | None = None,
-        periods: int | None = None,
-        start_offset_periods: int | None = None,
-    ) -> None: ...
-
-@typing.final
 class PolymarketDataLoader:
+    @property
+    def instrument(self) -> model.BinaryOption: ...
+    @property
+    def token_id(self) -> str: ...
+    @property
+    def condition_id(self) -> str: ...
+    @property
+    def resolution_metadata(self) -> typing.Any: ...
     @staticmethod
     def query_market_by_slug(
         slug: str, base_url_gamma: str | None = None, timeout_secs: int = 10
@@ -388,14 +266,6 @@ class PolymarketDataLoader:
         base_url_data_api: str | None = None,
         timeout_secs: int = 10,
     ) -> typing.Any: ...
-    @property
-    def instrument(self) -> model.BinaryOption: ...
-    @property
-    def token_id(self) -> str: ...
-    @property
-    def condition_id(self) -> str: ...
-    @property
-    def resolution_metadata(self) -> typing.Any: ...
     def load_trades(
         self,
         start: datetime.datetime | None = None,
@@ -404,9 +274,152 @@ class PolymarketDataLoader:
     ) -> typing.Any: ...
 
 @typing.final
-class PolymarketPositionClient:
-    def __init__(
+class PolymarketEquityPrice:
+    @property
+    def symbol(self) -> str: ...
+    @property
+    def source(self) -> str: ...
+    @property
+    def value(self) -> typing.Any: ...
+    @property
+    def price_timestamp_ms(self) -> int: ...
+    @property
+    def message_timestamp_ms(self) -> int: ...
+    @property
+    def received_at_ms(self) -> typing.Any: ...
+    @property
+    def is_carried_forward(self) -> bool: ...
+    @property
+    def ts_event(self) -> int: ...
+    @property
+    def ts_init(self) -> int: ...
+    def __new__(
+        cls,
+        symbol: str,
+        source: str,
+        value: typing.Any,
+        price_timestamp_ms: int,
+        message_timestamp_ms: int,
+        received_at_ms: typing.Any,
+        is_carried_forward: bool,
+        ts_event: int,
+        ts_init: int,
+    ) -> PolymarketEquityPrice: ...
+    def to_json(self) -> str: ...
+    @classmethod
+    def from_json(cls, data: typing.Any) -> typing.Any: ...
+
+@typing.final
+class PolymarketExecutionClientConfig:
+    @property
+    def account_id(self) -> model.AccountId: ...
+    @property
+    def funder(self) -> str | None: ...
+    @property
+    def signature_type(self) -> PolymarketSignatureType: ...
+    @property
+    def signer_type(self) -> PolymarketSignerType: ...
+    @property
+    def base_url_http(self) -> str | None: ...
+    @property
+    def base_url_ws(self) -> str | None: ...
+    @property
+    def base_url_data_api(self) -> str | None: ...
+    @property
+    def base_url_gamma(self) -> str | None: ...
+    @property
+    def http_timeout_secs(self) -> int: ...
+    @property
+    def max_retries(self) -> int: ...
+    @property
+    def retry_delay_initial_ms(self) -> int: ...
+    @property
+    def retry_delay_max_ms(self) -> int: ...
+    @property
+    def heartbeat_enabled(self) -> bool: ...
+    @property
+    def transport_backend(self) -> network.TransportBackend: ...
+    @property
+    def instrument_config(self) -> PolymarketInstrumentProviderConfig | None: ...
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
+        account_id: str | None = None,
+        private_key: str | None = None,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        passphrase: str | None = None,
+        funder: str | None = None,
+        signature_type: PolymarketSignatureType | None = None,
+        base_url_http: str | None = None,
+        base_url_ws: str | None = None,
+        base_url_data_api: str | None = None,
+        http_timeout_secs: int | None = None,
+        max_retries: int | None = None,
+        retry_delay_initial_ms: int | None = None,
+        retry_delay_max_ms: int | None = None,
+        heartbeat_enabled: bool | None = None,
+        transport_backend: network.TransportBackend | None = None,
+        proxy_url: str | None = None,
+        instrument_config: PolymarketInstrumentProviderConfig | None = None,
+        signer_type: PolymarketSignerType | None = None,
+        base_url_gamma: str | None = None,
+    ) -> PolymarketExecutionClientConfig: ...
+
+@typing.final
+class PolymarketExecutionClientFactory:
+    def __new__(cls) -> PolymarketExecutionClientFactory: ...
+    def name(self) -> str: ...
+
+@typing.final
+class PolymarketFeeModel(execution.FeeModel):
+    def __new__(cls) -> typing.Self: ...
+    def get_commission(
         self,
+        order: typing.Any,
+        fill_quantity: model.Quantity,
+        fill_px: model.Price,
+        instrument: typing.Any,
+    ) -> model.Money: ...
+
+@typing.final
+class PolymarketInstrumentProviderConfig:
+    @property
+    def load_all(self) -> bool: ...
+    @property
+    def load_ids(self) -> list[model.InstrumentId] | None: ...
+    @property
+    def filters(self) -> dict[str, str] | None: ...
+    @property
+    def event_slugs(self) -> list[str] | None: ...
+    @property
+    def market_slugs(self) -> list[str] | None: ...
+    @property
+    def event_slug_builder(self) -> PolymarketUpDownEventSlugConfig | None: ...
+    @property
+    def series_ids(self) -> list[int] | None: ...
+    @property
+    def log_warnings(self) -> bool: ...
+    @property
+    def use_gamma_markets(self) -> bool: ...
+    def __new__(
+        cls,
+        load_all: bool | None = None,
+        load_ids: typing.Sequence[model.InstrumentId] | None = None,
+        filters: typing.Mapping[str, str] | None = None,
+        event_slugs: typing.Sequence[str] | None = None,
+        market_slugs: typing.Sequence[str] | None = None,
+        event_slug_builder: PolymarketUpDownEventSlugConfig | None = None,
+        log_warnings: bool | None = None,
+        use_gamma_markets: bool | None = None,
+        series_ids: typing.Sequence[int] | None = None,
+    ) -> PolymarketInstrumentProviderConfig: ...
+
+@typing.final
+class PolymarketPositionClient:
+    def __new__(
+        cls,
         private_key: str | None = None,
         funder: str | None = None,
         relayer_api_key: str | None = None,
@@ -416,10 +429,15 @@ class PolymarketPositionClient:
         timeout_secs: int | None = None,
         proxy_url: str | None = None,
         base_url_rpc: str | None = None,
-    ) -> None: ...
+    ) -> PolymarketPositionClient: ...
+    def approve_v2_trading(self, collateral_limit: decimal.Decimal) -> typing.Any: ...
     def split_position(self, condition_id: str, amount: decimal.Decimal) -> typing.Any: ...
     def merge_positions(self, condition_id: str, amount: decimal.Decimal) -> typing.Any: ...
+    def redeem_position(
+        self, condition_id: str, outcome_index: int, amount: decimal.Decimal
+    ) -> typing.Any: ...
     def redeem_positions(self, condition_id: str) -> typing.Any: ...
+    def redeem_positions_batch(self, condition_ids: typing.Sequence[str]) -> typing.Any: ...
 
 @typing.final
 class PolymarketPositionOutcome:
@@ -439,8 +457,74 @@ class PolymarketPositionTransaction:
     def wait(self) -> typing.Any: ...
 
 @typing.final
-class SignatureType(enum.Enum):
+class PolymarketSessionKey:
+    @property
+    def address(self) -> str: ...
+    @property
+    def scopes(self) -> list[str]: ...
+    @property
+    def valid_until(self) -> int: ...
+
+@typing.final
+class PolymarketSessionKeyClient:
+    def __new__(cls, config: PolymarketSessionKeyClientConfig) -> PolymarketSessionKeyClient: ...
+    def list_session_keys(self) -> typing.Any: ...
+    def authorize_session_key(self, address: str) -> typing.Any: ...
+    def revoke_session_key(self, address: str) -> typing.Any: ...
+
+@typing.final
+class PolymarketSessionKeyClientConfig:
+    @property
+    def funder(self) -> str: ...
+    @property
+    def base_url_http(self) -> str | None: ...
+    @property
+    def base_url_relayer(self) -> str | None: ...
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
+        private_key: str,
+        api_key: str,
+        api_secret: str,
+        passphrase: str,
+        builder_api_key: str,
+        builder_api_secret: str,
+        builder_passphrase: str,
+        funder: str,
+        base_url_http: str | None = None,
+        base_url_relayer: str | None = None,
+        proxy_url: str | None = None,
+    ) -> PolymarketSessionKeyClientConfig: ...
+
+@typing.final
+class PolymarketUpDownEventSlugConfig:
+    @property
+    def assets(self) -> list[str]: ...
+    @property
+    def interval_mins(self) -> int: ...
+    @property
+    def periods(self) -> int: ...
+    @property
+    def start_offset_periods(self) -> int: ...
+    def __new__(
+        cls,
+        assets: typing.Sequence[str] | None = None,
+        interval_mins: int | None = None,
+        periods: int | None = None,
+        start_offset_periods: int | None = None,
+    ) -> PolymarketUpDownEventSlugConfig: ...
+
+@typing.final
+class PolymarketSignatureType(enum.Enum):
     Eoa = ...
     PolyProxy = ...
     PolyGnosisSafe = ...
     Poly1271 = ...
+
+@typing.final
+class PolymarketSignerType(enum.Enum):
+    Owner = ...
+    Session = ...
+
+    def __hash__(self) -> int: ...

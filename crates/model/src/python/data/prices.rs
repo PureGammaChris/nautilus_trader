@@ -22,7 +22,7 @@ use std::{
 use nautilus_core::{
     UnixNanos,
     python::{
-        IntoPyObjectNautilusExt,
+        IntoPyObjectNautilusExt, correctness_error_to_pyvalue_err,
         serialization::{from_dict_pyo3, to_dict_pyo3},
         to_pyvalue_err,
     },
@@ -45,8 +45,8 @@ use crate::{
     types::price::{Price, PriceRaw},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MarkPriceUpdate {
     /// Represents a mark price update.
     #[new]
@@ -67,10 +67,11 @@ impl MarkPriceUpdate {
         let ts_event = py_tuple.get_item(3)?.cast::<PyInt>()?.extract::<u64>()?;
         let ts_init = py_tuple.get_item(4)?.cast::<PyInt>()?.extract::<u64>()?;
 
-        self.instrument_id = InstrumentId::from_str(instrument_id_str).map_err(to_pyvalue_err)?;
-        self.value = Price::from_raw(value_raw, value_prec);
-        self.ts_event = ts_event.into();
-        self.ts_init = ts_init.into();
+        let instrument_id = InstrumentId::from_str(instrument_id_str).map_err(to_pyvalue_err)?;
+        let value = Price::from_raw_checked(value_raw, value_prec)
+            .map_err(correctness_error_to_pyvalue_err)?;
+
+        *self = Self::new(instrument_id, value, ts_event.into(), ts_init.into());
 
         Ok(())
     }
@@ -93,7 +94,8 @@ impl MarkPriceUpdate {
     }
 
     #[staticmethod]
-    fn _safe_constructor() -> Self {
+    #[pyo3(name = "_safe_constructor")]
+    fn py_safe_constructor() -> Self {
         Self::new(
             InstrumentId::from("NULL.NULL"),
             Price::zero(0),
@@ -206,23 +208,26 @@ impl MarkPriceUpdate {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl MarkPriceUpdate {
     #[staticmethod]
     #[pyo3(name = "from_json")]
-    fn py_from_json(data: &[u8]) -> PyResult<Self> {
+    fn py_from_json(#[gen_stub(override_type(type_repr = "bytes"))] data: &[u8]) -> PyResult<Self> {
         Self::from_json_bytes(data).map_err(to_pyvalue_err)
     }
 
     #[staticmethod]
     #[pyo3(name = "from_msgpack")]
-    fn py_from_msgpack(data: &[u8]) -> PyResult<Self> {
+    fn py_from_msgpack(
+        #[gen_stub(override_type(type_repr = "bytes"))] data: &[u8],
+    ) -> PyResult<Self> {
         Self::from_msgpack_bytes(data).map_err(to_pyvalue_err)
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl IndexPriceUpdate {
     /// Represents an index price update.
     #[new]
@@ -243,10 +248,11 @@ impl IndexPriceUpdate {
         let ts_event = py_tuple.get_item(3)?.cast::<PyInt>()?.extract::<u64>()?;
         let ts_init = py_tuple.get_item(4)?.cast::<PyInt>()?.extract::<u64>()?;
 
-        self.instrument_id = InstrumentId::from_str(instrument_id_str).map_err(to_pyvalue_err)?;
-        self.value = Price::from_raw(value_raw, value_prec);
-        self.ts_event = ts_event.into();
-        self.ts_init = ts_init.into();
+        let instrument_id = InstrumentId::from_str(instrument_id_str).map_err(to_pyvalue_err)?;
+        let value = Price::from_raw_checked(value_raw, value_prec)
+            .map_err(correctness_error_to_pyvalue_err)?;
+
+        *self = Self::new(instrument_id, value, ts_event.into(), ts_init.into());
 
         Ok(())
     }
@@ -269,7 +275,8 @@ impl IndexPriceUpdate {
     }
 
     #[staticmethod]
-    fn _safe_constructor() -> Self {
+    #[pyo3(name = "_safe_constructor")]
+    fn py_safe_constructor() -> Self {
         Self::new(
             InstrumentId::from("NULL.NULL"),
             Price::zero(0),
@@ -382,17 +389,20 @@ impl IndexPriceUpdate {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl IndexPriceUpdate {
     #[staticmethod]
     #[pyo3(name = "from_json")]
-    fn py_from_json(data: &[u8]) -> PyResult<Self> {
+    fn py_from_json(#[gen_stub(override_type(type_repr = "bytes"))] data: &[u8]) -> PyResult<Self> {
         Self::from_json_bytes(data).map_err(to_pyvalue_err)
     }
 
     #[staticmethod]
     #[pyo3(name = "from_msgpack")]
-    fn py_from_msgpack(data: &[u8]) -> PyResult<Self> {
+    fn py_from_msgpack(
+        #[gen_stub(override_type(type_repr = "bytes"))] data: &[u8],
+    ) -> PyResult<Self> {
         Self::from_msgpack_bytes(data).map_err(to_pyvalue_err)
     }
 }

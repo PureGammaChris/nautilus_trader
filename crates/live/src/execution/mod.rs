@@ -26,9 +26,10 @@ pub mod emitter;
 pub mod failure;
 pub mod manager;
 pub mod reports;
-
-#[cfg(feature = "node")]
-pub(crate) mod client;
+pub mod submission;
 
 mod recency;
 mod reconciliation;
+
+#[cfg(feature = "node")]
+pub(crate) mod client;

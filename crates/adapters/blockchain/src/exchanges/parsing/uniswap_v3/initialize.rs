@@ -67,7 +67,6 @@ pub fn parse_initialize_event_hypersync(
 
         let pool_address = Address::from_slice(
             log.address
-                .clone()
                 .expect("Contract address should be set in logs")
                 .as_ref(),
         );
@@ -117,6 +116,8 @@ pub fn parse_initialize_event_rpc(dex: SharedDex, log: &RpcLog) -> anyhow::Resul
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use alloy::primitives::U160;
     use rstest::*;
     use serde_json::json;
@@ -170,7 +171,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_initialize_event_hypersync(hypersync_log: HypersyncLog) {
-        let dex = arbitrum::UNISWAP_V3.dex.clone();
+        let dex = Arc::clone(&arbitrum::UNISWAP_V3.dex);
         let event = parse_initialize_event_hypersync(dex, &hypersync_log).unwrap();
 
         assert_eq!(
@@ -179,12 +180,12 @@ mod tests {
         );
         let expected_sqrt_price = U160::from_str_radix("3d409fc4ca983d2e3df335", 16).unwrap();
         assert_eq!(event.sqrt_price_x96, expected_sqrt_price);
-        assert_eq!(event.tick, -139514);
+        assert_eq!(event.tick, -139_514);
     }
 
     #[rstest]
     fn test_parse_initialize_event_rpc(rpc_log: RpcLog) {
-        let dex = arbitrum::UNISWAP_V3.dex.clone();
+        let dex = Arc::clone(&arbitrum::UNISWAP_V3.dex);
         let event = parse_initialize_event_rpc(dex, &rpc_log).unwrap();
 
         assert_eq!(
@@ -193,14 +194,14 @@ mod tests {
         );
         let expected_sqrt_price = U160::from_str_radix("3d409fc4ca983d2e3df335", 16).unwrap();
         assert_eq!(event.sqrt_price_x96, expected_sqrt_price);
-        assert_eq!(event.tick, -139514);
+        assert_eq!(event.tick, -139_514);
     }
 
     #[rstest]
     fn test_hypersync_rpc_match(hypersync_log: HypersyncLog, rpc_log: RpcLog) {
-        let dex = arbitrum::UNISWAP_V3.dex.clone();
+        let dex = Arc::clone(&arbitrum::UNISWAP_V3.dex);
         let event_hypersync =
-            parse_initialize_event_hypersync(dex.clone(), &hypersync_log).unwrap();
+            parse_initialize_event_hypersync(Arc::clone(&dex), &hypersync_log).unwrap();
         let event_rpc = parse_initialize_event_rpc(dex, &rpc_log).unwrap();
 
         // Both parsers should produce identical results

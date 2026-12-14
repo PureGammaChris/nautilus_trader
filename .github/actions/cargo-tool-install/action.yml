@@ -6,11 +6,6 @@ inputs:
     description: The cargo tool to install (e.g., cargo-deny, cargo-vet)
     required: true
 
-outputs:
-  version:
-    description: The installed tool version
-    value: ${{ steps.get-version.outputs.version }}
-
 runs:
   using: "composite"
   steps:
@@ -32,10 +27,12 @@ runs:
 
     - name: Set up Rust toolchain
       # https://github.com/actions-rust-lang/setup-rust-toolchain
-      uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       with:
         toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
         override: true
+        rustflags: -D warnings
+        build-warnings: ""
 
     - name: Cache tool binary
       # https://github.com/actions/cache

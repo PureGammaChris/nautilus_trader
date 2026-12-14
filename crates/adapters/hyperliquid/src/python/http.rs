@@ -37,8 +37,8 @@ use crate::{
     http::{client::HyperliquidHttpClient, parse::HyperliquidMarketType},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl HyperliquidHttpClient {
     /// Provides a high-level HTTP client for the [Hyperliquid](https://hyperliquid.xyz/) REST API.
     ///
@@ -76,7 +76,7 @@ impl HyperliquidHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns `Error.Auth` if required environment variables are not set.
+    /// Returns an error if required environment variables are not set.
     #[staticmethod]
     #[pyo3(name = "from_env", signature = (environment=HyperliquidEnvironment::Mainnet, include_builder_attribution=true))]
     fn py_from_env(
@@ -92,7 +92,7 @@ impl HyperliquidHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns `Error.Auth` if the private key is invalid or cannot be parsed.
+    /// Returns an error if the private key is invalid or cannot be parsed.
     #[staticmethod]
     #[pyo3(name = "from_credentials", signature = (private_key, vault_address=None, environment=HyperliquidEnvironment::Mainnet, timeout_secs=60, proxy_url=None, include_builder_attribution=true))]
     fn py_from_credentials(
@@ -144,7 +144,7 @@ impl HyperliquidHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns `Error.Auth` if the client has no signer configured.
+    /// Returns an error if the client has no signer configured.
     #[pyo3(name = "get_user_address")]
     fn py_get_user_address(&self) -> PyResult<String> {
         self.get_user_address().map_err(to_pyvalue_err)
@@ -247,8 +247,8 @@ impl HyperliquidHttpClient {
         })
     }
 
-    #[pyo3(name = "request_quote_ticks", signature = (instrument_id, start=None, end=None, limit=None))]
-    fn py_request_quote_ticks<'py>(
+    #[pyo3(name = "request_quotes", signature = (instrument_id, start=None, end=None, limit=None))]
+    fn py_request_quotes<'py>(
         &self,
         py: Python<'py>,
         instrument_id: InstrumentId,
@@ -264,8 +264,8 @@ impl HyperliquidHttpClient {
         })
     }
 
-    #[pyo3(name = "request_trade_ticks", signature = (instrument_id, start=None, end=None, limit=None))]
-    fn py_request_trade_ticks<'py>(
+    #[pyo3(name = "request_trades", signature = (instrument_id, start=None, end=None, limit=None))]
+    fn py_request_trades<'py>(
         &self,
         py: Python<'py>,
         instrument_id: InstrumentId,
@@ -321,7 +321,7 @@ impl HyperliquidHttpClient {
     /// Request historical bars for an instrument.
     ///
     /// Fetches candle data from the Hyperliquid API and converts it to Nautilus bars.
-    /// Incomplete bars (where end_timestamp >= current time) are filtered out.
+    /// Incomplete bars (where `end_timestamp` >= current time) are filtered out.
     ///
     /// # Errors
     ///
@@ -545,7 +545,7 @@ impl HyperliquidHttpClient {
     /// Request order status reports for a user.
     ///
     /// Fetches frontend open orders from the default and all cached builder dexes when unfiltered,
-    /// or from the dex selected by an instrument filter, then parses them into OrderStatusReports.
+    /// or from the dex selected by an instrument filter, then parses them into `OrderStatusReports`.
     /// This method requires instruments to be added to the client cache via `cache_instrument()`.
     ///
     /// For vault tokens (starting with "vntls:") that are not in the cache, synthetic instruments
@@ -586,7 +586,7 @@ impl HyperliquidHttpClient {
     /// Request a single order status report by venue order ID.
     ///
     /// Queries `info_frontend_open_orders` and filters for the given oid so the
-    /// result includes trigger metadata (trigger_px, tpsl, trailing_stop, etc.).
+    /// result includes trigger metadata (`trigger_px`, tpsl, `trailing_stop`, etc.).
     /// Falls back to `info_order_status` when the order is no longer open.
     ///
     /// # Errors
@@ -647,7 +647,7 @@ impl HyperliquidHttpClient {
 
     /// Request fill reports for a user.
     ///
-    /// Fetches user fills via `info_user_fills` and parses them into FillReports.
+    /// Fetches user fills via `info_user_fills` and parses them into `FillReports`.
     /// This method requires instruments to be added to the client cache via `cache_instrument()`.
     ///
     /// For vault tokens (starting with "vntls:") that are not in the cache, synthetic instruments
@@ -739,17 +739,22 @@ impl HyperliquidHttpClient {
 
     /// Request account state (balances and margins) for a user.
     ///
-    /// Fetches perp and spot clearinghouse state from Hyperliquid and merges them
-    /// into a single `AccountState`. USDC comes from the perp margin summary only
-    /// when that summary reflects non-zero collateral, margin used, or withdrawable
-    /// balance; if the summary is absent or zeroed, spot USDC is used instead. Non-USDC
-    /// tokens are always appended from the spot balances.
+    /// Fetches perp and spot clearinghouse state and the account abstraction mode from
+    /// Hyperliquid and merges them into a single `AccountState`. For unified and portfolio
+    /// margin accounts, balances come from the spot state alone and spot USDC `hold` is the
+    /// account-wide margin. Otherwise USDC comes from the perp margin summary only when that
+    /// summary reflects non-zero collateral, margin used, or withdrawable balance; if the
+    /// summary is absent or zeroed, spot USDC is used instead. Non-USDC tokens are always
+    /// appended from the spot balances. Spot tokens the venue lists at zero are reported at
+    /// zero, and USDC is reported at zero when there is no USDC balance, so a previous balance
+    /// is cleared. On accounts without spot collateral this needs a perp summary in the response.
     ///
     /// # Errors
     ///
-    /// Returns an error if `account_id` is not set, or if either the perp or
-    /// spot clearinghouse request fails. Spot failures are propagated so the
-    /// caller sees real API errors instead of a silently truncated snapshot.
+    /// Returns an error if `account_id` is not set, or if the perp clearinghouse, spot
+    /// clearinghouse, or user abstraction request fails. Spot and abstraction failures are
+    /// propagated so the caller sees real API errors instead of a silently truncated or
+    /// misread snapshot.
     #[pyo3(name = "request_account_state")]
     fn py_request_account_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
@@ -872,10 +877,40 @@ impl HyperliquidHttpClient {
         })
     }
 
+    /// Arms, replaces, or clears the account-wide scheduled cancellation of all open orders.
+    ///
+    /// `time` is a Unix timestamp in milliseconds, at least five seconds after the local
+    /// clock when called. `None` clears the schedule. Allow extra time for rate limiting,
+    /// network latency, and clock skew. The venue can still reject a delayed request.
+    /// The schedule remains at the venue after disconnect or process exit; this method
+    /// does not start a refresh loop or close positions.
+    /// Convert Nautilus nanosecond timestamps to milliseconds before passing them here.
+    /// The venue requires $1,000,000 trading volume and permits at most ten schedule triggers
+    /// per day, resetting the trigger count at 00:00 UTC.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The timestamp is less than five seconds ahead of the local clock.
+    /// - Credentials are missing or the request fails.
+    /// - The venue rejects the action or returns an unexpected acknowledgement.
+    #[pyo3(name = "schedule_cancel", signature = (time=None))]
+    fn py_schedule_cancel<'py>(
+        &self,
+        py: Python<'py>,
+        time: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client.schedule_cancel(time).await.map_err(to_pyvalue_err)?;
+            Ok(Python::attach(|py| py.None()))
+        })
+    }
+
     /// Split an HIP-4 outcome's quote tokens into matched Yes and No side tokens.
     ///
     /// Submits a `userOutcome` exchange action with the `splitOutcome` operation:
-    /// debits `amount` quote tokens (USDH) and credits `amount` Yes plus `amount`
+    /// debits `amount` quote tokens and credits `amount` Yes plus `amount`
     /// No side tokens for the given `outcome` index. Ordinary directional
     /// buys and sells on outcome instruments go through the standard order path
     /// without calling this; the action is for dual-side market making and

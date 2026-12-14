@@ -19,7 +19,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use nautilus_common::{
     cache::Cache,
-    clock::TestClock,
+    clock::VirtualClock,
     live::runner::{replace_data_event_sender, replace_exec_event_sender},
     messages::{DataEvent, ExecutionEvent},
 };
@@ -29,14 +29,16 @@ use nautilus_hyperliquid::{
     factories::{HyperliquidDataClientFactory, HyperliquidExecutionClientFactory},
     python,
 };
+use nautilus_live::config::InstrumentProviderConfig;
 use nautilus_model::identifiers::{AccountId, ClientId, TraderId};
 use nautilus_network::websocket::TransportBackend;
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{
     IntoPyObjectExt, Py, Python,
-    types::{PyAny, PyAnyMethods, PyModule, PyTuple},
+    types::{PyAny, PyAnyMethods, PyDict, PyDictMethods, PyModule, PyTuple},
 };
 use rstest::rstest;
+use serde_json::json;
 
 const SMOKE_PRIVATE_KEY: &str =
     "0x59c6995e998f97a5a0044966f094538a1da6d1310dce3f687da73cf015b05d7e";
@@ -117,6 +119,7 @@ fn test_hyperliquid_data_config_python_constructor_preserves_positional_order() 
                 obj(py, true),
                 obj(py, 45_u64),
                 obj(py, 5_u32),
+                obj(py, 42_u64),
             ],
         )
         .expect("recovery args tuple should build");
@@ -130,6 +133,7 @@ fn test_hyperliquid_data_config_python_constructor_preserves_positional_order() 
         assert_eq!(legacy_config.stale_stream_receive_timeout_secs, 120);
         assert_eq!(legacy_config.stream_health_check_interval_secs, 15);
         assert_eq!(legacy_config.stale_stream_warning_cooldown_secs, 60);
+        assert_eq!(legacy_config.book_snapshot_timeout_secs, 10);
         assert_eq!(extended_config.update_instruments_interval_mins, 19);
         assert_eq!(extended_config.stale_stream_receive_timeout_secs, 31);
         assert_eq!(extended_config.stream_health_check_interval_secs, 7);
@@ -140,6 +144,80 @@ fn test_hyperliquid_data_config_python_constructor_preserves_positional_order() 
         assert!(recovery_config.stale_stream_recovery_enabled);
         assert_eq!(recovery_config.stale_stream_recovery_cooldown_secs, 45);
         assert_eq!(recovery_config.stale_stream_max_targeted_resubscribes, 5);
+        assert_eq!(recovery_config.book_snapshot_timeout_secs, 42);
+    });
+}
+
+#[rstest]
+fn test_hyperliquid_book_feed_python_configuration() {
+    use nautilus_hyperliquid::config::HyperliquidBookFeed;
+    use pyo3::{exceptions::PyValueError, types::PyDict};
+
+    Python::initialize();
+    Python::attach(|py| {
+        let module = register_hyperliquid_python_module(py);
+        let cls = module.getattr("HyperliquidDataClientConfig").unwrap();
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("book_feed", "l2").unwrap();
+        let obj = cls.call((), Some(&kwargs)).unwrap();
+        let config: HyperliquidDataClientConfig = obj.extract().unwrap();
+        assert_eq!(config.book_feed, HyperliquidBookFeed::L2);
+        assert_eq!(
+            obj.getattr("book_feed")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "l2"
+        );
+        let default = cls.call0().unwrap();
+        assert_eq!(
+            default
+                .getattr("book_feed")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "l2Book"
+        );
+        kwargs.set_item("book_feed", py.None()).unwrap();
+        let explicit_none: HyperliquidDataClientConfig =
+            cls.call((), Some(&kwargs)).unwrap().extract().unwrap();
+        assert_eq!(explicit_none.book_feed, HyperliquidBookFeed::L2Book);
+        kwargs.set_item("book_feed", "fast").unwrap();
+        let error = cls.call((), Some(&kwargs)).unwrap_err();
+        assert!(error.is_instance_of::<PyValueError>(py));
+    });
+}
+
+#[rstest]
+fn test_hyperliquid_data_config_accepts_instrument_provider() {
+    Python::initialize();
+
+    Python::attach(|py| {
+        let filters = PyDict::new(py);
+        filters.set_item("symbols", vec!["BTC-USD-PERP"]).unwrap();
+        let provider_kwargs = PyDict::new(py);
+        provider_kwargs.set_item("filters", filters).unwrap();
+        let provider = py
+            .get_type::<InstrumentProviderConfig>()
+            .call((), Some(&provider_kwargs))
+            .unwrap();
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("instrument_provider", provider).unwrap();
+        let module = register_hyperliquid_python_module(py);
+        let cls = module.getattr("HyperliquidDataClientConfig").unwrap();
+        let obj = cls.call((), Some(&kwargs)).unwrap();
+        let config: HyperliquidDataClientConfig = obj.extract().unwrap();
+        let exposed: InstrumentProviderConfig = obj
+            .getattr("instrument_provider")
+            .unwrap()
+            .extract()
+            .unwrap();
+
+        assert_eq!(
+            config.instrument_provider.filters,
+            [("symbols".to_string(), json!(["BTC-USD-PERP"]))].into()
+        );
+        assert_eq!(exposed, config.instrument_provider);
     });
 }
 
@@ -191,7 +269,7 @@ fn assert_data_factory_extracts_from_python_object(py: Python<'_>) {
         .downcast_ref::<HyperliquidDataClientConfig>()
         .expect("data config should downcast");
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let clock = Rc::new(RefCell::new(TestClock::new()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let client = extracted_factory
         .create(
             "HYPERLIQUID-DATA-EXTRACTED",
@@ -228,6 +306,7 @@ fn assert_exec_factory_extracts_from_python_object(py: Python<'_>) {
             account_id,
             private_key: Some(SMOKE_PRIVATE_KEY.into()),
             environment: HyperliquidEnvironment::Testnet,
+            scheduled_cancel_timeout_secs: Some(60),
             ..HyperliquidExecutionClientConfig::default()
         },
     )
@@ -252,7 +331,7 @@ fn assert_exec_factory_extracts_from_python_object(py: Python<'_>) {
             "HYPERLIQUID-EXEC-EXTRACTED",
             extracted_config.as_ref(),
             cache.into(),
-            Rc::new(RefCell::new(TestClock::new())),
+            Rc::new(RefCell::new(VirtualClock::new())),
         )
         .expect("extracted factory should create exec client");
 
@@ -262,6 +341,7 @@ fn assert_exec_factory_extracts_from_python_object(py: Python<'_>) {
         "HyperliquidExecutionClientConfig"
     );
     assert_eq!(hyperliquid_config.account_id, account_id);
+    assert_eq!(hyperliquid_config.scheduled_cancel_timeout_secs, Some(60));
     assert_eq!(
         client.client_id(),
         ClientId::from("HYPERLIQUID-EXEC-EXTRACTED")

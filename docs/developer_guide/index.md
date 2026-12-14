@@ -2,7 +2,7 @@
 
 Guidance on developing and extending NautilusTrader, or contributing back to the project.
 
-NautilusTrader uses a **Rust core with Python bindings** architecture:
+NautilusTrader has a **Rust core with Python bindings**:
 
 - **Rust** handles networking, data parsing, order matching, and other performance-critical operations.
 - **Python** provides the user-facing API for strategy development, configuration, and system integration.
@@ -20,6 +20,7 @@ This approach combines Python's simplicity and ecosystem with Rust's performance
 - [Shell](shell.md)
 - [Rust](rust.md)
 - [Python](python.md)
+- [Python Stub Generation](spec_python_stubs.md)
 - [Testing](testing.md)
 - [Test Datasets](test_datasets.md)
 - [Docs Style](docs.md)

@@ -21,10 +21,14 @@ use nautilus_common::{
     cache::CacheConfig, enums::Environment, logging::logger::LoggerConfig,
     msgbus::MessageBusConfig, python::config_error_to_pyvalue_err,
 };
-use nautilus_core::{UUID4, UnixNanos, python::to_pyvalue_err};
+use nautilus_core::{
+    UUID4, UnixNanos,
+    python::{to_pytype_err, to_pyvalue_err},
+};
 use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_execution::{
     engine::config::ExecutionEngineConfig,
+    matching_engine::config::OrderPriorityResetPolicy,
     python::{
         fee::{fee_model_any_to_pyobject, pyobject_to_fee_model_any},
         fill::{fill_model_any_to_pyobject, pyobject_to_fill_model_any},
@@ -32,28 +36,26 @@ use nautilus_execution::{
     },
 };
 use nautilus_model::{
-    accounts::margin_model::MarginModelAny,
     data::BarSpecification,
     enums::{AccountType, BookType, OmsType, OtoTriggerMode},
     identifiers::{ClientId, InstrumentId, TraderId},
+    python::{
+        account::margin_model::{margin_model_any_to_pyobject, pyobject_to_margin_model_any},
+        data::PyNautilusDataType,
+    },
     types::Currency,
 };
-use nautilus_persistence::config::DataCatalogConfig;
+use nautilus_persistence::config::{DataCatalogConfig, StreamingConfig};
 use nautilus_portfolio::config::PortfolioConfig;
 use nautilus_risk::engine::config::RiskEngineConfig;
-use nautilus_system::config::StreamingConfig;
 use nautilus_trading::ImportableControllerConfig;
-use pyo3::{Bound, IntoPyObjectExt, Py, PyAny, PyResult, Python, types::PyAnyMethods};
+use pyo3::{Bound, Py, PyAny, PyResult, Python, types::PyAnyMethods};
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
-use super::{
-    engine::pyobject_to_margin_model_any,
-    modules::{pyobject_to_simulation_module_any, simulation_module_any_to_pyobject},
-};
+use super::modules::{pyobject_to_simulation_module_any, simulation_module_any_to_pyobject};
 use crate::config::{
     BacktestDataConfig, BacktestEngineConfig, BacktestRunConfig, BacktestVenueConfig,
-    NautilusDataType,
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -68,12 +70,11 @@ impl BacktestEngineConfig {
         shutdown_on_error = None,
         bypass_logging = None,
         run_analysis = None,
-        timeout_connection = None,
-        timeout_reconciliation = None,
-        timeout_portfolio = None,
-        timeout_disconnection = None,
-        delay_post_stop = None,
-        timeout_shutdown = None,
+        timeout_connection_secs = None,
+        timeout_reconciliation_secs = None,
+        timeout_portfolio_secs = None,
+        timeout_disconnection_secs = None,
+        delay_post_stop_secs = None,
         logging = None,
         instance_id = None,
         cache = None,
@@ -94,12 +95,11 @@ impl BacktestEngineConfig {
         shutdown_on_error: Option<bool>,
         bypass_logging: Option<bool>,
         run_analysis: Option<bool>,
-        timeout_connection: Option<u64>,
-        timeout_reconciliation: Option<u64>,
-        timeout_portfolio: Option<u64>,
-        timeout_disconnection: Option<u64>,
-        delay_post_stop: Option<u64>,
-        timeout_shutdown: Option<u64>,
+        timeout_connection_secs: Option<u64>,
+        timeout_reconciliation_secs: Option<u64>,
+        timeout_portfolio_secs: Option<u64>,
+        timeout_disconnection_secs: Option<u64>,
+        delay_post_stop_secs: Option<u64>,
         logging: Option<LoggerConfig>,
         instance_id: Option<UUID4>,
         cache: Option<CacheConfig>,
@@ -121,12 +121,11 @@ impl BacktestEngineConfig {
             shutdown_on_error: shutdown_on_error.unwrap_or(defaults.shutdown_on_error),
             bypass_logging: bypass_logging.unwrap_or(defaults.bypass_logging),
             run_analysis: run_analysis.unwrap_or(defaults.run_analysis),
-            timeout_connection: Duration::from_secs(timeout_connection.unwrap_or(60)),
-            timeout_reconciliation: Duration::from_secs(timeout_reconciliation.unwrap_or(30)),
-            timeout_portfolio: Duration::from_secs(timeout_portfolio.unwrap_or(10)),
-            timeout_disconnection: Duration::from_secs(timeout_disconnection.unwrap_or(10)),
-            delay_post_stop: Duration::from_secs(delay_post_stop.unwrap_or(10)),
-            timeout_shutdown: Duration::from_secs(timeout_shutdown.unwrap_or(5)),
+            timeout_connection: Duration::from_secs(timeout_connection_secs.unwrap_or(60)),
+            timeout_reconciliation: Duration::from_secs(timeout_reconciliation_secs.unwrap_or(30)),
+            timeout_portfolio: Duration::from_secs(timeout_portfolio_secs.unwrap_or(10)),
+            timeout_disconnection: Duration::from_secs(timeout_disconnection_secs.unwrap_or(10)),
+            delay_post_stop: Duration::from_secs(delay_post_stop_secs.unwrap_or(10)),
             logging: logging.unwrap_or_default(),
             instance_id,
             cache,
@@ -178,39 +177,33 @@ impl BacktestEngineConfig {
     }
 
     #[getter]
-    #[pyo3(name = "timeout_connection")]
-    fn py_timeout_connection(&self) -> f64 {
+    #[pyo3(name = "timeout_connection_secs")]
+    fn py_timeout_connection_secs(&self) -> f64 {
         self.timeout_connection.as_secs_f64()
     }
 
     #[getter]
-    #[pyo3(name = "timeout_reconciliation")]
-    fn py_timeout_reconciliation(&self) -> f64 {
+    #[pyo3(name = "timeout_reconciliation_secs")]
+    fn py_timeout_reconciliation_secs(&self) -> f64 {
         self.timeout_reconciliation.as_secs_f64()
     }
 
     #[getter]
-    #[pyo3(name = "timeout_portfolio")]
-    fn py_timeout_portfolio(&self) -> f64 {
+    #[pyo3(name = "timeout_portfolio_secs")]
+    fn py_timeout_portfolio_secs(&self) -> f64 {
         self.timeout_portfolio.as_secs_f64()
     }
 
     #[getter]
-    #[pyo3(name = "timeout_disconnection")]
-    fn py_timeout_disconnection(&self) -> f64 {
+    #[pyo3(name = "timeout_disconnection_secs")]
+    fn py_timeout_disconnection_secs(&self) -> f64 {
         self.timeout_disconnection.as_secs_f64()
     }
 
     #[getter]
-    #[pyo3(name = "delay_post_stop")]
-    fn py_delay_post_stop(&self) -> f64 {
+    #[pyo3(name = "delay_post_stop_secs")]
+    fn py_delay_post_stop_secs(&self) -> f64 {
         self.delay_post_stop.as_secs_f64()
-    }
-
-    #[getter]
-    #[pyo3(name = "timeout_shutdown")]
-    fn py_timeout_shutdown(&self) -> f64 {
-        self.timeout_shutdown.as_secs_f64()
     }
 
     #[getter]
@@ -314,15 +307,16 @@ impl BacktestVenueConfig {
         base_currency = None,
         default_leverage = None,
         leverages = None,
-        margin_model = None,
-        modules = None,
         fill_model = None,
-        latency_model = None,
         fee_model = None,
+        margin_model = None,
+        latency_model = None,
+        modules = None,
         price_protection_points = None,
         liquidation_enabled = None,
         liquidation_trigger_ratio = None,
         liquidation_cancel_open_orders = None,
+        order_priority_reset_policy = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -356,15 +350,16 @@ impl BacktestVenueConfig {
         base_currency: Option<Currency>,
         default_leverage: Option<Decimal>,
         leverages: Option<HashMap<InstrumentId, Decimal>>,
-        margin_model: Option<Py<PyAny>>,
-        modules: Option<Vec<Py<PyAny>>>,
         fill_model: Option<Py<PyAny>>,
-        latency_model: Option<Py<PyAny>>,
         fee_model: Option<Py<PyAny>>,
+        margin_model: Option<Py<PyAny>>,
+        latency_model: Option<Py<PyAny>>,
+        modules: Option<Vec<Py<PyAny>>>,
         price_protection_points: Option<u32>,
         liquidation_enabled: Option<bool>,
         liquidation_trigger_ratio: Option<f64>,
         liquidation_cancel_open_orders: Option<bool>,
+        order_priority_reset_policy: Option<OrderPriorityResetPolicy>,
     ) -> pyo3::PyResult<Self> {
         let oms_type = enum_from_python(oms_type)?;
         let account_type = enum_from_python(account_type)?;
@@ -373,9 +368,22 @@ impl BacktestVenueConfig {
             .transpose()?
             .unwrap_or(BookType::L1_MBP);
         let oto_trigger_mode = oto_trigger_mode.map(enum_from_python).transpose()?;
-        let margin_model = margin_model
-            .map(|obj| Python::attach(|py| pyobject_to_margin_model_any(py, obj.bind(py))))
+        let fill_model = fill_model
+            .map(|obj| Python::attach(|py| pyobject_to_fill_model_any(obj.bind(py))))
             .transpose()?;
+
+        let fee_model = fee_model
+            .map(|obj| Python::attach(|py| pyobject_to_fee_model_any(obj.bind(py))))
+            .transpose()?;
+
+        let margin_model = margin_model
+            .map(|obj| Python::attach(|py| pyobject_to_margin_model_any(obj.bind(py))))
+            .transpose()?;
+
+        let latency_model = latency_model
+            .map(|obj| Python::attach(|py| pyobject_to_latency_model_any(obj.bind(py))))
+            .transpose()?;
+
         let modules = modules
             .map(|objs| {
                 objs.into_iter()
@@ -384,15 +392,6 @@ impl BacktestVenueConfig {
             })
             .transpose()?
             .unwrap_or_default();
-        let fill_model = fill_model
-            .map(|obj| Python::attach(|py| pyobject_to_fill_model_any(obj.bind(py))))
-            .transpose()?;
-        let latency_model = latency_model
-            .map(|obj| Python::attach(|py| pyobject_to_latency_model_any(obj.bind(py))))
-            .transpose()?;
-        let fee_model = fee_model
-            .map(|obj| Python::attach(|py| pyobject_to_fee_model_any(obj.bind(py))))
-            .transpose()?;
 
         Self::builder()
             .name(Ustr::from(name))
@@ -415,15 +414,16 @@ impl BacktestVenueConfig {
             .maybe_liquidity_consumption(liquidity_consumption)
             .maybe_allow_cash_borrowing(allow_cash_borrowing)
             .maybe_queue_position(queue_position)
+            .maybe_order_priority_reset_policy(order_priority_reset_policy)
             .maybe_oto_trigger_mode(oto_trigger_mode)
             .maybe_base_currency(base_currency)
             .maybe_default_leverage(default_leverage)
             .maybe_leverages(leverages.map(|m| m.into_iter().collect()))
-            .maybe_margin_model(margin_model)
-            .modules(modules)
             .maybe_fill_model(fill_model)
-            .maybe_latency_model(latency_model)
             .maybe_fee_model(fee_model)
+            .maybe_margin_model(margin_model)
+            .maybe_latency_model(latency_model)
+            .modules(modules)
             .maybe_price_protection_points(price_protection_points)
             .maybe_liquidation_enabled(liquidation_enabled)
             .maybe_liquidation_trigger_ratio(liquidation_trigger_ratio)
@@ -547,6 +547,12 @@ impl BacktestVenueConfig {
     }
 
     #[getter]
+    #[pyo3(name = "order_priority_reset_policy")]
+    fn py_order_priority_reset_policy(&self) -> OrderPriorityResetPolicy {
+        self.order_priority_reset_policy()
+    }
+
+    #[getter]
     #[pyo3(name = "queue_position")]
     fn py_queue_position(&self) -> bool {
         self.queue_position()
@@ -582,27 +588,26 @@ impl BacktestVenueConfig {
     }
 
     #[getter]
-    #[pyo3(name = "margin_model")]
-    fn py_margin_model(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.margin_model()
-            .map(|model| margin_model_any_to_pyobject(py, model))
-            .transpose()
-    }
-
-    #[getter]
-    #[pyo3(name = "modules")]
-    fn py_modules(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        self.modules()
-            .iter()
-            .map(|module| simulation_module_any_to_pyobject(py, module))
-            .collect()
-    }
-
-    #[getter]
     #[pyo3(name = "fill_model")]
     fn py_fill_model(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         self.fill_model()
             .map(|model| fill_model_any_to_pyobject(py, model))
+            .transpose()
+    }
+
+    #[getter]
+    #[pyo3(name = "fee_model")]
+    fn py_fee_model(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.fee_model()
+            .map(|model| fee_model_any_to_pyobject(py, model))
+            .transpose()
+    }
+
+    #[getter]
+    #[pyo3(name = "margin_model")]
+    fn py_margin_model(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.margin_model()
+            .map(|model| margin_model_any_to_pyobject(py, model))
             .transpose()
     }
 
@@ -615,11 +620,12 @@ impl BacktestVenueConfig {
     }
 
     #[getter]
-    #[pyo3(name = "fee_model")]
-    fn py_fee_model(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.fee_model()
-            .map(|model| fee_model_any_to_pyobject(py, model))
-            .transpose()
+    #[pyo3(name = "modules")]
+    fn py_modules(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        self.modules()
+            .iter()
+            .map(|module| simulation_module_any_to_pyobject(py, module))
+            .collect()
     }
 
     #[getter]
@@ -658,10 +664,7 @@ impl BacktestDataConfig {
     #[new]
     #[pyo3(signature = (
         data_type,
-        catalog_path,
-        catalog_fs_protocol = None,
-        catalog_fs_storage_options = None,
-        catalog_fs_rust_storage_options = None,
+        catalog,
         instrument_id = None,
         instrument_ids = None,
         start_time = None,
@@ -672,14 +675,15 @@ impl BacktestDataConfig {
         bar_spec = None,
         bar_types = None,
         optimize_file_loading = None,
+        batch_deltas = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
-        data_type: &str,
-        catalog_path: String,
-        catalog_fs_protocol: Option<String>,
-        catalog_fs_storage_options: Option<HashMap<String, String>>,
-        catalog_fs_rust_storage_options: Option<HashMap<String, String>>,
+        #[gen_stub(override_type(type_repr = "model.NautilusDataType"))] data_type: &Bound<
+            '_,
+            PyAny,
+        >,
+        catalog: DataCatalogConfig,
         instrument_id: Option<InstrumentId>,
         instrument_ids: Option<Vec<InstrumentId>>,
         #[gen_stub(override_type(
@@ -698,22 +702,17 @@ impl BacktestDataConfig {
         bar_spec: Option<BarSpecification>,
         bar_types: Option<Vec<String>>,
         optimize_file_loading: Option<bool>,
+        batch_deltas: Option<bool>,
     ) -> pyo3::PyResult<Self> {
         let data_type = data_type
-            .parse::<NautilusDataType>()
-            .map_err(to_pyvalue_err)?;
+            .extract::<pyo3::PyRef<'_, PyNautilusDataType>>()
+            .map(|data_type| data_type.inner())
+            .map_err(|_| to_pytype_err("data_type must be NautilusDataType"))?;
         let start_time = timestamp_from_python(start_time)?;
         let end_time = timestamp_from_python(end_time)?;
         Self::builder()
             .data_type(data_type)
-            .catalog_path(catalog_path)
-            .maybe_catalog_fs_protocol(catalog_fs_protocol)
-            .maybe_catalog_fs_storage_options(
-                catalog_fs_storage_options.map(|m| m.into_iter().collect()),
-            )
-            .maybe_catalog_fs_rust_storage_options(
-                catalog_fs_rust_storage_options.map(|m| m.into_iter().collect()),
-            )
+            .catalog(catalog)
             .maybe_instrument_id(instrument_id)
             .maybe_instrument_ids(instrument_ids)
             .maybe_start_time(start_time)
@@ -724,52 +723,28 @@ impl BacktestDataConfig {
             .maybe_bar_spec(bar_spec)
             .maybe_bar_types(bar_types)
             .maybe_optimize_file_loading(optimize_file_loading)
+            .maybe_batch_deltas(batch_deltas)
             .build()
             .map_err(config_error_to_pyvalue_err)
     }
 
+    /// Returns the catalog queried for instruments and replay data.
     #[getter]
-    #[pyo3(name = "data_type")]
-    fn py_data_type(&self) -> String {
-        self.data_type().to_string()
+    #[pyo3(name = "catalog")]
+    fn py_catalog(&self) -> DataCatalogConfig {
+        self.catalog().clone()
     }
 
     #[getter]
-    #[pyo3(name = "catalog_path")]
-    fn py_catalog_path(&self) -> &str {
-        self.catalog_path()
+    #[pyo3(name = "data_type")]
+    fn py_data_type(&self) -> PyNautilusDataType {
+        PyNautilusDataType::new(self.data_type().clone())
     }
 
     #[getter]
     #[pyo3(name = "instrument_id")]
     fn py_instrument_id(&self) -> Option<InstrumentId> {
         self.instrument_id()
-    }
-
-    #[getter]
-    #[pyo3(name = "catalog_fs_protocol")]
-    fn py_catalog_fs_protocol(&self) -> Option<&str> {
-        self.catalog_fs_protocol()
-    }
-
-    #[getter]
-    #[pyo3(name = "catalog_fs_storage_option_keys")]
-    fn py_catalog_fs_storage_option_keys(&self) -> Option<Vec<String>> {
-        self.catalog_fs_storage_options().map(|options| {
-            let mut keys = options.keys().cloned().collect::<Vec<_>>();
-            keys.sort_unstable();
-            keys
-        })
-    }
-
-    #[getter]
-    #[pyo3(name = "catalog_fs_rust_storage_option_keys")]
-    fn py_catalog_fs_rust_storage_option_keys(&self) -> Option<Vec<String>> {
-        self.catalog_fs_rust_storage_options().map(|options| {
-            let mut keys = options.keys().cloned().collect::<Vec<_>>();
-            keys.sort_unstable();
-            keys
-        })
     }
 
     #[getter]
@@ -829,6 +804,12 @@ impl BacktestDataConfig {
     #[pyo3(name = "optimize_file_loading")]
     fn py_optimize_file_loading(&self) -> bool {
         self.optimize_file_loading()
+    }
+
+    #[getter]
+    #[pyo3(name = "batch_deltas")]
+    fn py_batch_deltas(&self) -> bool {
+        self.batch_deltas()
     }
 
     fn __repr__(&self) -> String {
@@ -976,9 +957,88 @@ where
         .map_err(to_pyvalue_err)
 }
 
-fn margin_model_any_to_pyobject(py: Python<'_>, model: &MarginModelAny) -> PyResult<Py<PyAny>> {
-    match model {
-        MarginModelAny::Standard(model) => (*model).into_py_any(py),
-        MarginModelAny::Leveraged(model) => (*model).into_py_any(py),
+#[cfg(test)]
+mod tests {
+    use ahash::AHashMap;
+    use nautilus_core::string::secret::SecretString;
+    use nautilus_model::data::NautilusDataType;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn test_data_config_py_new_keeps_catalog_storage_option_values() {
+        Python::initialize();
+
+        let config = Python::attach(|py| {
+            let data_type =
+                Bound::new(py, PyNautilusDataType::new(NautilusDataType::QuoteTick)).unwrap();
+            BacktestDataConfig::py_new(
+                data_type.as_any(),
+                DataCatalogConfig::new("bucket/catalog".to_string(), Some("s3".to_string()), None)
+                    .with_storage_options(Some(AHashMap::from([(
+                        "aws_secret_access_key".to_string(),
+                        SecretString::from("rust-secret"),
+                    )]))),
+                Some(InstrumentId::from("EUR/USD.SIM")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+
+        assert_eq!(
+            config.catalog().fs_rust_storage_options(),
+            Some(&AHashMap::from([(
+                "aws_secret_access_key".to_string(),
+                SecretString::from("rust-secret"),
+            )]))
+        );
+    }
+
+    #[rstest]
+    #[case::default(None, true)]
+    #[case::disabled(Some(false), false)]
+    #[case::enabled(Some(true), true)]
+    fn test_data_config_py_new_sets_batch_deltas(
+        #[case] batch_deltas: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        Python::initialize();
+
+        let config = Python::attach(|py| {
+            let data_type = Bound::new(
+                py,
+                PyNautilusDataType::new(NautilusDataType::OrderBookDelta),
+            )
+            .unwrap();
+            BacktestDataConfig::py_new(
+                data_type.as_any(),
+                DataCatalogConfig::new("catalog".to_string(), None, None),
+                Some(InstrumentId::from("EUR/USD.SIM")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                batch_deltas,
+            )
+            .unwrap()
+        });
+
+        assert_eq!(config.batch_deltas(), expected);
+        assert_eq!(config.py_batch_deltas(), expected);
     }
 }

@@ -21,7 +21,7 @@
 use std::str::FromStr;
 
 use anyhow::Context;
-use nautilus_core::nanos::UnixNanos;
+use nautilus_core::{Params, nanos::UnixNanos};
 use nautilus_model::{
     data::{
         Bar, BarSpecification, BarType, BookOrder, OrderBookDelta, OrderBookDeltas, QuoteTick,
@@ -38,11 +38,12 @@ use nautilus_model::{
         perpetual_contract::PerpetualContract,
     },
     reports::{FillReport, OrderStatusReport},
-    types::{Currency, Money, Price, Quantity},
+    types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
 
+use super::instruments::CONTRACT_TYPE_INFO_KEY;
 use crate::{
     common::{
         consts::BINANCE,
@@ -65,8 +66,8 @@ use crate::{
         },
     },
 };
-const CONTRACT_TYPE_PERPETUAL: &str = "PERPETUAL";
-const CONTRACT_TYPE_TRADIFI_PERPETUAL: &str = "TRADIFI_PERPETUAL";
+pub(crate) const CONTRACT_TYPE_PERPETUAL: &str = "PERPETUAL";
+pub(crate) const CONTRACT_TYPE_TRADIFI_PERPETUAL: &str = "TRADIFI_PERPETUAL";
 const CONTRACT_TYPE_CURRENT_WEEK: &str = "CURRENT_WEEK";
 const CONTRACT_TYPE_NEXT_WEEK: &str = "NEXT_WEEK";
 const CONTRACT_TYPE_CURRENT_MONTH: &str = "CURRENT_MONTH";
@@ -128,6 +129,7 @@ fn parse_tradifi_asset_class(symbol: &BinanceFuturesUsdSymbol) -> anyhow::Result
     match underlying_type {
         "EQUITY" | "CN_EQUITY" | "KR_EQUITY" | "HK_EQUITY" | "PREMARKET" => Ok(AssetClass::Equity),
         "COMMODITY" => Ok(AssetClass::Commodity),
+        "FX" => Ok(AssetClass::FX),
         _ => anyhow::bail!(
             "Unsupported underlying type '{underlying_type}' for TRADIFI_PERPETUAL symbol '{}'",
             symbol.symbol
@@ -253,27 +255,52 @@ pub(crate) fn price_at_precision(price: Price, precision: u8) -> Option<Price> {
     Price::from_decimal_dp(price.as_decimal(), precision).ok()
 }
 
+/// Returns whether an instrument parse error reports a non-trading venue status.
+///
+/// Non-trading symbols are routine in full instrument loads, so callers demote
+/// these skips to debug unless the symbol was explicitly selected.
+#[must_use]
+pub(crate) fn is_not_trading_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains("is not trading"))
+}
+
+/// Returns whether an instrument parse failure should be logged as a warning.
+///
+/// Non-trading skips stay at debug during bulk loads; explicitly selected
+/// symbols and unexpected parse failures honor `log_warnings`.
+#[must_use]
+pub(crate) fn should_warn_on_instrument_parse_error(
+    log_warnings: bool,
+    explicit: bool,
+    error: &anyhow::Error,
+) -> bool {
+    if !explicit && is_not_trading_error(error) {
+        return false;
+    }
+    log_warnings
+}
+
 /// Parses a USD-M Futures symbol definition into a Nautilus futures instrument.
 ///
 /// # Errors
 ///
 /// Returns an error if:
-/// - Required filter values are missing (PRICE_FILTER, LOT_SIZE).
+/// - Required filter values are missing (`PRICE_FILTER`, `LOT_SIZE`).
 /// - Price or quantity values cannot be parsed.
 /// - The contract type is not a supported perpetual or delivery contract.
-/// - A TRADIFI_PERPETUAL underlying type is missing or unsupported.
+/// - A `TRADIFI_PERPETUAL` underlying type is missing or unsupported.
 pub fn parse_usdm_instrument(
     symbol: &BinanceFuturesUsdSymbol,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
-    parse_usdm_instrument_with_fees(symbol, None, None, ts_event, ts_init)
+    parse_usdm_instrument_with_fees(symbol, ts_event, ts_init)
 }
 
 pub(crate) fn parse_usdm_instrument_with_fees(
     symbol: &BinanceFuturesUsdSymbol,
-    maker_fee: Option<Decimal>,
-    taker_fee: Option<Decimal>,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
@@ -281,6 +308,14 @@ pub(crate) fn parse_usdm_instrument_with_fees(
         CryptoPerpetual,
         TradFi(AssetClass),
         Delivery,
+    }
+
+    if symbol.status != BinanceTradingStatus::Trading {
+        anyhow::bail!(
+            "Symbol '{}' is not trading (status: {:?})",
+            symbol.symbol,
+            symbol.status
+        );
     }
 
     let contract_kind = match symbol.contract_type.as_str() {
@@ -298,14 +333,6 @@ pub(crate) fn parse_usdm_instrument_with_fees(
             symbol.symbol,
         ),
     };
-
-    if symbol.status != BinanceTradingStatus::Trading {
-        anyhow::bail!(
-            "Symbol '{}' is not trading (status: {:?})",
-            symbol.symbol,
-            symbol.status
-        );
-    }
 
     let quote_currency = get_currency(symbol.quote_asset.as_str());
     let settlement_currency = get_currency(symbol.margin_asset.as_str());
@@ -335,8 +362,16 @@ pub(crate) fn parse_usdm_instrument_with_fees(
 
     let min_notional = parse_futures_min_notional(&symbol.filters, quote_currency);
 
-    // Default margin (0.1 = 10x leverage)
-    let default_margin = Decimal::new(1, 1);
+    let contract_info = Params::new(
+        [(
+            CONTRACT_TYPE_INFO_KEY.to_owned(),
+            serde_json::Value::from(symbol.contract_type.as_str()),
+        )]
+        .into_iter()
+        .collect(),
+    );
+
+    let margin_maint = Decimal::new(1, 1);
 
     match contract_kind {
         ContractKind::TradFi(asset_class) => {
@@ -358,10 +393,9 @@ pub(crate) fn parse_usdm_instrument_with_fees(
                 .maybe_min_notional(min_notional)
                 .maybe_max_price(max_price)
                 .maybe_min_price(min_price)
-                .margin_init(default_margin)
-                .margin_maint(default_margin)
-                .maybe_maker_fee(maker_fee)
-                .maybe_taker_fee(taker_fee)
+                .margin_init(Decimal::ONE)
+                .margin_maint(margin_maint)
+                .info(contract_info)
                 .ts_event(ts_event)
                 .ts_init(ts_init)
                 .build()?;
@@ -385,10 +419,9 @@ pub(crate) fn parse_usdm_instrument_with_fees(
                 .maybe_min_notional(min_notional)
                 .maybe_max_price(max_price)
                 .maybe_min_price(min_price)
-                .margin_init(default_margin)
-                .margin_maint(default_margin)
-                .maybe_maker_fee(maker_fee)
-                .maybe_taker_fee(taker_fee)
+                .margin_init(Decimal::ONE)
+                .margin_maint(margin_maint)
+                .info(contract_info)
                 .ts_event(ts_event)
                 .ts_init(ts_init)
                 .build()
@@ -417,10 +450,9 @@ pub(crate) fn parse_usdm_instrument_with_fees(
                 .maybe_min_notional(min_notional)
                 .maybe_max_price(max_price)
                 .maybe_min_price(min_price)
-                .margin_init(default_margin)
-                .margin_maint(default_margin)
-                .maybe_maker_fee(maker_fee)
-                .maybe_taker_fee(taker_fee)
+                .margin_init(Decimal::ONE)
+                .margin_maint(margin_maint)
+                .info(contract_info)
                 .ts_event(ts_event)
                 .ts_init(ts_init)
                 .build()
@@ -437,7 +469,7 @@ pub(crate) fn parse_usdm_instrument_with_fees(
 /// # Errors
 ///
 /// Returns an error if:
-/// - Required filter values are missing (PRICE_FILTER, LOT_SIZE).
+/// - Required filter values are missing (`PRICE_FILTER`, `LOT_SIZE`).
 /// - Price or quantity values cannot be parsed.
 /// - The contract type is not a supported perpetual or quarterly delivery contract.
 /// - The contract is not in TRADING status.
@@ -446,13 +478,11 @@ pub fn parse_coinm_instrument(
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
-    parse_coinm_instrument_with_fees(symbol, None, None, ts_event, ts_init)
+    parse_coinm_instrument_with_fees(symbol, ts_event, ts_init)
 }
 
 pub(crate) fn parse_coinm_instrument_with_fees(
     symbol: &BinanceFuturesCoinSymbol,
-    maker_fee: Option<Decimal>,
-    taker_fee: Option<Decimal>,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
@@ -512,8 +542,16 @@ pub(crate) fn parse_coinm_instrument_with_fees(
 
     let min_notional = parse_futures_min_notional(&symbol.filters, quote_currency);
 
-    // Default margin (0.1 = 10x leverage)
-    let default_margin = Decimal::new(1, 1);
+    let contract_info = Params::new(
+        [(
+            CONTRACT_TYPE_INFO_KEY.to_owned(),
+            serde_json::Value::from(symbol.contract_type.as_str()),
+        )]
+        .into_iter()
+        .collect(),
+    );
+
+    let margin_maint = Decimal::new(1, 1);
 
     if is_perpetual {
         let instrument = CryptoPerpetual::builder()
@@ -534,10 +572,9 @@ pub(crate) fn parse_coinm_instrument_with_fees(
             .maybe_min_notional(min_notional)
             .maybe_max_price(max_price)
             .maybe_min_price(min_price)
-            .margin_init(default_margin)
-            .margin_maint(default_margin)
-            .maybe_maker_fee(maker_fee)
-            .maybe_taker_fee(taker_fee)
+            .margin_init(Decimal::ONE)
+            .margin_maint(margin_maint)
+            .info(contract_info)
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
@@ -566,10 +603,9 @@ pub(crate) fn parse_coinm_instrument_with_fees(
             .maybe_min_notional(min_notional)
             .maybe_max_price(max_price)
             .maybe_min_price(min_price)
-            .margin_init(default_margin)
-            .margin_maint(default_margin)
-            .maybe_maker_fee(maker_fee)
-            .maybe_taker_fee(taker_fee)
+            .margin_init(Decimal::ONE)
+            .margin_maint(margin_maint)
+            .info(contract_info)
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
@@ -581,6 +617,50 @@ pub(crate) fn parse_coinm_instrument_with_fees(
 /// SBE status value for Trading.
 const SBE_STATUS_TRADING: u8 = 0;
 
+/// Converts an SBE `mantissa * 10^exponent` pair to a [`Decimal`] with exact integer scaling.
+///
+/// # Errors
+///
+/// Returns an error if the magnitude of a negative `exponent` exceeds [`Decimal`]'s maximum scale of 28, or if
+/// scaling by a positive exponent overflows. The conversion does not wrap and does not replace a
+/// nonzero mantissa with zero.
+pub(crate) fn sbe_mantissa_to_decimal(mantissa: i64, exponent: i8) -> anyhow::Result<Decimal> {
+    if exponent >= 0 {
+        let mut value = Decimal::from(mantissa);
+        for _ in 0..exponent {
+            value = value.checked_mul(Decimal::TEN).ok_or_else(|| {
+                anyhow::anyhow!("decimal overflow for mantissa {mantissa}, exponent {exponent}")
+            })?;
+        }
+
+        Ok(value)
+    } else {
+        let scale = u32::from(exponent.unsigned_abs());
+        Decimal::try_new(mantissa, scale).map_err(|e| {
+            anyhow::anyhow!("invalid decimal for mantissa {mantissa}, exponent {exponent}: {e}")
+        })
+    }
+}
+
+/// Builds an account balance from free and locked decimals.
+///
+/// # Errors
+///
+/// Returns an error if `free + locked` overflows, or if the total, locked, or derived free amount
+/// cannot be represented as [`Money`] for `currency`.
+pub(crate) fn account_balance_from_free_locked(
+    asset: &str,
+    free: Decimal,
+    locked: Decimal,
+    currency: Currency,
+) -> anyhow::Result<AccountBalance> {
+    let total = free
+        .checked_add(locked)
+        .ok_or_else(|| anyhow::anyhow!("decimal overflow adding free and locked for {asset}"))?;
+    AccountBalance::from_total_and_locked(total, locked, currency)
+        .with_context(|| format!("failed to build account balance for {asset}"))
+}
+
 /// Derives the number of significant decimal places from an SBE mantissa/exponent pair.
 ///
 /// Binance SBE encodes values as `mantissa * 10^exponent` where `exponent` is a global
@@ -589,10 +669,10 @@ const SBE_STATUS_TRADING: u8 = 0;
 ///
 /// # Examples
 ///
-/// - ETHUSDC tick_size: mantissa=1_000_000, exp=-8 → 0.01 → precision=2
-/// - DOGEUSDT tick_size: mantissa=1_000, exp=-8 → 0.00001 → precision=5
-/// - SHIBUSDT tick_size: mantissa=1, exp=-8 → 0.00000001 → precision=8
-/// - BTCTRY tick_size: mantissa=100_000_000, exp=-8 → 1.0 → precision=0
+/// - ETHUSDC `tick_size`: `mantissa=1_000_000`, exp=-8 → 0.01 → precision=2
+/// - DOGEUSDT `tick_size`: `mantissa=1_000`, exp=-8 → 0.00001 → precision=5
+/// - SHIBUSDT `tick_size`: `mantissa=1`, exp=-8 → 0.00000001 → precision=8
+/// - BTCTRY `tick_size`: `mantissa=100_000_000`, exp=-8 → 1.0 → precision=0
 fn sbe_mantissa_precision(mantissa: i64, exponent: i8) -> u8 {
     if mantissa == 0 {
         return 0;
@@ -607,7 +687,7 @@ fn sbe_mantissa_precision(mantissa: i64, exponent: i8) -> u8 {
     (-exponent - trailing_zeros).max(0) as u8
 }
 
-/// Parses an SBE price filter into tick_size, max_price, min_price.
+/// Parses an SBE price filter into `tick_size`, `max_price`, `min_price`.
 fn parse_sbe_price_filter(
     filter: &BinancePriceFilterSbe,
 ) -> anyhow::Result<(Price, Option<Price>, Option<Price>)> {
@@ -639,7 +719,7 @@ fn parse_sbe_price_filter(
     Ok((tick_size, max_price, min_price))
 }
 
-/// Parses an SBE lot size filter into step_size, max_qty, min_qty.
+/// Parses an SBE lot size filter into `step_size`, `max_qty`, `min_qty`.
 fn parse_sbe_lot_size_filter(
     filter: &BinanceLotSizeFilterSbe,
 ) -> anyhow::Result<(Quantity, Option<Quantity>, Option<Quantity>)> {
@@ -674,12 +754,12 @@ fn parse_sbe_lot_size_filter(
     Ok((step_size, max_qty, min_qty))
 }
 
-/// Parses a Binance Spot SBE symbol into a Nautilus CurrencyPair instrument.
+/// Parses a Binance Spot SBE symbol into a Nautilus `CurrencyPair` instrument.
 ///
 /// # Errors
 ///
 /// Returns an error if:
-/// - Required filter values are missing (PRICE_FILTER, LOT_SIZE).
+/// - Required filter values are missing (`PRICE_FILTER`, `LOT_SIZE`).
 /// - Price or quantity values cannot be parsed.
 /// - The symbol is not actively trading.
 pub fn parse_spot_instrument_sbe(
@@ -687,13 +767,11 @@ pub fn parse_spot_instrument_sbe(
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
-    parse_spot_instrument_sbe_with_fees(symbol, None, None, ts_event, ts_init)
+    parse_spot_instrument_sbe_with_fees(symbol, ts_event, ts_init)
 }
 
 pub(crate) fn parse_spot_instrument_sbe_with_fees(
     symbol: &BinanceSymbolSbe,
-    maker_fee: Option<Decimal>,
-    taker_fee: Option<Decimal>,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
@@ -754,8 +832,6 @@ pub(crate) fn parse_spot_instrument_sbe_with_fees(
         .maybe_min_price(min_price)
         .margin_init(default_margin)
         .margin_maint(default_margin)
-        .maybe_maker_fee(maker_fee)
-        .maybe_taker_fee(taker_fee)
         .ts_event(ts_event)
         .ts_init(ts_init)
         .build()
@@ -766,8 +842,6 @@ pub(crate) fn parse_spot_instrument_sbe_with_fees(
 
 pub(crate) fn parse_spot_instrument_json_with_fees(
     symbol: &BinanceSymbolJson,
-    maker_fee: Option<Decimal>,
-    taker_fee: Option<Decimal>,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
@@ -887,8 +961,6 @@ pub(crate) fn parse_spot_instrument_json_with_fees(
         )?)
         .margin_init(Decimal::ONE)
         .margin_maint(Decimal::ONE)
-        .maybe_maker_fee(maker_fee)
-        .maybe_taker_fee(taker_fee)
         .ts_event(ts_event)
         .ts_init(ts_init)
         .build()
@@ -963,7 +1035,7 @@ fn optional_decimal_quantity(
     Ok(Some(Quantity::from_decimal_dp(decimal, precision)?))
 }
 
-/// Parses Binance SBE trades into Nautilus TradeTick objects.
+/// Parses Binance SBE trades into Nautilus `TradeTick` objects.
 ///
 /// Uses mantissa/exponent encoding from SBE to construct proper Price and Quantity.
 ///
@@ -1023,7 +1095,7 @@ pub fn parse_spot_trades_sbe(
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown or absent venue value.
+/// Returns an error if the venue value is unknown or absent.
 pub fn map_order_status_sbe(status: SbeOrderStatus) -> anyhow::Result<OrderStatus> {
     Ok(match status {
         SbeOrderStatus::New => OrderStatus::Accepted,
@@ -1044,13 +1116,15 @@ pub fn map_order_status_sbe(status: SbeOrderStatus) -> anyhow::Result<OrderStatu
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown or absent venue value.
+/// Returns an error if the venue value is unknown or absent.
 pub fn map_order_type_sbe(order_type: SbeOrderType) -> anyhow::Result<OrderType> {
     Ok(match order_type {
         SbeOrderType::Market => OrderType::Market,
         SbeOrderType::Limit | SbeOrderType::LimitMaker => OrderType::Limit,
-        SbeOrderType::StopLoss | SbeOrderType::TakeProfit => OrderType::StopMarket,
-        SbeOrderType::StopLossLimit | SbeOrderType::TakeProfitLimit => OrderType::StopLimit,
+        SbeOrderType::StopLoss => OrderType::StopMarket,
+        SbeOrderType::StopLossLimit => OrderType::StopLimit,
+        SbeOrderType::TakeProfit => OrderType::MarketIfTouched,
+        SbeOrderType::TakeProfitLimit => OrderType::LimitIfTouched,
         SbeOrderType::NonRepresentable | SbeOrderType::NullVal => {
             anyhow::bail!("unknown Binance SBE order type")
         }
@@ -1071,7 +1145,7 @@ pub const fn map_order_side_sbe(side: SbeOrderSide) -> Option<OrderSide> {
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown or absent venue value.
+/// Returns an error if the venue value is unknown or absent.
 pub fn map_time_in_force_sbe(tif: SbeTimeInForce) -> anyhow::Result<TimeInForce> {
     Ok(match tif {
         SbeTimeInForce::Gtc => TimeInForce::Gtc,
@@ -1614,10 +1688,51 @@ mod tests {
     use ustr::Ustr;
 
     use super::*;
-    use crate::common::{
-        consts::BINANCE_NAUTILUS_SPOT_BROKER_ID,
-        enums::{BinanceContractStatus, BinanceTradingStatus},
+    use crate::{
+        common::{
+            consts::BINANCE_NAUTILUS_SPOT_BROKER_ID,
+            enums::{BinanceContractStatus, BinanceTradingStatus},
+            testing::load_fixture_string,
+        },
+        spot::websocket::trading::{
+            parse::parse_spot_exec_report_to_order_status, user_data::BinanceSpotExecutionReport,
+        },
     };
+
+    #[rstest]
+    #[case(SbeOrderType::TakeProfit, "TAKE_PROFIT", OrderType::MarketIfTouched)]
+    #[case(
+        SbeOrderType::TakeProfitLimit,
+        "TAKE_PROFIT_LIMIT",
+        OrderType::LimitIfTouched
+    )]
+    #[case(SbeOrderType::StopLoss, "STOP_LOSS", OrderType::StopMarket)]
+    #[case(SbeOrderType::StopLossLimit, "STOP_LOSS_LIMIT", OrderType::StopLimit)]
+    fn test_sbe_order_type_matches_json_report(
+        #[case] sbe_order_type: SbeOrderType,
+        #[case] json_order_type: &str,
+        #[case] expected: OrderType,
+    ) {
+        let json = load_fixture_string("spot/user_data_json/execution_report_new.json");
+        let mut msg: BinanceSpotExecutionReport = serde_json::from_str(&json).unwrap();
+        msg.order_type = json_order_type.to_string();
+        let report = parse_spot_exec_report_to_order_status(
+            &msg,
+            InstrumentId::from("ETHUSDT.BINANCE"),
+            2,
+            5,
+            sample_account_id(),
+            false,
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.order_type, expected);
+        assert_eq!(
+            map_order_type_sbe(sbe_order_type).unwrap(),
+            report.order_type
+        );
+    }
 
     #[rstest]
     fn test_sbe_order_mappings_reject_unknown_values() {
@@ -1650,8 +1765,9 @@ mod tests {
     #[rstest]
     fn test_quote_to_l1_deltas_maps_all_fields() {
         let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
-        let ts_event = UnixNanos::from(1_700_000_000_000_000_001u64);
-        let ts_init = UnixNanos::from(1_700_000_000_000_000_002u64);
+        let ts_event = UnixNanos::from(1_700_000_000_000_000_001_u64);
+        let ts_init = UnixNanos::from(1_700_000_000_000_000_002_u64);
+
         let quote = QuoteTick::new(
             instrument_id,
             Price::from("42000.01"),
@@ -1709,8 +1825,8 @@ mod tests {
             Price::from("42000.02"),
             Quantity::from("0.00000"),
             Quantity::from("0.00000"),
-            UnixNanos::from(1_700_000_000_000_000_001u64),
-            UnixNanos::from(1_700_000_000_000_000_002u64),
+            UnixNanos::from(1_700_000_000_000_000_001_u64),
+            UnixNanos::from(1_700_000_000_000_000_002_u64),
         );
 
         let actual = quote_to_l1_deltas(quote, 12345);
@@ -1769,8 +1885,8 @@ mod tests {
             symbol: Ustr::from("BTCUSDT"),
             pair: Ustr::from("BTCUSDT"),
             contract_type: "PERPETUAL".to_string(),
-            delivery_date: 4133404800000,
-            onboard_date: 1569398400000,
+            delivery_date: 4_133_404_800_000,
+            onboard_date: 1_569_398_400_000,
             status: BinanceTradingStatus::Trading,
             maint_margin_percent: "2.5000".to_string(),
             required_margin_percent: "5.0000".to_string(),
@@ -1930,28 +2046,15 @@ mod tests {
     ) {
         let decoded = crate::spot::http::parse::decode_exchange_info(wire).unwrap();
         let symbol: BinanceSymbolJson = serde_json::from_str(json).unwrap();
-        let ts_event = UnixNanos::from(123u64);
-        let ts_init = UnixNanos::from(456u64);
-        let maker = Some(dec!(0.00013));
-        let taker = Some(dec!(0.00027));
-        let sbe = parse_spot_instrument_sbe_with_fees(
-            &decoded.symbols[0],
-            maker,
-            taker,
-            ts_event,
-            ts_init,
-        )
-        .unwrap();
-        let json =
-            parse_spot_instrument_json_with_fees(&symbol, maker, taker, ts_event, ts_init).unwrap();
-        let InstrumentAny::CurrencyPair(mut expected) = parse_spot_instrument_sbe_with_fees(
-            &sample_spot_symbol_sbe(),
-            maker,
-            taker,
-            ts_event,
-            ts_init,
-        )
-        .unwrap() else {
+        let ts_event = UnixNanos::from(123_u64);
+        let ts_init = UnixNanos::from(456_u64);
+        let sbe =
+            parse_spot_instrument_sbe_with_fees(&decoded.symbols[0], ts_event, ts_init).unwrap();
+        let json = parse_spot_instrument_json_with_fees(&symbol, ts_event, ts_init).unwrap();
+        let InstrumentAny::CurrencyPair(mut expected) =
+            parse_spot_instrument_sbe_with_fees(&sample_spot_symbol_sbe(), ts_event, ts_init)
+                .unwrap()
+        else {
             panic!("Expected CurrencyPair")
         };
         let rules = decoded.symbols[0].filters.notional_filters.clone();
@@ -2014,8 +2117,6 @@ mod tests {
         let symbol = serde_json::from_value(value).unwrap();
         let result = parse_spot_instrument_json_with_fees(
             &symbol,
-            None,
-            None,
             UnixNanos::default(),
             UnixNanos::default(),
         );
@@ -2047,7 +2148,7 @@ mod tests {
     }
 
     fn sample_spot_instrument() -> InstrumentAny {
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
         parse_spot_instrument_sbe(&sample_spot_symbol_sbe(), ts, ts).unwrap()
     }
 
@@ -2056,9 +2157,40 @@ mod tests {
     }
 
     #[rstest]
+    #[case::usdm_perpetual(BinanceProductType::UsdM, CONTRACT_TYPE_PERPETUAL)]
+    #[case::usdm_delivery(BinanceProductType::UsdM, CONTRACT_TYPE_CURRENT_QUARTER)]
+    #[case::usdm_tradfi(BinanceProductType::UsdM, CONTRACT_TYPE_TRADIFI_PERPETUAL)]
+    #[case::coinm_perpetual(BinanceProductType::CoinM, CONTRACT_TYPE_PERPETUAL)]
+    #[case::coinm_delivery(BinanceProductType::CoinM, CONTRACT_TYPE_CURRENT_QUARTER)]
+    fn test_futures_initial_margin_factor(
+        #[case] product: BinanceProductType,
+        #[case] contract_type: &str,
+    ) {
+        let ts = UnixNanos::default();
+
+        let instrument = if product == BinanceProductType::UsdM {
+            let mut symbol = if contract_type == CONTRACT_TYPE_TRADIFI_PERPETUAL {
+                sample_tradifi_usdm_symbol("XAUUSDT", "XAU", Some("COMMODITY"))
+            } else {
+                sample_usdm_symbol()
+            };
+
+            symbol.contract_type = contract_type.to_string();
+            parse_usdm_instrument(&symbol, ts, ts).unwrap()
+        } else {
+            let mut symbol = sample_coinm_symbol();
+            symbol.contract_type = contract_type.to_string();
+            parse_coinm_instrument(&symbol, ts, ts).unwrap()
+        };
+
+        assert_eq!(instrument.margin_init(), Decimal::ONE);
+        assert_eq!(instrument.margin_maint(), dec!(0.1));
+    }
+
+    #[rstest]
     fn test_parse_usdm_perpetual() {
         let symbol = sample_usdm_symbol();
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let result = parse_usdm_instrument(&symbol, ts, ts);
         assert!(result.is_ok(), "Failed: {:?}", result.err());
@@ -2084,31 +2216,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_usdm_perpetual_populates_fees() {
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
-        let instrument = parse_usdm_instrument_with_fees(
-            &sample_usdm_symbol(),
-            Some(dec!(0.00016)),
-            Some(dec!(0.0004)),
-            ts,
-            ts,
-        )
-        .unwrap();
-        let InstrumentAny::CryptoPerpetual(perpetual) = instrument else {
-            panic!("expected CryptoPerpetual, was {instrument:?}");
-        };
-
-        assert_eq!(perpetual.maker_fee, dec!(0.00016));
-        assert_eq!(perpetual.taker_fee, dec!(0.0004));
-    }
-
-    #[rstest]
     #[case::equity("SNDKUSDT", "SNDK", "EQUITY", AssetClass::Equity)]
     #[case::chinese_equity("UNITREEUSDT", "UNITREE", "CN_EQUITY", AssetClass::Equity)]
     #[case::korean_equity("005930USDT", "005930", "KR_EQUITY", AssetClass::Equity)]
     #[case::hong_kong_equity("0700USDT", "0700", "HK_EQUITY", AssetClass::Equity)]
     #[case::premarket("SPCXUSDT", "SPCX", "PREMARKET", AssetClass::Equity)]
     #[case::commodity("XAUUSDT", "XAU", "COMMODITY", AssetClass::Commodity)]
+    #[case::fx("USDBRLUSDT", "USDBRL", "FX", AssetClass::FX)]
     fn test_parse_usdm_tradifi_perpetual(
         #[case] raw_symbol: &str,
         #[case] underlying: &str,
@@ -2116,7 +2230,7 @@ mod tests {
         #[case] expected_asset_class: AssetClass,
     ) {
         let symbol = sample_tradifi_usdm_symbol(raw_symbol, underlying, Some(underlying_type));
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let instrument = parse_usdm_instrument(&symbol, ts, ts).unwrap();
         match instrument {
@@ -2154,7 +2268,7 @@ mod tests {
         #[case] expected_error: &str,
     ) {
         let symbol = sample_tradifi_usdm_symbol("SNDKUSDT", "SNDK", underlying_type);
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let error = parse_usdm_instrument(&symbol, ts, ts).unwrap_err();
         assert_eq!(error.to_string(), expected_error);
@@ -2173,7 +2287,7 @@ mod tests {
         symbol.contract_type = contract_type.to_string();
         symbol.onboard_date = 1_774_598_400_000;
         symbol.delivery_date = 1_790_323_200_000;
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let result = parse_usdm_instrument(&symbol, ts, ts).unwrap();
         let InstrumentAny::CryptoFuture(future) = result else {
@@ -2217,7 +2331,7 @@ mod tests {
     fn test_parse_usdm_unsupported_contract_type_fails() {
         let mut symbol = sample_usdm_symbol();
         symbol.contract_type = "UNKNOWN".to_string();
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let error = parse_usdm_instrument(&symbol, ts, ts).unwrap_err();
 
@@ -2237,7 +2351,7 @@ mod tests {
             "maxQty": "1000",
             "minQty": "0.001"
         })];
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let result = parse_usdm_instrument(&symbol, ts, ts);
         assert!(result.is_err());
@@ -2252,7 +2366,7 @@ mod tests {
     #[rstest]
     fn test_parse_coinm_perpetual() {
         let symbol = sample_coinm_symbol();
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let result = parse_coinm_instrument(&symbol, ts, ts).unwrap();
 
@@ -2276,28 +2390,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_coinm_delivery_populates_fees() {
-        let mut symbol = sample_coinm_symbol();
-        symbol.symbol = Ustr::from("BTCUSD_260925");
-        symbol.contract_type = CONTRACT_TYPE_CURRENT_QUARTER.to_string();
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
-        let instrument = parse_coinm_instrument_with_fees(
-            &symbol,
-            Some(dec!(0.00014)),
-            Some(dec!(0.00035)),
-            ts,
-            ts,
-        )
-        .unwrap();
-        let InstrumentAny::CryptoFuture(future) = instrument else {
-            panic!("expected CryptoFuture, was {instrument:?}");
-        };
-
-        assert_eq!(future.maker_fee, dec!(0.00014));
-        assert_eq!(future.taker_fee, dec!(0.00035));
-    }
-
-    #[rstest]
     #[case::current_quarter(CONTRACT_TYPE_CURRENT_QUARTER)]
     #[case::next_quarter(CONTRACT_TYPE_NEXT_QUARTER)]
     fn test_parse_coinm_delivery(#[case] contract_type: &str) {
@@ -2306,7 +2398,7 @@ mod tests {
         symbol.contract_type = contract_type.to_string();
         symbol.onboard_date = 1_774_598_400_000;
         symbol.delivery_date = 1_790_323_200_000;
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let result = parse_coinm_instrument(&symbol, ts, ts).unwrap();
         let InstrumentAny::CryptoFuture(future) = result else {
@@ -2343,7 +2435,7 @@ mod tests {
     fn test_parse_coinm_month_contract_fails() {
         let mut symbol = sample_coinm_symbol();
         symbol.contract_type = CONTRACT_TYPE_CURRENT_MONTH.to_string();
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let error = parse_coinm_instrument(&symbol, ts, ts).unwrap_err();
 
@@ -2357,7 +2449,7 @@ mod tests {
     #[rstest]
     fn test_parse_spot_instrument_sbe() {
         let symbol = sample_spot_symbol_sbe();
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         let result = parse_spot_instrument_sbe(&symbol, ts, ts).unwrap();
 
@@ -2375,22 +2467,83 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_spot_instrument_populates_fees() {
-        let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
-        let instrument = parse_spot_instrument_sbe_with_fees(
-            &sample_spot_symbol_sbe(),
-            Some(dec!(0.0008)),
-            Some(dec!(0.0011)),
-            ts,
-            ts,
-        )
-        .unwrap();
-        let InstrumentAny::CurrencyPair(pair) = instrument else {
-            panic!("expected CurrencyPair, was {instrument:?}");
-        };
+    fn test_not_trading_parse_errors_stay_debug_for_bulk_loads() {
+        let mut symbol = sample_spot_symbol_sbe();
+        symbol.status = 3;
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
+        let error = parse_spot_instrument_sbe(&symbol, ts, ts).unwrap_err();
 
-        assert_eq!(pair.maker_fee, dec!(0.0008));
-        assert_eq!(pair.taker_fee, dec!(0.0011));
+        assert!(is_not_trading_error(&error));
+        assert!(!should_warn_on_instrument_parse_error(true, false, &error));
+        assert!(should_warn_on_instrument_parse_error(true, true, &error));
+    }
+
+    #[rstest]
+    #[case::delivering(BinanceTradingStatus::Delivering, "CURRENT_QUARTER DELIVERING", None)]
+    #[case::pending_tradifi(
+        BinanceTradingStatus::PendingTrading,
+        "TRADIFI_PERPETUAL",
+        Some("COIN")
+    )]
+    fn test_usdm_non_trading_skips_warn_only_for_explicit_symbols(
+        #[case] status: BinanceTradingStatus,
+        #[case] contract_type: &str,
+        #[case] underlying_type: Option<&str>,
+    ) {
+        let mut symbol = sample_usdm_symbol();
+        symbol.status = status;
+        symbol.contract_type = contract_type.to_string();
+        symbol.underlying_type = underlying_type.map(str::to_string);
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
+
+        let error = parse_usdm_instrument(&symbol, ts, ts).unwrap_err();
+
+        assert!(
+            !should_warn_on_instrument_parse_error(true, false, &error),
+            "Unexpected warning in bulk load: {error}"
+        );
+        assert!(should_warn_on_instrument_parse_error(true, true, &error));
+    }
+
+    #[rstest]
+    fn test_all_producers_emit_detectable_not_trading_errors() {
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
+
+        let mut sbe = sample_spot_symbol_sbe();
+        sbe.status = 3;
+        let sbe_err = parse_spot_instrument_sbe(&sbe, ts, ts).unwrap_err();
+
+        let json = BinanceSymbolJson {
+            symbol: "ETHUSDT".to_string(),
+            status: "BREAK".to_string(),
+            base_asset: "ETH".to_string(),
+            quote_asset: "USDT".to_string(),
+            base_asset_precision: 8,
+            quote_asset_precision: 8,
+            filters: Vec::new(),
+        };
+        let json_err = parse_spot_instrument_json_with_fees(&json, ts, ts).unwrap_err();
+
+        let mut usdm = sample_usdm_symbol();
+        usdm.status = BinanceTradingStatus::Halt;
+        let usdm_err = parse_usdm_instrument(&usdm, ts, ts).unwrap_err();
+
+        let mut coinm = sample_coinm_symbol();
+        coinm.contract_status = Some(BinanceContractStatus::TradingHalt);
+        let coinm_err = parse_coinm_instrument(&coinm, ts, ts).unwrap_err();
+
+        for error in [&sbe_err, &json_err, &usdm_err, &coinm_err] {
+            assert!(is_not_trading_error(error), "undetected: {error}");
+        }
+    }
+
+    #[rstest]
+    fn test_unexpected_parse_errors_honor_log_warnings() {
+        let error = anyhow::anyhow!("Missing PRICE_FILTER in symbol filters");
+
+        assert!(!is_not_trading_error(&error));
+        assert!(should_warn_on_instrument_parse_error(true, false, &error));
+        assert!(!should_warn_on_instrument_parse_error(false, true, &error));
     }
 
     #[rstest]
@@ -2420,7 +2573,8 @@ mod tests {
                 },
             ],
         };
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let result = parse_spot_trades_sbe(&trades, &instrument, ts_init).unwrap();
 
@@ -2432,14 +2586,23 @@ mod tests {
         assert_eq!(result[0].trade_id, TradeId::new("1"));
         assert_eq!(
             result[0].ts_event,
-            UnixNanos::from(1_700_000_000_000_000_000u64)
+            UnixNanos::from(1_700_000_000_000_000_000_u64)
         );
         assert_eq!(result[0].ts_init, ts_init);
         assert_eq!(result[1].aggressor_side, AggressorSide::Sell);
     }
 
     #[rstest]
-    fn test_parse_order_status_report_sbe() {
+    #[case(SbeOrderType::LimitMaker, OrderType::Limit, None)]
+    #[case(SbeOrderType::TakeProfit, OrderType::MarketIfTouched, Some(12_000))]
+    #[case(SbeOrderType::TakeProfitLimit, OrderType::LimitIfTouched, Some(12_000))]
+    #[case(SbeOrderType::StopLoss, OrderType::StopMarket, Some(12_000))]
+    #[case(SbeOrderType::StopLossLimit, OrderType::StopLimit, Some(12_000))]
+    fn test_parse_order_status_report_sbe(
+        #[case] order_type: SbeOrderType,
+        #[case] expected: OrderType,
+        #[case] stop_price_mantissa: Option<i64>,
+    ) {
         let instrument = sample_spot_instrument();
         let order = BinanceOrderResponse {
             price_exponent: -2,
@@ -2452,9 +2615,9 @@ mod tests {
             cummulative_quote_qty_mantissa: 123_450_000,
             status: SbeOrderStatus::PartiallyFilled,
             time_in_force: SbeTimeInForce::Gtc,
-            order_type: SbeOrderType::LimitMaker,
+            order_type,
             side: SbeOrderSide::Buy,
-            stop_price_mantissa: None,
+            stop_price_mantissa,
             iceberg_qty_mantissa: None,
             time: 1_700_000_000_000_000,
             update_time: 1_700_000_000_100_000,
@@ -2467,7 +2630,8 @@ mod tests {
             symbol: "ETHUSDT".to_string(),
             expiry_reason: None,
         };
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let report = parse_order_status_report_sbe(
             &order,
@@ -2486,27 +2650,42 @@ mod tests {
         );
         assert_eq!(report.venue_order_id, VenueOrderId::new("42"));
         assert_eq!(report.order_side, OrderSide::Buy.into());
-        assert_eq!(report.order_type, OrderType::Limit);
+        assert_eq!(report.order_type, expected);
         assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
         assert_eq!(report.quantity.as_f64(), 2.5);
         assert_eq!(report.filled_qty.as_f64(), 1.0);
         assert_eq!(report.order_list_id, Some(OrderListId::new("77")));
         assert_eq!(report.price, Some(Price::new(123.45, 2)));
         assert_eq!(report.avg_px.unwrap().to_string(), "123.45");
-        assert!(report.post_only);
+        assert_eq!(report.post_only, order_type == SbeOrderType::LimitMaker);
+        assert_eq!(
+            report.trigger_price,
+            stop_price_mantissa.map(|_| Price::from("120.00"))
+        );
+        assert_eq!(
+            report.trigger_type,
+            stop_price_mantissa.map(|_| TriggerType::LastPrice)
+        );
         assert_eq!(
             report.ts_accepted,
-            UnixNanos::from(1_700_000_000_000_000_000u64)
+            UnixNanos::from(1_700_000_000_000_000_000_u64)
         );
         assert_eq!(
             report.ts_last,
-            UnixNanos::from(1_700_000_000_100_000_000u64)
+            UnixNanos::from(1_700_000_000_100_000_000_u64)
         );
         assert_eq!(report.ts_init, ts_init);
     }
 
     #[rstest]
-    fn test_parse_new_order_response_sbe() {
+    #[case(SbeOrderType::TakeProfit, OrderType::MarketIfTouched)]
+    #[case(SbeOrderType::TakeProfitLimit, OrderType::LimitIfTouched)]
+    #[case(SbeOrderType::StopLoss, OrderType::StopMarket)]
+    #[case(SbeOrderType::StopLossLimit, OrderType::StopLimit)]
+    fn test_parse_new_order_response_sbe(
+        #[case] order_type: SbeOrderType,
+        #[case] expected: OrderType,
+    ) {
         let instrument = sample_spot_instrument();
         let response = BinanceNewOrderResponse {
             price_exponent: -2,
@@ -2520,7 +2699,7 @@ mod tests {
             cummulative_quote_qty_mantissa: 60_500_000,
             status: SbeOrderStatus::New,
             time_in_force: SbeTimeInForce::Gtc,
-            order_type: SbeOrderType::StopLossLimit,
+            order_type,
             side: SbeOrderSide::Sell,
             stop_price_mantissa: Some(12_000),
             working_time: Some(1_700_000_000_000_000),
@@ -2531,7 +2710,8 @@ mod tests {
             fills: vec![],
             expiry_reason: None,
         };
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let report = parse_new_order_response_sbe(
             &response,
@@ -2550,7 +2730,7 @@ mod tests {
         );
         assert_eq!(report.venue_order_id, VenueOrderId::new("99"));
         assert_eq!(report.order_side, OrderSide::Sell.into());
-        assert_eq!(report.order_type, OrderType::StopLimit);
+        assert_eq!(report.order_type, expected);
         assert_eq!(report.order_status, OrderStatus::Accepted);
         assert_eq!(report.quantity.as_f64(), 2.0);
         assert_eq!(report.filled_qty.as_f64(), 0.5);
@@ -2564,11 +2744,11 @@ mod tests {
         assert!(!report.post_only);
         assert_eq!(
             report.ts_accepted,
-            UnixNanos::from(1_700_000_000_000_000_000u64)
+            UnixNanos::from(1_700_000_000_000_000_000_u64)
         );
         assert_eq!(
             report.ts_last,
-            UnixNanos::from(1_700_000_000_000_000_000u64)
+            UnixNanos::from(1_700_000_000_000_000_000_u64)
         );
     }
 
@@ -2593,7 +2773,8 @@ mod tests {
             symbol: "ETHUSDT".to_string(),
             commission_asset: "USDT".to_string(),
         };
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let report = parse_fill_report_sbe(
             &trade,
@@ -2615,7 +2796,7 @@ mod tests {
         assert_eq!(report.commission.as_f64(), 0.0001);
         assert_eq!(
             report.ts_event,
-            UnixNanos::from(1_700_000_000_000_000_000u64)
+            UnixNanos::from(1_700_000_000_000_000_000_u64)
         );
         assert_eq!(report.ts_init, ts_init);
         assert!(report.client_order_id.is_none());
@@ -2648,7 +2829,8 @@ mod tests {
                 taker_buy_quote_volume: 9_901_i128.to_le_bytes(),
             }],
         };
-        let ts_init = UnixNanos::from(1_700_000_001_000_000_000u64);
+
+        let ts_init = UnixNanos::from(1_700_000_001_000_000_000_u64);
 
         let bars = parse_klines_to_binance_bars(&klines, bar_type, &instrument, ts_init).unwrap();
 
@@ -2665,7 +2847,7 @@ mod tests {
         assert_eq!(bars[0].taker_buy_quote_volume, dec!(99.01));
         assert_eq!(
             bars[0].ts_event,
-            UnixNanos::from(1_700_000_059_999_000_000u64)
+            UnixNanos::from(1_700_000_059_999_000_000_u64)
         );
         assert_eq!(bars[0].ts_init, ts_init);
     }

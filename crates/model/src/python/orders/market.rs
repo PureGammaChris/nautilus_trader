@@ -18,10 +18,7 @@ use nautilus_core::{
     UUID4,
     python::{
         IntoPyObjectNautilusExt,
-        parsing::{
-            get_optional, get_optional_parsed, get_required, get_required_parsed,
-            get_required_string,
-        },
+        parsing::{get_optional, get_optional_parsed, get_required, get_required_parsed},
         to_pyruntime_err, to_pyvalue_err,
     },
 };
@@ -48,8 +45,8 @@ use crate::{
     types::{Currency, Money, Quantity},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl MarketOrder {
     /// Creates a new `MarketOrder` instance.
     #[new]
@@ -313,46 +310,70 @@ impl MarketOrder {
     #[staticmethod]
     #[pyo3(name = "from_dict")]
     fn py_from_dict(values: &Bound<'_, PyDict>) -> PyResult<Self> {
-        let trader_id = TraderId::from(get_required_string(values, "trader_id")?.as_str());
-        let strategy_id = StrategyId::from(get_required_string(values, "strategy_id")?.as_str());
-        let instrument_id = InstrumentId::from(get_required_string(values, "instrument_id")?);
-        let client_order_id =
-            ClientOrderId::from(get_required_string(values, "client_order_id")?.as_str());
+        let trader_id = get_required_parsed(values, "trader_id", |s| {
+            TraderId::new_checked(s).map_err(|e| e.to_string())
+        })?;
+
+        let strategy_id = get_required_parsed(values, "strategy_id", |s| {
+            StrategyId::new_checked(s).map_err(|e| e.to_string())
+        })?;
+
+        let instrument_id = get_required_parsed(values, "instrument_id", |s| {
+            s.parse::<InstrumentId>().map_err(|e| e.to_string())
+        })?;
+
+        let client_order_id = get_required_parsed(values, "client_order_id", |s| {
+            ClientOrderId::new_checked(s).map_err(|e| e.to_string())
+        })?;
+
         let order_side = get_required_parsed(values, "side", |s| {
             s.parse::<OrderSide>().map_err(|e| e.to_string())
         })?;
-        let quantity = Quantity::from(get_required_string(values, "quantity")?.as_str());
+
+        let quantity = get_required_parsed(values, "quantity", |s| s.parse::<Quantity>())?;
+
         let time_in_force = get_required_parsed(values, "time_in_force", |s| {
             s.parse::<TimeInForce>().map_err(|e| e.to_string())
         })?;
+
         let init_id = get_required_parsed(values, "init_id", |s| s.parse::<UUID4>())?;
         let ts_init = get_required::<u64>(values, "ts_init")?;
         let is_reduce_only = get_required::<bool>(values, "is_reduce_only")?;
         let is_quote_quantity = get_required::<bool>(values, "is_quote_quantity")?;
+
         let contingency_type = get_optional_parsed(values, "contingency_type", |s| {
             s.parse::<ContingencyType>().map_err(|e| e.to_string())
         })?;
+
         let order_list_id = get_optional_parsed(values, "order_list_id", |s| {
-            Ok(OrderListId::from(s.as_str()))
+            OrderListId::new_checked(s).map_err(|e| e.to_string())
         })?;
-        let linked_order_ids =
-            get_optional::<Vec<String>>(values, "linked_order_ids")?.map(|vec| {
-                vec.iter()
-                    .map(|s| ClientOrderId::from(s.as_str()))
-                    .collect()
-            });
+
+        let linked_order_ids = get_optional::<Vec<String>>(values, "linked_order_ids")?
+            .map(|vec| {
+                vec.into_iter()
+                    .map(ClientOrderId::new_checked)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()
+            .map_err(|e| to_pyvalue_err(format!("Failed to parse 'linked_order_ids': {e}")))?;
+
         let parent_order_id = get_optional_parsed(values, "parent_order_id", |s| {
-            Ok(ClientOrderId::from(s.as_str()))
+            ClientOrderId::new_checked(s).map_err(|e| e.to_string())
         })?;
+
         let exec_algorithm_id = get_optional_parsed(values, "exec_algorithm_id", |s| {
-            Ok(ExecAlgorithmId::from(s.as_str()))
+            ExecAlgorithmId::new_checked(s).map_err(|e| e.to_string())
         })?;
+
         let exec_algorithm_params =
             get_optional::<IndexMap<String, String>>(values, "exec_algorithm_params")?
                 .map(str_indexmap_to_ustr);
+
         let exec_spawn_id = get_optional_parsed(values, "exec_spawn_id", |s| {
-            Ok(ClientOrderId::from(s.as_str()))
+            ClientOrderId::new_checked(s).map_err(|e| e.to_string())
         })?;
+
         let tags = get_optional::<Vec<String>>(values, "tags")?
             .map(|vec| vec.iter().map(|s| Ustr::from(s)).collect());
         Self::new_checked(
@@ -425,6 +446,7 @@ impl MarketOrder {
                 dict.set_item("linked_order_ids", linked_order_ids_list)
             },
         )?;
+
         self.parent_order_id.map_or_else(
             || dict.set_item("parent_order_id", py.None()),
             |x| dict.set_item("parent_order_id", x.to_string()),
@@ -440,10 +462,12 @@ impl MarketOrder {
                 for (key, value) in exec_algorithm_params {
                     py_exec_algorithm_params.set_item(key.to_string(), value.to_string())?;
                 }
+
                 dict.set_item("exec_algorithm_params", py_exec_algorithm_params)?;
             }
             None => dict.set_item("exec_algorithm_params", py.None())?,
         }
+
         self.exec_spawn_id.map_or_else(
             || dict.set_item("exec_spawn_id", py.None()),
             |x| dict.set_item("exec_spawn_id", x.to_string()),
@@ -457,6 +481,7 @@ impl MarketOrder {
                 )
             },
         )?;
+
         self.account_id.map_or_else(
             || dict.set_item("account_id", py.None()),
             |x| dict.set_item("account_id", x.to_string()),

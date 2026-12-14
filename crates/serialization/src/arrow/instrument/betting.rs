@@ -15,31 +15,41 @@
 
 //! Arrow serialization for BettingInstrument instruments.
 
-use std::{collections::HashMap, str::FromStr, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, str::FromStr, sync::Arc};
 
+#[allow(unused_imports)]
 use arrow::{
     array::{
-        Array, BinaryArray, BinaryBuilder, Float64Array, StringArray, StringBuilder, UInt8Array,
-        UInt64Array,
+        Array, Float64Array, Float64Builder, Int64Array, Int64Builder, StringArray, StringBuilder,
+        UInt8Array, UInt64Array,
     },
     datatypes::{DataType, Field, Schema},
     error::ArrowError,
     record_batch::RecordBatch,
 };
+#[allow(unused_imports)]
 use nautilus_core::Params;
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol},
     instruments::betting::BettingInstrument,
-    types::{money::Money, price::Price, quantity::Quantity},
+    types::{price::Price, quantity::Quantity},
 };
+#[allow(unused)]
 use rust_decimal::Decimal;
+#[allow(unused)]
+use serde_json::Value;
 use ustr::Ustr;
 
-use super::KEY_CLASS;
+use super::{
+    decode_info, encode_info, optional_money_value, optional_parsed_value,
+    validate_required_instrument_columns,
+};
 use crate::arrow::{
     ArrowSchemaProvider, EncodeToRecordBatch, EncodingError, KEY_INSTRUMENT_ID,
-    KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, extract_column, extract_column_by_name_or_index,
-    extract_optional_string_column_by_name, optional_ustr_value,
+    KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, extract_column, extract_column_by_name,
+    extract_optional_string_column_by_name, json_string_field, metadata_with_type_name,
+    optional_ustr_value, record_batch_with_timestamps, record_batch_with_u64_timestamps,
+    timestamp_data_type,
 };
 
 impl ArrowSchemaProvider for BettingInstrument {
@@ -56,12 +66,12 @@ impl ArrowSchemaProvider for BettingInstrument {
             Field::new("event_id", DataType::UInt64, false),
             Field::new("event_name", DataType::Utf8, false),
             Field::new("event_country_code", DataType::Utf8, false),
-            Field::new("event_open_date", DataType::UInt64, false),
+            Field::new("event_open_date", timestamp_data_type(), false),
             Field::new("betting_type", DataType::Utf8, false),
             Field::new("market_id", DataType::Utf8, false),
             Field::new("market_name", DataType::Utf8, false),
             Field::new("market_type", DataType::Utf8, false),
-            Field::new("market_start_time", DataType::UInt64, false),
+            Field::new("market_start_time", timestamp_data_type(), false),
             Field::new("selection_id", DataType::UInt64, false),
             Field::new("selection_name", DataType::Utf8, false),
             Field::new("selection_handicap", DataType::Float64, false),
@@ -77,30 +87,27 @@ impl ArrowSchemaProvider for BettingInstrument {
             Field::new("min_price", DataType::Utf8, true),    // nullable
             Field::new("margin_init", DataType::Utf8, false),
             Field::new("margin_maint", DataType::Utf8, false),
-            Field::new("maker_fee", DataType::Utf8, false),
-            Field::new("taker_fee", DataType::Utf8, false),
             Field::new("tick_scheme", DataType::Utf8, true),
-            Field::new("info", DataType::Binary, true), // nullable
-            Field::new("ts_event", DataType::UInt64, false),
-            Field::new("ts_init", DataType::UInt64, false),
+            json_string_field("info", true),
+            Field::new("ts_event", timestamp_data_type(), false),
+            Field::new("ts_init", timestamp_data_type(), false),
         ];
 
-        let mut final_metadata = HashMap::new();
-        final_metadata.insert(KEY_CLASS.to_string(), "BettingInstrument".to_string());
-
-        if let Some(meta) = metadata {
-            final_metadata.extend(meta);
-        }
-
-        Schema::new_with_metadata(fields, final_metadata)
+        Schema::new_with_metadata(
+            fields,
+            metadata_with_type_name("BettingInstrument", metadata),
+        )
     }
 }
 
 impl EncodeToRecordBatch for BettingInstrument {
-    fn encode_batch(
+    fn encode_batch<T>(
         #[allow(unused)] metadata: &HashMap<String, String>,
-        data: &[Self],
-    ) -> Result<RecordBatch, ArrowError> {
+        data: &[T],
+    ) -> Result<RecordBatch, ArrowError>
+    where
+        T: std::borrow::Borrow<Self>,
+    {
         let mut id_builder = StringBuilder::new();
         let mut raw_symbol_builder = StringBuilder::new();
         let mut venue_name_builder = StringBuilder::new();
@@ -133,14 +140,12 @@ impl EncodeToRecordBatch for BettingInstrument {
         let mut min_price_builder = StringBuilder::new();
         let mut margin_init_builder = StringBuilder::new();
         let mut margin_maint_builder = StringBuilder::new();
-        let mut maker_fee_builder = StringBuilder::new();
-        let mut taker_fee_builder = StringBuilder::new();
         let mut tick_scheme_builder = StringBuilder::new();
-        let mut info_builder = BinaryBuilder::new();
+        let mut info_builder = StringBuilder::new();
         let mut ts_event_builder = UInt64Array::builder(data.len());
         let mut ts_init_builder = UInt64Array::builder(data.len());
 
-        for bi in data {
+        for bi in data.iter().map(Borrow::borrow) {
             id_builder.append_value(bi.id.to_string());
             raw_symbol_builder.append_value(bi.raw_symbol);
             // Extract venue_name from instrument_id (format: "SYMBOL.VENUE")
@@ -168,78 +173,35 @@ impl EncodeToRecordBatch for BettingInstrument {
             price_increment_builder.append_value(bi.price_increment.to_string());
             size_increment_builder.append_value(bi.size_increment.to_string());
 
-            if let Some(max_quantity) = bi.max_quantity {
-                max_quantity_builder.append_value(max_quantity.to_string());
-            } else {
-                max_quantity_builder.append_null();
-            }
+            max_quantity_builder
+                .append_option(bi.max_quantity.map(|max_quantity| max_quantity.to_string()));
 
-            if let Some(min_quantity) = bi.min_quantity {
-                min_quantity_builder.append_value(min_quantity.to_string());
-            } else {
-                min_quantity_builder.append_null();
-            }
+            min_quantity_builder
+                .append_option(bi.min_quantity.map(|min_quantity| min_quantity.to_string()));
 
-            if let Some(max_notional) = bi.max_notional {
-                max_notional_builder.append_value(max_notional.to_string());
-            } else {
-                max_notional_builder.append_null();
-            }
+            max_notional_builder
+                .append_option(bi.max_notional.map(|max_notional| max_notional.to_string()));
 
-            if let Some(min_notional) = bi.min_notional {
-                min_notional_builder.append_value(min_notional.to_string());
-            } else {
-                min_notional_builder.append_null();
-            }
+            min_notional_builder
+                .append_option(bi.min_notional.map(|min_notional| min_notional.to_string()));
 
-            if let Some(max_price) = bi.max_price {
-                max_price_builder.append_value(max_price.to_string());
-            } else {
-                max_price_builder.append_null();
-            }
+            max_price_builder.append_option(bi.max_price.map(|max_price| max_price.to_string()));
 
-            if let Some(min_price) = bi.min_price {
-                min_price_builder.append_value(min_price.to_string());
-            } else {
-                min_price_builder.append_null();
-            }
+            min_price_builder.append_option(bi.min_price.map(|min_price| min_price.to_string()));
 
             margin_init_builder.append_value(bi.margin_init.to_string());
             margin_maint_builder.append_value(bi.margin_maint.to_string());
-            maker_fee_builder.append_value(bi.maker_fee.to_string());
-            taker_fee_builder.append_value(bi.taker_fee.to_string());
 
-            if let Some(tick_scheme) = bi.tick_scheme {
-                tick_scheme_builder.append_value(tick_scheme);
-            } else {
-                tick_scheme_builder.append_null();
-            }
+            tick_scheme_builder.append_option(bi.tick_scheme);
 
-            // Encode info dict as JSON bytes (matching Python's msgspec.json.encode)
-            if let Some(ref info) = bi.info {
-                match serde_json::to_vec(info) {
-                    Ok(json_bytes) => {
-                        info_builder.append_value(json_bytes);
-                    }
-                    Err(e) => {
-                        return Err(ArrowError::InvalidArgumentError(format!(
-                            "Failed to serialize info dict to JSON: {e}"
-                        )));
-                    }
-                }
-            } else {
-                info_builder.append_null();
-            }
+            info_builder.append_option(encode_info(bi.info.as_ref())?);
 
             ts_event_builder.append_value(bi.ts_event.as_u64());
             ts_init_builder.append_value(bi.ts_init.as_u64());
         }
 
-        let mut final_metadata = metadata.clone();
-        final_metadata.insert(KEY_CLASS.to_string(), "BettingInstrument".to_string());
-
-        RecordBatch::try_new(
-            Self::get_schema(Some(final_metadata)).into(),
+        record_batch_with_timestamps(
+            Self::get_schema(Some(metadata.clone())).into(),
             vec![
                 Arc::new(id_builder.finish()),
                 Arc::new(raw_symbol_builder.finish()),
@@ -273,8 +235,6 @@ impl EncodeToRecordBatch for BettingInstrument {
                 Arc::new(min_price_builder.finish()),
                 Arc::new(margin_init_builder.finish()),
                 Arc::new(margin_maint_builder.finish()),
-                Arc::new(maker_fee_builder.finish()),
-                Arc::new(taker_fee_builder.finish()),
                 Arc::new(tick_scheme_builder.finish()),
                 Arc::new(info_builder.finish()),
                 Arc::new(ts_event_builder.finish()),
@@ -298,19 +258,19 @@ impl EncodeToRecordBatch for BettingInstrument {
     }
 }
 
-/// Decodes [`BettingInstrument`] instruments from a record batch.
-///
-/// Not a [`DecodeFromRecordBatch`] implementation because that trait requires `Into<Data>`.
+/// Helper function to decode BettingInstrument from RecordBatch
+/// (Cannot implement DecodeFromRecordBatch trait due to `Into<Data>` bound)
 ///
 /// # Errors
 ///
-/// Returns an `EncodingError` if the record batch cannot be decoded.
-///
-/// [`DecodeFromRecordBatch`]: crate::arrow::DecodeFromRecordBatch
+/// Returns an error if the RecordBatch cannot be decoded.
 pub fn decode_betting_instrument_batch(
-    #[allow(unused)] metadata: &HashMap<String, String>,
+    metadata: &HashMap<String, String>,
     record_batch: &RecordBatch,
 ) -> Result<Vec<BettingInstrument>, EncodingError> {
+    validate_required_instrument_columns::<BettingInstrument>(metadata, record_batch)?;
+    let record_batch = record_batch_with_u64_timestamps(record_batch)?;
+    let record_batch = &record_batch;
     let cols = record_batch.columns();
     let num_rows = record_batch.num_rows();
 
@@ -365,23 +325,12 @@ pub fn decode_betting_instrument_batch(
         extract_column::<StringArray>(cols, "margin_init", 30, DataType::Utf8)?;
     let margin_maint_values =
         extract_column::<StringArray>(cols, "margin_maint", 31, DataType::Utf8)?;
-    let maker_fee_values = extract_column::<StringArray>(cols, "maker_fee", 32, DataType::Utf8)?;
-    let taker_fee_values = extract_column::<StringArray>(cols, "taker_fee", 33, DataType::Utf8)?;
     let tick_scheme_values = extract_optional_string_column_by_name(record_batch, "tick_scheme")?;
-    let info_values =
-        extract_column_by_name_or_index::<BinaryArray>(record_batch, "info", 35, DataType::Binary)?;
-    let ts_event_values = extract_column_by_name_or_index::<UInt64Array>(
-        record_batch,
-        "ts_event",
-        36,
-        DataType::UInt64,
-    )?;
-    let ts_init_values = extract_column_by_name_or_index::<UInt64Array>(
-        record_batch,
-        "ts_init",
-        37,
-        DataType::UInt64,
-    )?;
+    let info_values = extract_column_by_name::<StringArray>(record_batch, "info", DataType::Utf8)?;
+    let ts_event_values =
+        extract_column_by_name::<UInt64Array>(record_batch, "ts_event", DataType::UInt64)?;
+    let ts_init_values =
+        extract_column_by_name::<UInt64Array>(record_batch, "ts_init", DataType::UInt64)?;
 
     let mut result = Vec::with_capacity(num_rows);
 
@@ -423,54 +372,17 @@ pub fn decode_betting_instrument_batch(
             .map_err(|e| EncodingError::ParseError("margin_init", format!("row {i}: {e}")))?;
         let margin_maint = Decimal::from_str(margin_maint_values.value(i))
             .map_err(|e| EncodingError::ParseError("margin_maint", format!("row {i}: {e}")))?;
-        let maker_fee = Decimal::from_str(maker_fee_values.value(i))
-            .map_err(|e| EncodingError::ParseError("maker_fee", format!("row {i}: {e}")))?;
-        let taker_fee = Decimal::from_str(taker_fee_values.value(i))
-            .map_err(|e| EncodingError::ParseError("taker_fee", format!("row {i}: {e}")))?;
 
-        // Decode info dict from JSON bytes (matching Python's msgspec.json.decode)
-        let info = if info_values.is_null(i) {
-            None
-        } else {
-            let info_bytes = info_values
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .ok_or_else(|| EncodingError::ParseError("info", format!("row {i}: invalid type")))?
-                .value(i);
-
-            match serde_json::from_slice::<Params>(info_bytes) {
-                Ok(info_dict) => Some(info_dict),
-                Err(e) => {
-                    return Err(EncodingError::ParseError(
-                        "info",
-                        format!("row {i}: failed to deserialize JSON: {e}"),
-                    ));
-                }
-            }
-        };
+        let info = decode_info(info_values, i)?;
 
         let ts_event = nautilus_core::UnixNanos::from(ts_event_values.value(i));
         let ts_init = nautilus_core::UnixNanos::from(ts_init_values.value(i));
 
         let tick_scheme = optional_ustr_value(tick_scheme_values, i);
 
-        let max_notional = match max_notional_values {
-            Some(column) if !column.is_null(i) => {
-                Some(Money::from_str(column.value(i)).map_err(|e| {
-                    EncodingError::ParseError("max_notional", format!("row {i}: {e}"))
-                })?)
-            }
-            _ => None,
-        };
+        let max_notional = optional_money_value(max_notional_values, "max_notional", i)?;
 
-        let min_notional = match min_notional_values {
-            Some(column) if !column.is_null(i) => {
-                Some(Money::from_str(column.value(i)).map_err(|e| {
-                    EncodingError::ParseError("min_notional", format!("row {i}: {e}"))
-                })?)
-            }
-            _ => None,
-        };
+        let min_notional = optional_money_value(min_notional_values, "min_notional", i)?;
 
         let betting_instrument = BettingInstrument::builder()
             .instrument_id(id)
@@ -496,32 +408,22 @@ pub fn decode_betting_instrument_batch(
             .size_precision(size_prec)
             .price_increment(price_increment)
             .size_increment(size_increment)
-            .maybe_max_quantity(super::optional_quantity_value(
+            .maybe_max_quantity(optional_parsed_value(
                 max_quantity_values,
                 "max_quantity",
                 i,
             )?)
-            .maybe_min_quantity(super::optional_quantity_value(
+            .maybe_min_quantity(optional_parsed_value(
                 min_quantity_values,
                 "min_quantity",
                 i,
             )?)
             .maybe_max_notional(max_notional)
             .maybe_min_notional(min_notional)
-            .maybe_max_price(super::optional_price_value(
-                max_price_values,
-                "max_price",
-                i,
-            )?)
-            .maybe_min_price(super::optional_price_value(
-                min_price_values,
-                "min_price",
-                i,
-            )?)
+            .maybe_max_price(optional_parsed_value(max_price_values, "max_price", i)?)
+            .maybe_min_price(optional_parsed_value(min_price_values, "min_price", i)?)
             .margin_init(margin_init)
             .margin_maint(margin_maint)
-            .maker_fee(maker_fee)
-            .taker_fee(taker_fee)
             .maybe_tick_scheme(tick_scheme)
             .maybe_info(info)
             .ts_event(ts_event)
@@ -559,7 +461,7 @@ mod tests {
         let mut columns = batch.columns().to_vec();
         columns[column_index] = Arc::new(UInt8Array::from(precisions.to_vec()));
 
-        RecordBatch::try_new(batch.schema(), columns).unwrap()
+        record_batch_with_timestamps(batch.schema(), columns).unwrap()
     }
 
     #[rstest]

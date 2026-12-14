@@ -17,14 +17,111 @@
 
 use std::str::FromStr;
 
+use anyhow::Context;
 use ibapi::contracts::{
     Contract, Currency as IBCurrency, Exchange as IBExchange, OptionRight, SecurityIdType,
     SecurityType, Symbol,
 };
+use indexmap::IndexMap;
 use nautilus_core::Params;
 use serde_json::Value;
 
 use crate::common::enums::{IbOptionRight, IbSecurityType};
+
+pub(crate) const KEY_BUILD_OPTIONS_CHAIN: &str = "build_options_chain";
+pub(crate) const KEY_BUILD_FUTURES_CHAIN: &str = "build_futures_chain";
+pub(crate) const KEY_MIN_EXPIRY_DAYS: &str = "min_expiry_days";
+pub(crate) const KEY_MAX_EXPIRY_DAYS: &str = "max_expiry_days";
+pub(crate) const KEY_OPTIONS_CHAIN_EXCHANGE: &str = "options_chain_exchange";
+pub(crate) const KEY_OPTIONS_CHAIN_EXCHANGE_ALT: &str = "optionsChainExchange";
+
+/// A configured IB contract with optional per-contract chain-building settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfiguredContract {
+    /// The IB contract to load.
+    pub contract: Contract,
+    /// Whether to build the options chain for this contract, overriding the global flag.
+    pub build_options_chain: Option<bool>,
+    /// Whether to build the futures chain for this contract, overriding the global flag.
+    pub build_futures_chain: Option<bool>,
+    /// Minimum expiry days for this contract's chains, overriding the global value.
+    pub min_expiry_days: Option<u32>,
+    /// Maximum expiry days for this contract's chains, overriding the global value.
+    pub max_expiry_days: Option<u32>,
+    /// Exchange override for options chain lookups.
+    pub options_chain_exchange: Option<String>,
+}
+
+impl From<Contract> for ConfiguredContract {
+    fn from(contract: Contract) -> Self {
+        Self {
+            contract,
+            build_options_chain: None,
+            build_futures_chain: None,
+            min_expiry_days: None,
+            max_expiry_days: None,
+            options_chain_exchange: None,
+        }
+    }
+}
+
+impl ConfiguredContract {
+    /// Convert to the JSON representation used in configuration files.
+    #[must_use]
+    pub fn to_json_value(&self) -> Value {
+        let mut json = contract_to_json_value(&self.contract);
+
+        if let Value::Object(map) = &mut json {
+            for (key, value) in self.chain_entries() {
+                map.insert(key.to_string(), value);
+            }
+        }
+
+        json
+    }
+
+    /// Chain-building spec for `load_contract_spec`, when any per-contract setting is present.
+    #[must_use]
+    pub fn chain_spec_json(&self) -> Option<Value> {
+        let entries = self.chain_entries();
+
+        if entries.is_empty() {
+            return None;
+        }
+
+        let mut map = serde_json::Map::new();
+        for (key, value) in entries {
+            map.insert(key.to_string(), value);
+        }
+
+        Some(Value::Object(map))
+    }
+
+    fn chain_entries(&self) -> Vec<(&'static str, Value)> {
+        let mut entries = Vec::new();
+        if let Some(value) = self.build_options_chain {
+            entries.push((KEY_BUILD_OPTIONS_CHAIN, Value::from(value)));
+        }
+
+        if let Some(value) = self.build_futures_chain {
+            entries.push((KEY_BUILD_FUTURES_CHAIN, Value::from(value)));
+        }
+
+        if let Some(value) = self.min_expiry_days {
+            entries.push((KEY_MIN_EXPIRY_DAYS, Value::from(value)));
+        }
+
+        if let Some(value) = self.max_expiry_days {
+            entries.push((KEY_MAX_EXPIRY_DAYS, Value::from(value)));
+        }
+
+        if let Some(value) = &self.options_chain_exchange {
+            entries.push((KEY_OPTIONS_CHAIN_EXCHANGE, Value::from(value.as_str())));
+        }
+
+        entries
+    }
+}
 
 /// Convert an IB contract into JSON metadata suitable for instrument `info["contract"]`.
 #[must_use]
@@ -53,15 +150,12 @@ pub fn contract_to_json_value(contract: &Contract) -> Value {
 
 #[must_use]
 pub fn contract_to_params(contract: &Contract) -> Params {
-    let mut params = Params::new();
+    let map = match contract_to_json_value(contract) {
+        Value::Object(map) => map.into_iter().collect(),
+        _ => IndexMap::new(),
+    };
 
-    if let Value::Object(map) = contract_to_json_value(contract) {
-        for (key, value) in map {
-            params.insert(key, value);
-        }
-    }
-
-    params
+    Params::new(map)
 }
 
 fn security_type_to_code(security_type: &SecurityType) -> String {
@@ -73,7 +167,7 @@ fn security_type_to_code(security_type: &SecurityType) -> String {
 
 /// Parse IB contract from JSON dictionary.
 ///
-/// This function parses a JSON object (dictionary) representing an IBContract
+/// This function parses a JSON object (dictionary) representing an `IBContract`
 /// and converts it to a rust-ibapi Contract struct.
 ///
 /// # Errors
@@ -91,14 +185,42 @@ pub fn parse_contract_from_json(json: &Value) -> anyhow::Result<Contract> {
             .to_string()
     };
 
-    let get_i32 = |key: &str| -> i32 {
-        obj.get(key)
-            .and_then(|v| v.as_i64())
-            .map_or(0, |n| n as i32)
+    let contract_id = if let Some(value) = obj.get("conId") {
+        let id = value
+            .as_u64()
+            .and_then(|n| i32::try_from(n).ok())
+            .context("Configured contract field 'conId' must be an integer in 0..=2147483647")?;
+        // IB also serializes symbol-based contracts with a zero (unspecified) ID.
+        if id == 0 {
+            let has_selector = [
+                "symbol",
+                "localSymbol",
+                "secType",
+                "secId",
+                "issuerId",
+                "exchange",
+                "primaryExchange",
+                "tradingClass",
+                "currency",
+                "lastTradeDateOrContractMonth",
+            ]
+            .iter()
+            .any(|key| {
+                obj.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
+            anyhow::ensure!(
+                has_selector,
+                "A zero conId requires another IB contract selector"
+            );
+        }
+        id
+    } else {
+        0
     };
 
     let get_f64 = |key: &str| -> f64 { obj.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0) };
-
     let get_bool = |key: &str| -> bool { obj.get(key).and_then(|v| v.as_bool()).unwrap_or(false) };
 
     let parse_option_right = |key: &str| -> Option<OptionRight> {
@@ -121,6 +243,7 @@ pub fn parse_contract_from_json(json: &Value) -> anyhow::Result<Contract> {
 
     // Parse security type
     let sec_type_str = get_str("secType");
+
     let security_type = if sec_type_str.is_empty() {
         SecurityType::Stock
     } else {
@@ -131,7 +254,7 @@ pub fn parse_contract_from_json(json: &Value) -> anyhow::Result<Contract> {
     };
 
     Ok(Contract {
-        contract_id: get_i32("conId"),
+        contract_id,
         symbol: Symbol::from(get_str("symbol")),
         security_type,
         last_trade_date_or_contract_month: get_str("lastTradeDateOrContractMonth"),
@@ -153,6 +276,160 @@ pub fn parse_contract_from_json(json: &Value) -> anyhow::Result<Contract> {
         issuer_id: get_str("issuerId"),
         description: get_str("description"),
     })
+}
+
+/// Parse a configured IB contract with strict field and enum validation.
+///
+/// # Errors
+///
+/// Returns an error if a known field has the wrong JSON type, a numeric field is out of range, or
+/// an enum value is unknown.
+pub fn parse_configured_contract_from_json(json: &Value) -> anyhow::Result<ConfiguredContract> {
+    parse_contract_spec(json, true)
+}
+
+// Requests also support symbol-based stock lookups with an omitted security type.
+pub(crate) fn parse_requested_contract(json: &Value) -> anyhow::Result<Contract> {
+    Ok(parse_contract_spec(json, false)?.contract)
+}
+
+fn parse_contract_spec(json: &Value, configured: bool) -> anyhow::Result<ConfiguredContract> {
+    let obj = json
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("Expected JSON object for configured contract"))?;
+
+    for key in [
+        "symbol",
+        "lastTradeDateOrContractMonth",
+        "multiplier",
+        "exchange",
+        "currency",
+        "localSymbol",
+        "primaryExchange",
+        "tradingClass",
+        "secId",
+        "issuerId",
+        "description",
+        "comboLegsDescrip",
+    ] {
+        if let Some(value) = obj.get(key)
+            && !value.is_string()
+        {
+            anyhow::bail!("Configured contract field '{key}' must be a string");
+        }
+    }
+
+    if let Some(value) = obj.get("strike")
+        && !value.is_number()
+    {
+        anyhow::bail!("Configured contract field 'strike' must be a number");
+    }
+
+    if let Some(value) = obj.get("includeExpired")
+        && !value.is_boolean()
+    {
+        anyhow::bail!("Configured contract field 'includeExpired' must be a boolean");
+    }
+
+    let contract = parse_contract_from_json(json)?;
+
+    match configured_string(obj, "secType")?.as_deref() {
+        Some(security_type) => {
+            IbSecurityType::from_str(security_type)?;
+        }
+        None if contract.contract_id > 0 => {} // IB resolves the contract by conId
+        None if !configured
+            && (!contract.symbol.as_str().trim().is_empty()
+                || !contract.local_symbol.trim().is_empty()
+                || !contract.security_id.trim().is_empty()
+                || !contract.issuer_id.trim().is_empty()) => {}
+        None => anyhow::bail!(
+            "Configured contract requires 'secType' as a known IB security type string, or a positive 'conId'"
+        ),
+    }
+
+    if let Some(value) = obj.get("right")
+        && !value.is_null()
+    {
+        let right = value
+            .as_str()
+            .context("Configured contract field 'right' must be a string")?;
+        IbOptionRight::from_str(right).context("Invalid IB contract field 'right'")?;
+    }
+
+    if let Some(value) = obj.get("secIdType")
+        && !value.is_null()
+    {
+        let security_id_type = value
+            .as_str()
+            .context("Configured contract field 'secIdType' must be a string")?;
+
+        if !matches!(
+            security_id_type.to_ascii_uppercase().as_str(),
+            "CUSIP" | "ISIN" | "SEDOL" | "RIC" | "FIGI"
+        ) {
+            anyhow::bail!("Unknown IB security ID type: {security_id_type}");
+        }
+    }
+
+    let build_options_chain = configured_bool(obj, KEY_BUILD_OPTIONS_CHAIN)?;
+    let build_futures_chain = configured_bool(obj, KEY_BUILD_FUTURES_CHAIN)?;
+    let min_expiry_days = configured_u32(obj, KEY_MIN_EXPIRY_DAYS)?;
+    let max_expiry_days = configured_u32(obj, KEY_MAX_EXPIRY_DAYS)?;
+
+    let options_chain_exchange = match configured_string(obj, KEY_OPTIONS_CHAIN_EXCHANGE)? {
+        Some(exchange) => Some(exchange),
+        None => configured_string(obj, KEY_OPTIONS_CHAIN_EXCHANGE_ALT)?,
+    };
+
+    Ok(ConfiguredContract {
+        contract,
+        build_options_chain,
+        build_futures_chain,
+        min_expiry_days,
+        max_expiry_days,
+        options_chain_exchange,
+    })
+}
+
+fn configured_bool(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> anyhow::Result<Option<bool>> {
+    obj.get(key)
+        .map(|value| {
+            value
+                .as_bool()
+                .with_context(|| format!("Configured contract field '{key}' must be a boolean"))
+        })
+        .transpose()
+}
+
+fn configured_u32(obj: &serde_json::Map<String, Value>, key: &str) -> anyhow::Result<Option<u32>> {
+    obj.get(key)
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|days| u32::try_from(days).ok())
+                .with_context(|| {
+                    format!("Configured contract field '{key}' must be a non-negative integer")
+                })
+        })
+        .transpose()
+}
+
+fn configured_string(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> anyhow::Result<Option<String>> {
+    obj.get(key)
+        .map(|value| {
+            value
+                .as_str()
+                .map(ToString::to_string)
+                .with_context(|| format!("Configured contract field '{key}' must be a string"))
+        })
+        .transpose()
 }
 
 /// Parse multiple IB contracts from JSON array.
@@ -181,4 +458,42 @@ pub fn parse_contracts_from_json_array(json_str: &str) -> anyhow::Result<Vec<Con
     Ok(contracts)
 }
 
-use anyhow::Context;
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::*;
+
+    #[rstest]
+    #[case::string(json!("265598"))]
+    #[case::fraction(json!(3.5))]
+    #[case::null(json!(null))]
+    #[case::boolean(json!(true))]
+    #[case::negative(json!(-1))]
+    #[case::overflow(json!(4_295_232_894_i64))]
+    #[case::large_unsigned(json!(u64::MAX))]
+    fn test_contract_rejects_malformed_con_id(#[case] value: Value) {
+        let error =
+            parse_contract_from_json(&json!({"conId": value, "symbol": "AAPL"})).unwrap_err();
+        assert!(error.to_string().contains("conId"), "{error}");
+    }
+
+    #[rstest]
+    fn test_zero_con_id_cannot_identify_a_contract_on_its_own() {
+        let spec = json!({"conId": 0, "build_options_chain": true});
+        assert!(parse_contract_from_json(&spec).is_err());
+    }
+
+    #[rstest]
+    #[case::absent(json!({"symbol": "AAPL"}), 0)]
+    #[case::unqualified(json!({"conId": 0, "symbol": "AAPL"}), 0)]
+    #[case::id_only(json!({"conId": 265_598}), 265_598)]
+    #[case::largest(json!({"conId": i32::MAX}), i32::MAX)]
+    fn test_contract_preserves_valid_con_id(#[case] spec: Value, #[case] expected: i32) {
+        assert_eq!(
+            parse_contract_from_json(&spec).unwrap().contract_id,
+            expected
+        );
+    }
+}

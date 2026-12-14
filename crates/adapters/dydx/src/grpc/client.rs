@@ -19,7 +19,9 @@
 //! It handles transaction signing, broadcasting, and querying account state.
 
 use cosmrs::Tx;
-use tonic::transport::Channel;
+use nautilus_core::consts::NAUTILUS_USER_AGENT;
+use nautilus_network::{ConnectionUrl, url_origin};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use crate::{
     error::DydxError,
@@ -58,11 +60,11 @@ use crate::{
     },
 };
 
-/// Transaction hash type (internally uses tendermint::Hash).
+/// Transaction hash type (internally uses `tendermint::Hash`).
 pub type TxHash = String;
 
 /// Block height.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Height(pub u32);
 
 /// gRPC client for dYdX v4 protocol operations.
@@ -72,7 +74,7 @@ pub struct Height(pub u32);
 /// - Account query operations.
 /// - Order placement and management via Cosmos SDK messages.
 /// - Connection management and automatic failover to fallback nodes.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DydxGrpcClient {
     channel: Channel,
     auth: AuthClient<Channel>,
@@ -83,7 +85,7 @@ pub struct DydxGrpcClient {
     perpetuals: PerpetualsClient<Channel>,
     subaccounts: SubaccountsClient<Channel>,
     accountplus: AccountPlusClient<Channel>,
-    current_url: String,
+    current_url: ConnectionUrl,
 }
 
 impl DydxGrpcClient {
@@ -93,18 +95,7 @@ impl DydxGrpcClient {
     ///
     /// Returns an error if the gRPC connection cannot be established.
     pub async fn new(grpc_url: String) -> Result<Self, DydxError> {
-        let mut endpoint = Channel::from_shared(grpc_url.clone())
-            .map_err(|e| DydxError::Config(format!("Invalid gRPC URL: {e}")))?
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30));
-
-        // Enable TLS for HTTPS URLs (required for public gRPC nodes)
-        if grpc_url.starts_with("https://") {
-            let tls = tonic::transport::ClientTlsConfig::new().with_enabled_roots();
-            endpoint = endpoint
-                .tls_config(tls)
-                .map_err(|e| DydxError::Config(format!("TLS config failed: {e}")))?;
-        }
+        let endpoint = grpc_endpoint(&grpc_url)?;
 
         let channel = endpoint.connect().await.map_err(|e| {
             DydxError::Grpc(Box::new(tonic::Status::unavailable(format!(
@@ -122,7 +113,7 @@ impl DydxGrpcClient {
             subaccounts: SubaccountsClient::new(channel.clone()),
             accountplus: AccountPlusClient::new(channel.clone()),
             channel,
-            current_url: grpc_url,
+            current_url: grpc_url.into(),
         })
     }
 
@@ -145,18 +136,22 @@ impl DydxGrpcClient {
         for (idx, url) in grpc_urls.iter().enumerate() {
             let url_str = url.as_ref();
             log::debug!(
-                "Attempting to connect to gRPC node: {url_str} (attempt {}/{})",
+                "Attempting to connect to gRPC node: {} (attempt {}/{})",
+                url_origin(url_str),
                 idx + 1,
                 grpc_urls.len()
             );
 
             match Self::new(url_str.to_string()).await {
                 Ok(client) => {
-                    log::debug!("Successfully connected to gRPC node: {url_str}");
+                    log::debug!(
+                        "Successfully connected to gRPC node: {}",
+                        url_origin(url_str)
+                    );
                     return Ok(client);
                 }
                 Err(e) => {
-                    log::warn!("Failed to connect to gRPC node {url_str}: {e}");
+                    log::warn!("Failed to connect to gRPC node {}", url_origin(url_str));
                     last_error = Some(e);
                 }
             }
@@ -192,44 +187,32 @@ impl DydxGrpcClient {
             let url_str = url.as_ref();
 
             // Skip if it's the same URL we're currently connected to
-            if url_str == self.current_url {
-                log::debug!("Skipping current URL: {url_str}");
+            if url_str == self.current_url.expose() {
+                log::debug!("Skipping current URL: {}", url_origin(url_str));
                 continue;
             }
 
             log::debug!(
-                "Attempting to reconnect to gRPC node: {url_str} (attempt {}/{})",
+                "Attempting to reconnect to gRPC node: {} (attempt {}/{})",
+                url_origin(url_str),
                 idx + 1,
                 grpc_urls.len()
             );
 
-            let mut endpoint = match Channel::from_shared(url_str.to_string())
-                .map_err(|e| DydxError::Config(format!("Invalid gRPC URL: {e}")))
-            {
-                Ok(ep) => ep
-                    .connect_timeout(std::time::Duration::from_secs(10))
-                    .timeout(std::time::Duration::from_secs(30)),
+            let endpoint = match grpc_endpoint(url_str) {
+                Ok(endpoint) => endpoint,
                 Err(e) => {
                     last_error = Some(e);
                     continue;
                 }
             };
 
-            // Enable TLS for HTTPS URLs (required for public gRPC nodes)
-            if url_str.starts_with("https://") {
-                let tls = tonic::transport::ClientTlsConfig::new().with_enabled_roots();
-                endpoint = match endpoint.tls_config(tls) {
-                    Ok(ep) => ep,
-                    Err(e) => {
-                        last_error = Some(DydxError::Config(format!("TLS config failed: {e}")));
-                        continue;
-                    }
-                };
-            }
-
             match endpoint.connect().await {
                 Ok(connected_channel) => {
-                    log::debug!("Successfully reconnected to gRPC node: {url_str}");
+                    log::debug!(
+                        "Successfully reconnected to gRPC node: {}",
+                        url_origin(url_str)
+                    );
 
                     // Update all service clients with the new channel
                     self.channel = connected_channel.clone();
@@ -240,12 +223,12 @@ impl DydxGrpcClient {
                     self.clob = ClobClient::new(connected_channel.clone());
                     self.perpetuals = PerpetualsClient::new(connected_channel.clone());
                     self.subaccounts = SubaccountsClient::new(connected_channel);
-                    self.current_url = url_str.to_string();
+                    self.current_url = url_str.into();
 
                     return Ok(());
                 }
                 Err(e) => {
-                    log::warn!("Failed to reconnect to gRPC node {url_str}: {e}");
+                    log::warn!("Failed to reconnect to gRPC node {}", url_origin(url_str));
                     last_error = Some(DydxError::Grpc(Box::new(tonic::Status::unavailable(
                         format!("Connection failed: {e}"),
                     ))));
@@ -263,7 +246,7 @@ impl DydxGrpcClient {
     /// Get the currently connected gRPC node URL.
     #[must_use]
     pub fn current_url(&self) -> &str {
-        &self.current_url
+        self.current_url.expose()
     }
 
     /// Get the underlying gRPC channel.
@@ -520,9 +503,37 @@ impl DydxGrpcClient {
     }
 }
 
+fn grpc_endpoint(url: &str) -> Result<Endpoint, DydxError> {
+    let mut endpoint = Channel::from_shared(url.to_owned())
+        .map_err(|e| DydxError::Config(format!("Invalid gRPC URL: {e}")))?
+        .user_agent(NAUTILUS_USER_AGENT)
+        .map_err(|e| DydxError::Config(format!("Invalid gRPC User-Agent: {e}")))?
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30));
+
+    if url.starts_with("https://") {
+        endpoint = endpoint
+            .tls_config(ClientTlsConfig::new().with_enabled_roots())
+            .map_err(|e| DydxError::Config(format!("TLS config failed: {e}")))?;
+    }
+
+    Ok(endpoint)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use axum::{
+        Router,
+        http::{
+            HeaderMap,
+            header::{CONTENT_TYPE, USER_AGENT},
+        },
+        routing::post,
+    };
     use rstest::rstest;
+    use tokio::net::TcpListener;
 
     use super::*;
 
@@ -552,5 +563,112 @@ mod tests {
         let result = DydxGrpcClient::new_with_fallback(&invalid_urls).await;
 
         assert!(matches!(result, Err(DydxError::Config(_))));
+    }
+
+    #[tokio::test]
+    async fn test_user_agent_on_initial_and_fallback_connections() {
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+
+        let [(primary_addr, primary_peer), (fallback_addr, fallback_peer)] = [primary, fallback]
+            .map(|listener| {
+                let addr = listener.local_addr().unwrap();
+                let requests = requests.clone();
+                let router = Router::new().route(
+                    "/cosmos.base.tendermint.v1beta1.Service/GetNodeInfo",
+                    post(move |headers: HeaderMap| {
+                        let requests = requests.clone();
+                        async move {
+                            requests
+                                .send((addr, headers.get(USER_AGENT).cloned()))
+                                .unwrap();
+                            let empty_grpc_frame = vec![0_u8; 5];
+
+                            (
+                                [
+                                    (CONTENT_TYPE.as_str(), "application/grpc"),
+                                    ("grpc-status", "0"),
+                                ],
+                                empty_grpc_frame,
+                            )
+                        }
+                    }),
+                );
+
+                let peer =
+                    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+                (addr, peer)
+            });
+
+        let primary_url = format!("http://{primary_addr}");
+        let fallback_url = format!("http://{fallback_addr}");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = DydxGrpcClient::new_with_fallback(&["http://", &primary_url])
+                .await
+                .unwrap();
+            assert_eq!(
+                client.get_node_info().await.unwrap(),
+                GetNodeInfoResponse::default()
+            );
+            client
+                .reconnect_with_fallback(&[primary_url, fallback_url])
+                .await
+                .unwrap();
+            assert_eq!(
+                client.get_node_info().await.unwrap(),
+                GetNodeInfoResponse::default()
+            );
+        })
+        .await
+        .unwrap();
+
+        primary_peer.abort();
+        fallback_peer.abort();
+
+        for expected_addr in [primary_addr, fallback_addr] {
+            let (addr, agent) = observed.try_recv().unwrap();
+            let agent = agent.unwrap();
+            let (nautilus, tonic_version) = agent.to_str().unwrap().split_once(" tonic/").unwrap();
+
+            assert_eq!(addr, expected_addr);
+            assert_eq!(nautilus, NAUTILUS_USER_AGENT);
+            assert!(!tonic_version.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod logging_tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case("http://node.example.com/grpc", "http://node.example.com")]
+    #[case(
+        "https://URL_SECRET_USER:URL_SECRET_PASSWORD@node.example.com:8443/URL_SECRET_PATH?token=URL_SECRET_QUERY",
+        "https://node.example.com:8443"
+    )]
+    #[tokio::test]
+    async fn test_debug_preserves_url_origin(#[case] url: &str, #[case] origin: &str) {
+        let channel = Channel::from_static("http://127.0.0.1:1").connect_lazy();
+
+        let client = DydxGrpcClient {
+            auth: AuthClient::new(channel.clone()),
+            bank: BankClient::new(channel.clone()),
+            base: BaseClient::new(channel.clone()),
+            tx: TxClient::new(channel.clone()),
+            clob: ClobClient::new(channel.clone()),
+            perpetuals: PerpetualsClient::new(channel.clone()),
+            subaccounts: SubaccountsClient::new(channel.clone()),
+            accountplus: AccountPlusClient::new(channel.clone()),
+            channel,
+            current_url: url.into(),
+        };
+
+        let debug = format!("{client:?}");
+        assert!(debug.contains(&format!("current_url: {origin:?}")));
+        assert!(!debug.contains("URL_SECRET"));
+        assert_eq!(client.current_url.expose(), url);
     }
 }

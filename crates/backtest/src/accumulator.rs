@@ -20,7 +20,7 @@ use std::{
     collections::BinaryHeap,
 };
 
-use nautilus_common::{clock::TestClock, timer::TimeEventHandler};
+use nautilus_common::{clock::VirtualClock, timer::TimeEventHandler};
 use nautilus_core::UnixNanos;
 
 /// Provides a means of accumulating and draining time event handlers using a priority queue.
@@ -93,7 +93,12 @@ impl TimeEventAccumulator {
     }
 
     /// Advance the given clock to the `to_time_ns` and push events to the heap.
-    pub fn advance_clock(&mut self, clock: &mut TestClock, to_time_ns: UnixNanos, set_time: bool) {
+    pub fn advance_clock(
+        &mut self,
+        clock: &mut VirtualClock,
+        to_time_ns: UnixNanos,
+        set_time: bool,
+    ) {
         let events = clock.advance_time(to_time_ns, set_time);
         let handlers = clock.match_handlers(events);
         for handler in handlers {
@@ -140,6 +145,12 @@ impl TimeEventAccumulator {
     pub fn clear(&mut self) {
         self.heap.clear();
         self.next_sequence = 0;
+    }
+
+    /// Cancels accumulated events for a timer already advanced off its clock.
+    pub(crate) fn cancel_timer(&mut self, name: &str) {
+        self.heap
+            .retain(|handler| handler.0.handler.event.name.as_str() != name);
     }
 
     /// Drain all events from the heap in timestamp order.
@@ -379,7 +390,7 @@ mod tests {
 
             let mut accumulator = TimeEventAccumulator::new();
 
-            for ts in [300u64, 100, 200] {
+            for ts in [300_u64, 100, 200] {
                 let event = TimeEvent::new(Ustr::from("TEST"), UUID4::new(), ts.into(), ts.into());
                 accumulator.push(TimeEventHandler::new(event, callback.clone()));
             }
@@ -405,7 +416,7 @@ mod tests {
             let mut accumulator = TimeEventAccumulator::new();
             let mut popped_timestamps: Vec<u64> = Vec::new();
 
-            for ts in [100u64, 300] {
+            for ts in [100_u64, 300] {
                 let event = TimeEvent::new(Ustr::from("TEST"), UUID4::new(), ts.into(), ts.into());
                 accumulator.push(TimeEventHandler::new(event, callback.clone()));
             }

@@ -174,9 +174,7 @@ impl StrategyCore {
             log_commands: config.log_commands,
         };
 
-        let strategy_id_str = strategy_id
-            .map(|id| id.inner().to_string())
-            .unwrap_or_default();
+        let strategy_id_str = strategy_id.map_or_default(|id| id.inner().to_string());
         let market_exit_timer_name = Ustr::from(&format!("MARKET_EXIT_CHECK:{strategy_id_str}"));
 
         Ok(Self {
@@ -367,11 +365,69 @@ impl StrategyCore {
         DataActorNative::cache_rc(self)
     }
 
+    /// Checks that the order factory is available before stopping a backtest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the order factory is already borrowed.
+    pub fn check_backtest_reset(&self) -> anyhow::Result<()> {
+        self.order_factory_for_reset().map(|_| ())
+    }
+
+    /// Clears strategy runtime state after the backtest order cache has been cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the clock or order factory is already borrowed.
+    pub fn reset_backtest_state(&mut self) -> anyhow::Result<()> {
+        if let Some(mut factory) = self.order_factory_for_reset()? {
+            factory.reset_factory();
+        }
+
+        {
+            let mut clock = self.actor.try_clock_mut()?;
+            for (_, name) in self.gtd_timers.drain() {
+                clock.cancel_timer(name.as_str());
+            }
+
+            if self.is_exiting {
+                clock.cancel_timer(self.market_exit_timer_name.as_str());
+            }
+        }
+
+        self.managed_time_event_last_id = None;
+        self.reset_market_exit_state();
+
+        if let Some(manager) = &mut self.order_manager {
+            manager.reset();
+        }
+
+        Ok(())
+    }
+
+    fn order_factory_for_reset(&self) -> anyhow::Result<Option<RefMut<'_, OrderFactory>>> {
+        self.order_factory
+            .as_ref()
+            .map(|factory| {
+                factory
+                    .try_borrow_mut()
+                    .map_err(|e| anyhow::anyhow!("Cannot reset strategy order factory: {e}"))
+            })
+            .transpose()
+    }
+
     /// Resets the market exit state.
     pub fn reset_market_exit_state(&mut self) {
         self.is_exiting = false;
         self.pending_stop = false;
         self.market_exit_attempts = 0;
+    }
+
+    /// Cancels every strategy-managed good-till-date expiry and releases its order ID.
+    pub fn cancel_gtd_expiries(&mut self) {
+        for timer_name in std::mem::take(&mut self.gtd_timers).into_values() {
+            self.clock_mut().cancel_timer(timer_name.as_str());
+        }
     }
 }
 
@@ -425,7 +481,7 @@ fn strategy_id_with_order_id_tag(
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
-    use nautilus_common::{cache::Cache, clock::TestClock};
+    use nautilus_common::{cache::Cache, clock::VirtualClock};
     use nautilus_core::UnixNanos;
     use nautilus_model::{
         enums::{OrderSide, OrderType, TimeInForce, TrailingOffsetType, TriggerType},
@@ -749,7 +805,7 @@ mod tests {
         core.config.order_id_tag = Some("A-B".to_string());
 
         let trader_id = TraderId::from("TRADER-001");
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::default()));
         let portfolio = Rc::new(RefCell::new(Portfolio::new(
             clock.clone(),
@@ -777,7 +833,7 @@ mod tests {
         let mut core = StrategyCore::new(config);
 
         let trader_id = TraderId::from("TRADER-001");
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::default()));
         let portfolio = Rc::new(RefCell::new(Portfolio::new(
             clock.clone(),
@@ -804,7 +860,7 @@ mod tests {
         let mut core = StrategyCore::new(config);
 
         let trader_id = TraderId::from("TRADER-001");
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::default()));
         let portfolio = Rc::new(RefCell::new(Portfolio::new(
             clock.clone(),
@@ -1165,9 +1221,9 @@ mod tests {
         let account_id = AccountId::from("SIM-001");
 
         let is_initialized = portfolio.is_initialized();
-        let balances_locked = portfolio.balances_locked(&venue);
-        let initial_margins = portfolio.instrument_initial_margins(&venue);
-        let maintenance_margins = portfolio.instrument_maintenance_margins(&venue);
+        let balances_locked = portfolio.balances_locked(&venue, None);
+        let initial_margins = portfolio.instrument_initial_margins(&venue, None);
+        let maintenance_margins = portfolio.instrument_maintenance_margins(&venue, None);
         let unrealized_pnls = portfolio.unrealized_pnls(&venue, None);
         let realized_pnls = portfolio.realized_pnls(&venue, None);
         let net_exposures = portfolio.net_exposures(&venue, None);
@@ -1229,7 +1285,7 @@ mod tests {
         let mut core = StrategyCore::new(config);
 
         let trader_id = TraderId::from("TRADER-001");
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::default()));
         let portfolio = Rc::new(RefCell::new(Portfolio::new(
             clock.clone(),

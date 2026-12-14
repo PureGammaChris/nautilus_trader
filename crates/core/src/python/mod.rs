@@ -13,8 +13,6 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-#![expect(clippy::doc_markdown, reason = "Python docstrings")]
-
 //! Python bindings and interoperability built using [`PyO3`](https://pyo3.rs).
 
 #![allow(
@@ -85,6 +83,35 @@ use crate::{
         NANOSECONDS_IN_SECOND,
     },
 };
+
+/// Registers Python module constants and records their names and types for stub generation.
+#[macro_export]
+macro_rules! register_pyo3_constants {
+    ($module:literal, $m:ident, $($name:ident $(= $value:expr)?),+ $(,)?) => {
+        $(
+            $crate::register_pyo3_constants!(@constant $module, $m, $name, $name $(, $value)?);
+        )+
+    };
+    (@constant $module:literal, $m:ident, $name:ident, $default:ident, $value:expr) => {
+        $crate::register_pyo3_constants!(@constant $module, $m, $name, $value);
+    };
+    (@constant $module:literal, $m:ident, $name:ident, $value:expr) => {{
+        pyo3_stub_gen::inventory::submit! {
+            pyo3_stub_gen::type_info::PyVariableInfo {
+                name: stringify!($name),
+                module: $module,
+                r#type: || {
+                    fn type_output<T: pyo3_stub_gen::PyStubType>(_: fn() -> T) -> pyo3_stub_gen::TypeInfo {
+                        T::type_output()
+                    }
+                    type_output(|| $value)
+                },
+                default: None,
+            }
+        }
+        $m.add(stringify!($name), $value)?;
+    }};
+}
 
 /// Clones a Python object reference by attaching to the interpreter.
 ///
@@ -172,7 +199,7 @@ impl<'py, T> IntoPyObjectNautilusExt<'py> for T where T: IntoPyObjectExt<'py> {}
 ///
 /// # Errors
 ///
-/// Returns a error if accessing the type name fails.
+/// Returns an error if accessing the type name fails.
 pub fn get_pytype_name<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyString>> {
     obj.get_type().name()
 }
@@ -221,16 +248,20 @@ pub fn to_pynotimplemented_err(e: impl Display) -> PyErr {
 ///
 /// # Errors
 ///
-/// Returns a `PyErr` if registering any module components fails.
+/// Returns an error if registering any module components fails.
 #[pymodule]
 #[rustfmt::skip]
 pub fn core(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(NAUTILUS_VERSION), NAUTILUS_VERSION)?;
-    m.add(stringify!(NAUTILUS_USER_AGENT), NAUTILUS_USER_AGENT)?;
-    m.add(stringify!(MILLISECONDS_IN_SECOND), MILLISECONDS_IN_SECOND)?;
-    m.add(stringify!(NANOSECONDS_IN_SECOND), NANOSECONDS_IN_SECOND)?;
-    m.add(stringify!(NANOSECONDS_IN_MILLISECOND), NANOSECONDS_IN_MILLISECOND)?;
-    m.add(stringify!(NANOSECONDS_IN_MICROSECOND), NANOSECONDS_IN_MICROSECOND)?;
+    register_pyo3_constants!(
+        "nautilus_trader.core",
+        m,
+        NAUTILUS_VERSION,
+        NAUTILUS_USER_AGENT,
+        MILLISECONDS_IN_SECOND,
+        NANOSECONDS_IN_SECOND,
+        NANOSECONDS_IN_MILLISECOND,
+        NANOSECONDS_IN_MICROSECOND,
+    );
     m.add_class::<UUID4>()?;
     m.add_function(wrap_pyfunction!(casing::py_convert_to_snake_case, m)?)?;
     m.add_function(wrap_pyfunction!(string::py_mask_api_key, m)?)?;

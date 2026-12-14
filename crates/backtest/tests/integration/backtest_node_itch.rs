@@ -13,9 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! BacktestNode integration tests using AAPL ITCH L3 order book data.
+//! `BacktestNode` integration tests using AAPL ITCH L3 order book data.
 //!
-//! Requires both `streaming` (for BacktestNode) and `high-precision`
+//! Requires both `streaming` (for `BacktestNode`) and `high-precision`
 //! (for 128-bit ITCH parquet encoding) features.
 
 #![cfg(all(feature = "streaming", feature = "high-precision"))]
@@ -23,23 +23,23 @@
 use std::fmt::Debug;
 
 use nautilus_backtest::{
-    config::{
-        BacktestDataConfig, BacktestEngineConfig, BacktestRunConfig, BacktestVenueConfig,
-        NautilusDataType,
-    },
+    config::{BacktestDataConfig, BacktestEngineConfig, BacktestRunConfig, BacktestVenueConfig},
     node::BacktestNode,
 };
 use nautilus_common::{actor::DataActor, throttler::RateLimit};
 use nautilus_core::DurationNanos;
+use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
-    data::QuoteTick,
+    data::{NautilusDataType, QuoteTick},
     enums::{AccountType, BookType, OmsType, OrderSide},
     identifiers::{InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
     types::{Currency, Quantity},
 };
-use nautilus_persistence::backend::catalog::ParquetDataCatalog;
+use nautilus_persistence::{
+    backend::parquet::catalog::ParquetDataCatalog, config::DataCatalogConfig,
+};
 use nautilus_risk::engine::config::RiskEngineConfig;
 use nautilus_testkit::common::{itch_aapl_equity, load_itch_aapl_deltas};
 use nautilus_trading::{
@@ -60,7 +60,10 @@ const CI_DELTA_LIMIT_GRID_MM: usize = 10_000;
 fn create_itch_catalog(quotes: &[QuoteTick], instrument: &InstrumentAny) -> (TempDir, String) {
     let temp_dir = TempDir::new().unwrap();
     let catalog_path = temp_dir.path().to_str().unwrap().to_string();
-    let catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(temp_dir.path())
+        .build()
+        .unwrap();
 
     catalog.write_instruments(vec![instrument.clone()]).unwrap();
     catalog.write_to_parquet(quotes, None, None, None).unwrap();
@@ -76,6 +79,7 @@ fn xnas_venue_config() -> BacktestVenueConfig {
         .book_type(BookType::L1_MBP)
         .starting_balances(vec!["1_000_000 USD".to_string()])
         .base_currency(Currency::from("USD"))
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()))
         .build()
         .unwrap()
 }
@@ -83,7 +87,7 @@ fn xnas_venue_config() -> BacktestVenueConfig {
 fn quote_data_config(catalog_path: &str, instrument_id: InstrumentId) -> BacktestDataConfig {
     BacktestDataConfig::builder()
         .data_type(NautilusDataType::QuoteTick)
-        .catalog_path(catalog_path.to_string())
+        .catalog(DataCatalogConfig::new(catalog_path.to_string(), None, None))
         .instrument_id(instrument_id)
         .build()
         .unwrap()

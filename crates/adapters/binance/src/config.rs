@@ -17,10 +17,11 @@
 
 use std::{any::Any, collections::HashMap, fmt::Debug, str::FromStr, time::Duration};
 
-use nautilus_common::factories::ClientConfig;
+use nautilus_common::{config::check_unique_values, factories::ClientConfig};
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
+use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_model::{
     enums::OmsType,
     identifiers::{AccountId, InstrumentId},
@@ -32,10 +33,13 @@ use nautilus_network::{
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::common::enums::{BinanceEnvironment, BinanceMarginType, BinanceProductType};
+use crate::common::{
+    enums::{BinanceEnvironment, BinanceMarginType, BinanceProductType},
+    instruments::filter_values,
+};
 
 /// Configuration for Binance instrument loading.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -63,6 +67,9 @@ pub struct BinanceInstrumentProviderConfig {
     /// applied it and Rust live clients cannot safely invoke arbitrary Python.
     pub filter_callable: Option<String>,
     /// Whether instrument parser failures should be logged as warnings.
+    ///
+    /// Non-trading symbols skipped during bulk loads always log at debug;
+    /// this flag applies to explicitly selected symbols and unexpected failures.
     #[builder(default = true)]
     pub log_warnings: bool,
     /// Whether to query account-specific commission rates for every loaded symbol.
@@ -79,10 +86,12 @@ impl Default for BinanceInstrumentProviderConfig {
 impl BinanceInstrumentProviderConfig {
     /// Validates instrument loading configuration.
     ///
+    /// Filter selection uniqueness uses trimmed, uppercase values.
+    ///
     /// # Errors
     ///
-    /// Returns an error for malformed IDs, unsupported filters, or a legacy
-    /// callable filter that Binance v2 cannot execute safely.
+    /// Returns an error if IDs are malformed, selections contain duplicates, filters are
+    /// unsupported, or a legacy callable filter cannot run safely in Binance v2.
     pub fn validate(&self, product_type: BinanceProductType) -> anyhow::Result<()> {
         if let Some(filter_callable) = self
             .filter_callable
@@ -121,6 +130,21 @@ impl BinanceInstrumentProviderConfig {
             validate_filter_strings(key, value)?;
         }
 
+        self.validate_selections()?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_selections(&self) -> anyhow::Result<()> {
+        if let Some(values) = &self.load_ids {
+            check_unique_values("instrument_provider.load_ids", values)?;
+        }
+
+        for (name, value) in &self.filters {
+            if value.is_array() || value.is_null() {
+                filter_values(self, name)?;
+            }
+        }
+
         Ok(())
     }
 
@@ -150,11 +174,12 @@ fn validate_filter_strings(name: &str, value: &serde_json::Value) -> anyhow::Res
         valid,
         "Binance instrument filter {name:?} must be a non-empty string or array of strings"
     );
+
     Ok(())
 }
 
 /// Spot market-data transport mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.binance", eq, from_py_object)
@@ -174,7 +199,7 @@ pub enum BinanceSpotMarketDataMode {
 /// Configuration for Binance data client.
 ///
 /// Ed25519 API keys are required for SBE WebSocket streams.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -191,6 +216,10 @@ pub struct BinanceDataClientConfig {
     /// Environment (live, testnet, or demo).
     #[builder(default = BinanceEnvironment::Live)]
     pub environment: BinanceEnvironment,
+    /// API key (Ed25519).
+    pub api_key: Option<SecretString>,
+    /// API secret (Ed25519 base64-encoded or PEM).
+    pub api_secret: Option<SecretString>,
     /// Optional base URL override for HTTP API.
     pub base_url_http: Option<String>,
     /// Optional base URL override for WebSocket.
@@ -198,30 +227,40 @@ pub struct BinanceDataClientConfig {
     /// Live USD-M Futures data overrides are normalized onto the matching
     /// `/market/ws` and `/public/ws` routes.
     pub base_url_ws: Option<String>,
-    /// API key (Ed25519).
-    pub api_key: Option<SecretString>,
-    /// API secret (Ed25519 base64-encoded or PEM).
-    pub api_secret: Option<SecretString>,
+    /// Optional proxy URL for HTTP and WebSocket transports.
+    pub proxy_url: Option<SecretString>,
     /// Spot market-data transport mode.
     ///
     /// - `Sbe` uses SBE streams and requires Ed25519 credentials.
     /// - `Json` forces public JSON streams with no credentials.
     #[builder(default)]
     pub spot_market_data_mode: BinanceSpotMarketDataMode,
+    /// Whether USD-M Futures trade subscriptions use the raw `<symbol>@trade` stream.
+    ///
+    /// When false, trades come from `<symbol>@aggTrade`. When true, each order book trade
+    /// emits one `TradeTick` with the venue trade ID instead of the aggregate trade ID.
+    /// Binance serves the raw stream on the public route but does not list it in the
+    /// USD-M market stream documentation. Supported for USD-M Futures clients only.
+    #[builder(default)]
+    pub use_usdm_raw_trades: bool,
     /// Instrument loading and fee configuration.
     #[builder(default)]
     pub instrument_provider: BinanceInstrumentProviderConfig,
-    /// Interval in seconds for a full instrument catalog refresh.
+    /// Interval (minutes) between full instrument refreshes.
     ///
-    /// Set to 0 to disable. Defaults to 3600 (60 minutes).
-    #[builder(default = 3600)]
-    pub instrument_refresh_interval_secs: u64,
+    /// Set to 0 to disable periodic refresh.
+    #[builder(default = 60)]
+    pub update_instruments_interval_mins: u64,
     /// Interval in seconds for polling exchange info to detect instrument status
     /// changes (e.g. Trading -> Halt). Set to 0 to disable. Defaults to 3600 (60 minutes).
     #[builder(default = 3600)]
     pub instrument_status_poll_secs: u64,
-    /// Optional proxy URL for HTTP and WebSocket transports.
-    pub proxy_url: Option<SecretString>,
+    /// Maximum time to wait for an initial, post-reconnect, or recovery order book
+    /// snapshot in seconds.
+    ///
+    /// Bounds each REST depth snapshot request for diff depth books. Set to 0 to disable.
+    #[builder(default = DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS)]
+    pub book_snapshot_timeout_secs: u64,
     /// Receive window in milliseconds for signed HTTP requests.
     #[builder(default = 5_000)]
     pub recv_window_ms: u64,
@@ -249,9 +288,11 @@ nautilus_core::impl_pyo3_config_getters!(BinanceDataClientConfig {
     base_url_http: Option<String>,
     base_url_ws: Option<String>,
     spot_market_data_mode: BinanceSpotMarketDataMode,
+    use_usdm_raw_trades: bool,
     instrument_provider: BinanceInstrumentProviderConfig,
-    instrument_refresh_interval_secs: u64,
+    update_instruments_interval_mins: u64,
     instrument_status_poll_secs: u64,
+    book_snapshot_timeout_secs: u64,
     recv_window_ms: u64,
     max_retries: u32,
     retry_delay_initial_ms: u64,
@@ -271,11 +312,19 @@ impl BinanceDataClientConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid receive-window, provider, or Binance US settings.
+    /// Returns an error if the receive-window, provider, raw trade, or Binance US settings are
+    /// invalid.
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_recv_window(self.recv_window_ms)?;
         validate_retry_config(&self.retry_config())?;
         self.instrument_provider.validate(self.product_type)?;
+
+        if self.use_usdm_raw_trades {
+            anyhow::ensure!(
+                self.product_type == BinanceProductType::UsdM,
+                "use_usdm_raw_trades supports USD-M Futures clients only"
+            );
+        }
 
         if self.us {
             anyhow::ensure!(
@@ -315,7 +364,7 @@ impl ClientConfig for BinanceDataClientConfig {
 ///
 /// Global execution uses WebSocket API authentication with Ed25519 credentials.
 /// Binance US uses HMAC-signed HTTP requests and listen-key user data streams.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -335,6 +384,10 @@ pub struct BinanceExecutionClientConfig {
     /// Environment (live, testnet, or demo).
     #[builder(default = BinanceEnvironment::Live)]
     pub environment: BinanceEnvironment,
+    /// API key (uses an environment variable if not provided).
+    pub api_key: Option<SecretString>,
+    /// API secret (Ed25519 for Global or HMAC for Binance US).
+    pub api_secret: Option<SecretString>,
     /// Optional base URL override for HTTP API.
     pub base_url_http: Option<String>,
     /// Optional base URL override for WebSocket user data stream.
@@ -343,6 +396,8 @@ pub struct BinanceExecutionClientConfig {
     pub base_url_ws: Option<String>,
     /// Optional base URL override for WebSocket trading API (Spot and USD-M Futures).
     pub base_url_ws_trading: Option<String>,
+    /// Optional proxy URL for HTTP and WebSocket transports.
+    pub proxy_url: Option<SecretString>,
     /// Whether to use the WebSocket trading API for order operations (Spot and USD-M Futures).
     #[builder(default = true)]
     pub use_ws_trading: bool,
@@ -352,11 +407,11 @@ pub struct BinanceExecutionClientConfig {
     /// Instrument loading and fee configuration.
     #[builder(default)]
     pub instrument_provider: BinanceInstrumentProviderConfig,
-    /// Interval in seconds for refreshing the execution instrument cache.
+    /// Interval (minutes) between execution instrument cache refreshes.
     ///
-    /// Set to 0 to disable. Defaults to 3600 (60 minutes).
-    #[builder(default = 3600)]
-    pub instrument_refresh_interval_secs: u64,
+    /// Set to 0 to disable periodic refresh.
+    #[builder(default = 60)]
+    pub update_instruments_interval_mins: u64,
     /// Whether to use Binance-native GTD orders.
     ///
     /// Set to false only when the strategy manages GTD expiry locally. The adapter then maps GTD
@@ -383,8 +438,6 @@ pub struct BinanceExecutionClientConfig {
     /// Standard Binance Futures taker fee is 0.0004 (0.04%).
     #[builder(default = Decimal::new(4, 4))]
     pub default_taker_fee: Decimal,
-    /// Optional proxy URL for HTTP and WebSocket transports.
-    pub proxy_url: Option<SecretString>,
     /// Receive window in milliseconds for signed HTTP requests.
     #[builder(default = 5_000)]
     pub recv_window_ms: u64,
@@ -400,10 +453,6 @@ pub struct BinanceExecutionClientConfig {
     /// Whether to route this Spot client to Binance US.
     #[builder(default)]
     pub us: bool,
-    /// API key (uses an environment variable if not provided).
-    pub api_key: Option<SecretString>,
-    /// API secret (Ed25519 for Global or HMAC for Binance US).
-    pub api_secret: Option<SecretString>,
     /// Initial leverage per Binance symbol (e.g. BTCUSDT -> 20), applied during connect.
     pub futures_leverages: Option<HashMap<String, u32>>,
     /// Margin type per Binance symbol (e.g. BTCUSDT -> Cross), applied during connect.
@@ -438,7 +487,7 @@ nautilus_core::impl_pyo3_config_getters!(BinanceExecutionClientConfig {
     use_ws_trading: bool,
     ws_trading_setup_timeout_ms: u64,
     instrument_provider: BinanceInstrumentProviderConfig,
-    instrument_refresh_interval_secs: u64,
+    update_instruments_interval_mins: u64,
     use_gtd: bool,
     use_position_ids: bool,
     oms_type: Option<OmsType>,
@@ -467,8 +516,8 @@ impl BinanceExecutionClientConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid receive-window, WS trading setup timeout, provider, or
-    /// Binance US settings.
+    /// Returns an error if the receive-window, WS trading setup timeout, provider, or Binance US
+    /// settings are invalid.
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_recv_window(self.recv_window_ms)?;
         validate_retry_config(&self.retry_config())?;
@@ -530,6 +579,7 @@ impl ClientConfig for BinanceExecutionClientConfig {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_common::config::ConfigError;
     use rstest::rstest;
 
     use super::*;
@@ -571,6 +621,7 @@ mod tests {
             r#"
 environment = "Testnet"
 product_type = "USD_M"
+update_instruments_interval_mins = 30
 instrument_status_poll_secs = 600
 "#,
         )
@@ -579,7 +630,10 @@ instrument_status_poll_secs = 600
         assert_eq!(config.environment, BinanceEnvironment::Testnet);
         assert_eq!(config.product_type, BinanceProductType::UsdM);
         assert_eq!(config.spot_market_data_mode, BinanceSpotMarketDataMode::Sbe);
+        assert!(!config.use_usdm_raw_trades);
+        assert_eq!(config.update_instruments_interval_mins, 30);
         assert_eq!(config.instrument_status_poll_secs, 600);
+        assert_eq!(config.book_snapshot_timeout_secs, 10);
     }
 
     #[rstest]
@@ -594,6 +648,36 @@ spot_market_data_mode = "Json"
         assert_eq!(
             config.spot_market_data_mode,
             BinanceSpotMarketDataMode::Json
+        );
+    }
+
+    #[rstest]
+    fn test_data_config_toml_use_usdm_raw_trades_override() {
+        let config: BinanceDataClientConfig = toml::from_str(
+            r#"
+product_type = "USD_M"
+use_usdm_raw_trades = true
+"#,
+        )
+        .unwrap();
+
+        assert!(config.use_usdm_raw_trades);
+        assert!(config.validate().is_ok());
+    }
+
+    #[rstest]
+    #[case(BinanceProductType::Spot)]
+    #[case(BinanceProductType::CoinM)]
+    fn test_data_config_rejects_raw_trades_outside_usdm(#[case] product_type: BinanceProductType) {
+        let config = BinanceDataClientConfig {
+            product_type,
+            use_usdm_raw_trades: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "use_usdm_raw_trades supports USD-M Futures clients only"
         );
     }
 
@@ -619,10 +703,7 @@ product_types = ["SPOT", "USD_M"]
         assert_eq!(config.use_ws_trading, expected.use_ws_trading);
         assert_eq!(config.ws_trading_setup_timeout_ms, 10_000);
         assert_eq!(config.instrument_provider, expected.instrument_provider);
-        assert_eq!(
-            config.instrument_refresh_interval_secs,
-            expected.instrument_refresh_interval_secs
-        );
+        assert_eq!(config.update_instruments_interval_mins, 60);
         assert_eq!(config.use_gtd, expected.use_gtd);
         assert_eq!(config.use_position_ids, expected.use_position_ids);
         assert_eq!(config.oms_type, expected.oms_type);
@@ -819,5 +900,83 @@ oms_type = "Hedging"
                 "Binance instrument filter \"bases\" must be a non-empty string or array of strings"
             );
         }
+    }
+
+    #[rstest]
+    #[case("load_ids", serde_json::json!(["BTCUSDT.BINANCE", "ETHUSDT.BINANCE"]))]
+    fn test_instrument_provider_selection_uniqueness(
+        #[case] field: &str,
+        #[case] mut values: serde_json::Value,
+        #[values(false, true)] duplicate: bool,
+    ) {
+        if duplicate {
+            let entries = values.as_array_mut().unwrap();
+            entries.push(entries[0].clone());
+        }
+
+        let mut input = serde_json::to_value(BinanceInstrumentProviderConfig::default()).unwrap();
+        input[field] = values;
+        let config: BinanceInstrumentProviderConfig = serde_json::from_value(input).unwrap();
+        let original = serde_json::to_value(&config).unwrap();
+
+        let expected = if duplicate {
+            Err(ConfigError::duplicate(
+                format!("instrument_provider.{field}"),
+                None,
+            ))
+        } else {
+            Ok(())
+        };
+
+        let result = config
+            .validate(BinanceProductType::Spot)
+            .map_err(|e| e.downcast::<ConfigError>().unwrap());
+
+        assert_eq!(result, expected);
+        assert_eq!(serde_json::to_value(&config).unwrap(), original);
+    }
+
+    #[rstest]
+    #[case("symbols")]
+    #[case("bases")]
+    #[case("quotes")]
+    #[case("contract_types")]
+    fn test_filter_arrays_reject_duplicates(#[case] field: &str) {
+        let mut config = BinanceInstrumentProviderConfig::default();
+        config.filters.insert(
+            field.to_string(),
+            serde_json::json!(["first", "second", "first"]),
+        );
+        let error = config.validate(BinanceProductType::UsdM).unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<ConfigError>(),
+            Some(&ConfigError::duplicate(
+                format!("instrument_provider.filters.{field}"),
+                None
+            ))
+        );
+    }
+
+    #[rstest]
+    #[case("symbols", serde_json::json!(["BTCUSDT", " btcusdt "]))]
+    #[case("bases", serde_json::json!(["BTC", " btc "]))]
+    #[case("quotes", serde_json::json!(["USDT", " usdt "]))]
+    #[case("contract_types", serde_json::json!(["PERPETUAL", " perpetual "]))]
+    fn test_filter_arrays_reject_normalized_duplicates(
+        #[case] field: &str,
+        #[case] values: serde_json::Value,
+    ) {
+        let mut config = BinanceInstrumentProviderConfig::default();
+        config.filters.insert(field.to_string(), values.clone());
+        let error = config.validate(BinanceProductType::UsdM).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ConfigError>(),
+            Some(&ConfigError::duplicate(
+                format!("instrument_provider.filters.{field}"),
+                None
+            ))
+        );
+        assert_eq!(config.filters.get(field), Some(&values));
     }
 }

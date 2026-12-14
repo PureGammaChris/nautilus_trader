@@ -17,10 +17,14 @@ use anyhow::Context;
 use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_MICROSECOND};
 use nautilus_model::{
     data::BarSpecification,
-    enums::{AggressorSide, BarAggregation, BookAction, OptionKind, OrderSide, PriceType},
+    enums::{
+        AggressorSide, BarAggregation, BookAction, ExerciseStyle, OptionKind, OrderSide, PriceType,
+        SettlementType,
+    },
     identifiers::{InstrumentId, Symbol, TradeId},
     types::{PRICE_MAX, PRICE_MIN, Price, fixed::check_fixed_precision},
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, de};
 use ustr::Ustr;
 
@@ -46,7 +50,7 @@ const FNV_PRIME: u64 = 0x0100_0000_01b3;
 ///
 /// # Errors
 ///
-/// Returns a deserialization error if the input is not a valid string.
+/// Returns an error if the input is not a valid string.
 pub(crate) fn deserialize_uppercase<'de, D>(deserializer: D) -> Result<Ustr, D::Error>
 where
     D: Deserializer<'de>,
@@ -58,8 +62,7 @@ where
 ///
 /// # Errors
 ///
-/// Returns a deserialization error if the input is not numeric or if the string cannot be parsed
-/// as `f64`.
+/// Returns an error if the input is not numeric or if the string cannot be parsed as `f64`.
 pub(crate) fn deserialize_f64_or_string<'de, D>(deserializer: D) -> Result<f64, D::Error>
 where
     D: Deserializer<'de>,
@@ -82,6 +85,11 @@ where
         fn visit_str<E: de::Error>(self, v: &str) -> Result<f64, E> {
             v.parse().map_err(de::Error::custom)
         }
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<f64, M::Error> {
+            serde_json::Number::deserialize(de::value::MapAccessDeserializer::new(map))?
+                .as_f64()
+                .ok_or_else(|| de::Error::custom("number is outside f64 bounds"))
+        }
     }
     deserializer.deserialize_any(F64OrString)
 }
@@ -90,8 +98,7 @@ where
 ///
 /// # Errors
 ///
-/// Returns a deserialization error if a non-null input is not numeric or if the string cannot be
-/// parsed as `f64`.
+/// Returns an error if a non-null input is not numeric or if the string cannot be parsed as `f64`.
 pub(crate) fn deserialize_opt_f64_or_string<'de, D>(
     deserializer: D,
 ) -> Result<Option<f64>, D::Error>
@@ -122,6 +129,9 @@ where
         fn visit_str<E: de::Error>(self, v: &str) -> Result<Option<f64>, E> {
             v.parse().map(Some).map_err(de::Error::custom)
         }
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Option<f64>, M::Error> {
+            deserialize_f64_or_string(de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
     }
     deserializer.deserialize_any(OptF64OrString)
 }
@@ -133,12 +143,16 @@ where
 /// symbol, timestamp, price, amount, and side so replayed data yields the same
 /// identifier across runs. FNV-1a is stable across architectures and crate
 /// versions; the 0x1f delimiter keeps variable-length fields from colliding.
+///
+/// `price` and `amount` are plain decimal text without trailing zeros, such as the `Display`
+/// output of a normalized `Decimal` or of an `f64`, so equal values derive the same identifier
+/// from machine messages and CSV records.
 #[must_use]
 pub fn derive_trade_id(
     symbol: Ustr,
     ts_event_ns: u64,
-    price: f64,
-    amount: f64,
+    price: &str,
+    amount: &str,
     side: &str,
 ) -> TradeId {
     let mut hash: u64 = FNV_OFFSET_BASIS;
@@ -148,9 +162,9 @@ pub fn derive_trade_id(
         b"\x1f",
         &ts_event_ns.to_le_bytes(),
         b"\x1f",
-        &price.to_bits().to_le_bytes(),
+        price.as_bytes(),
         b"\x1f",
-        &amount.to_bits().to_le_bytes(),
+        amount.as_bytes(),
         b"\x1f",
         side.as_bytes(),
     ] {
@@ -243,23 +257,23 @@ pub fn normalize_instrument_id(
 
 /// Normalizes the given amount by truncating it to the specified decimal precision.
 ///
-/// Uses rounding to the nearest integer before truncation to avoid floating-point
-/// precision issues (e.g., `0.1 * 10` becoming `0.9999999999`).
+/// Amounts within 1e-9 of a step at `precision` (in units of that step) snap to the step
+/// instead, so upstream floating-point artifacts such as `2.9999999999999996` keep their
+/// intended size.
+///
+/// # Panics
+///
+/// Panics if `precision` exceeds 19, beyond which the tolerance is not representable.
 #[must_use]
-pub fn normalize_amount(amount: f64, precision: u8) -> f64 {
-    let factor = 10_f64.powi(i32::from(precision));
-    // Round to nearest integer first to handle floating-point precision issues,
-    // then truncate toward zero to maintain the original truncation semantics
-    let scaled = amount * factor;
-    let rounded = scaled.round();
-    // If the rounded value is very close to scaled, use it; otherwise use trunc
-    // This handles edge cases like 0.1 * 10 = 0.9999999999... -> 1.0
-    let result = if (rounded - scaled).abs() < 1e-9 {
-        rounded.trunc()
+pub fn normalize_amount(amount: Decimal, precision: u8) -> Decimal {
+    let precision = u32::from(precision);
+    let rounded = amount.round_dp(precision);
+
+    if (rounded - amount).abs() < Decimal::new(1, 9 + precision) {
+        rounded
     } else {
-        scaled.trunc()
-    };
-    result / factor
+        amount.trunc_with_scale(precision)
+    }
 }
 
 /// Parses a Nautilus price from the given `value`.
@@ -300,6 +314,24 @@ pub const fn parse_option_kind(value: TardisOptionType) -> OptionKind {
     match value {
         TardisOptionType::Call => OptionKind::Call,
         TardisOptionType::Put => OptionKind::Put,
+    }
+}
+
+/// Returns the option exercise style and settlement type for the given Tardis `exchange`.
+///
+/// Tardis metadata carries neither attribute, so each value follows the venue's contract
+/// specification. A value is `None` for an exchange with no verified specification, and for
+/// Deribit settlement, which no single settlement type represents.
+#[must_use]
+pub const fn option_terms(
+    exchange: TardisExchange,
+) -> (Option<ExerciseStyle>, Option<SettlementType>) {
+    match exchange {
+        TardisExchange::Deribit => (Some(ExerciseStyle::European), None),
+        TardisExchange::BybitOptions | TardisExchange::OkexOptions => {
+            (Some(ExerciseStyle::European), Some(SettlementType::Cash))
+        }
+        _ => (None, None),
     }
 }
 
@@ -424,8 +456,54 @@ mod tests {
     use std::str::FromStr;
 
     use rstest::rstest;
+    use rust_decimal_macros::dec;
 
     use super::*;
+
+    #[rstest]
+    #[case("1e400")]
+    #[case("-1e400")]
+    fn test_deserialize_numeric_out_of_range(#[case] input: &str) {
+        let required = deserialize_f64_or_string(&mut serde_json::Deserializer::from_str(input));
+        let optional =
+            deserialize_opt_f64_or_string(&mut serde_json::Deserializer::from_str(input));
+
+        assert!(required.is_err());
+        assert!(optional.is_err());
+    }
+
+    #[rstest]
+    #[case(serde_json::json!(1.25), 1.25)]
+    #[case(serde_json::json!(25), 25.0)]
+    #[case(serde_json::json!(-3), -3.0)]
+    #[case(serde_json::json!("2.5e2"), 250.0)]
+    fn test_deserialize_numeric_fields(#[case] input: serde_json::Value, #[case] expected: f64) {
+        let json = input.to_string();
+        let required = deserialize_f64_or_string(&mut serde_json::Deserializer::from_str(&json));
+        let optional =
+            deserialize_opt_f64_or_string(&mut serde_json::Deserializer::from_str(&json));
+
+        assert_eq!(required.unwrap(), expected);
+        assert_eq!(optional.unwrap(), Some(expected));
+    }
+
+    #[rstest]
+    fn test_deserialize_numeric_null() {
+        let required = deserialize_f64_or_string(serde_json::Value::Null);
+        let optional = deserialize_opt_f64_or_string(serde_json::Value::Null);
+
+        assert!(required.is_err());
+        assert_eq!(optional.unwrap(), None);
+    }
+
+    #[rstest]
+    #[case(serde_json::json!({"number": "1.5"}))]
+    #[case(serde_json::json!(true))]
+    #[case(serde_json::json!("invalid"))]
+    fn test_deserialize_numeric_invalid(#[case] input: serde_json::Value) {
+        assert!(deserialize_f64_or_string(input.clone()).is_err());
+        assert!(deserialize_opt_f64_or_string(input).is_err());
+    }
 
     #[rstest]
     #[case(0.0, 0, false)]
@@ -525,38 +603,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case(0.00001, 4, 0.0)]
-    #[case(1.2345, 3, 1.234)]
-    #[case(1.2345, 2, 1.23)]
-    #[case(-1.2345, 3, -1.234)]
-    #[case(123.456, 0, 123.0)]
-    fn test_normalize_amount(#[case] amount: f64, #[case] precision: u8, #[case] expected: f64) {
+    #[case(dec!(0.00001), 4, dec!(0))]
+    #[case(dec!(1.2345), 3, dec!(1.234))]
+    #[case(dec!(1.2345), 2, dec!(1.23))]
+    #[case(dec!(-1.2345), 3, dec!(-1.234))]
+    #[case(dec!(123.456), 0, dec!(123))]
+    #[case(dec!(0.1), 1, dec!(0.1))]
+    #[case(dec!(1.123456789), 9, dec!(1.123456789))]
+    #[case(dec!(0), 8, dec!(0))]
+    #[case(dec!(-0.1), 1, dec!(-0.1))]
+    #[case(dec!(2.9999999999999996), 0, dec!(3))]
+    #[case(dec!(0.29999999999999998), 1, dec!(0.3))]
+    #[case(dec!(2.999999998), 0, dec!(2))]
+    #[case(dec!(100000000.123456789), 8, dec!(100000000.12345678))]
+    fn test_normalize_amount(
+        #[case] amount: Decimal,
+        #[case] precision: u8,
+        #[case] expected: Decimal,
+    ) {
         let result = normalize_amount(amount, precision);
         assert_eq!(result, expected);
-    }
-
-    #[rstest]
-    fn test_normalize_amount_floating_point_edge_cases() {
-        // Test that floating-point edge cases are handled correctly
-        // 0.1 * 10 can become 0.9999999... due to IEEE 754
-        let result = normalize_amount(0.1, 1);
-        assert_eq!(result, 0.1);
-
-        // Test with values that could have precision issues
-        let result = normalize_amount(0.7, 1);
-        assert_eq!(result, 0.7);
-
-        // Test large precision
-        let result = normalize_amount(1.123456789, 9);
-        assert_eq!(result, 1.123456789);
-
-        // Test zero
-        let result = normalize_amount(0.0, 8);
-        assert_eq!(result, 0.0);
-
-        // Test negative values
-        let result = normalize_amount(-0.1, 1);
-        assert_eq!(result, -0.1);
     }
 
     #[rstest]
@@ -580,8 +646,31 @@ mod tests {
     }
 
     #[rstest]
+    #[case::deribit(TardisExchange::Deribit, Some(ExerciseStyle::European), None)]
+    #[case::bybit_options(
+        TardisExchange::BybitOptions,
+        Some(ExerciseStyle::European),
+        Some(SettlementType::Cash)
+    )]
+    #[case::okex_options(
+        TardisExchange::OkexOptions,
+        Some(ExerciseStyle::European),
+        Some(SettlementType::Cash)
+    )]
+    #[case::binance_options(TardisExchange::BinanceOptions, None, None)]
+    #[case::binance_european_options(TardisExchange::BinanceEuropeanOptions, None, None)]
+    #[case::huobi_dm_options(TardisExchange::HuobiDmOptions, None, None)]
+    fn test_option_terms(
+        #[case] exchange: TardisExchange,
+        #[case] exercise_style: Option<ExerciseStyle>,
+        #[case] settlement_type: Option<SettlementType>,
+    ) {
+        assert_eq!(option_terms(exchange), (exercise_style, settlement_type));
+    }
+
+    #[rstest]
     fn test_parse_timestamp() {
-        let input_timestamp: u64 = 1583020803145000;
+        let input_timestamp: u64 = 1_583_020_803_145_000;
         let expected_nanos: UnixNanos =
             UnixNanos::from(input_timestamp * NANOSECONDS_IN_MICROSECOND);
 
@@ -606,7 +695,7 @@ mod tests {
     #[case("trade_bar_5m", 5, BarAggregation::Minute)]
     #[case("trade_bar_60m", 1, BarAggregation::Hour)]
     #[case("trade_bar_100ticks", 100, BarAggregation::Tick)]
-    #[case("trade_bar_100000vol", 100000, BarAggregation::Volume)]
+    #[case("trade_bar_100000vol", 100_000, BarAggregation::Volume)]
     fn test_parse_bar_spec(
         #[case] value: &str,
         #[case] expected_step: usize,
@@ -665,20 +754,20 @@ mod tests {
 
     #[rstest]
     fn test_derive_trade_id_is_deterministic_and_16_hex_chars() {
-        let first = derive_trade_id(Ustr::from("XBTUSD"), 1_700_000_000, 7996.0, 50.0, "sell");
-        let second = derive_trade_id(Ustr::from("XBTUSD"), 1_700_000_000, 7996.0, 50.0, "sell");
+        let first = derive_trade_id(Ustr::from("XBTUSD"), 1_700_000_000, "7996", "50", "sell");
+        let second = derive_trade_id(Ustr::from("XBTUSD"), 1_700_000_000, "7996", "50", "sell");
         assert_eq!(first, second);
         assert_eq!(first.as_str().len(), 16);
     }
 
     #[rstest]
-    #[case::symbol_changed(derive_trade_id(Ustr::from("ETHUSD"), 1, 1.0, 1.0, "buy"))]
-    #[case::ts_changed(derive_trade_id(Ustr::from("XBTUSD"), 2, 1.0, 1.0, "buy"))]
-    #[case::price_changed(derive_trade_id(Ustr::from("XBTUSD"), 1, 2.0, 1.0, "buy"))]
-    #[case::amount_changed(derive_trade_id(Ustr::from("XBTUSD"), 1, 1.0, 2.0, "buy"))]
-    #[case::side_changed(derive_trade_id(Ustr::from("XBTUSD"), 1, 1.0, 1.0, "sell"))]
+    #[case::symbol_changed(derive_trade_id(Ustr::from("ETHUSD"), 1, "1", "1", "buy"))]
+    #[case::ts_changed(derive_trade_id(Ustr::from("XBTUSD"), 2, "1", "1", "buy"))]
+    #[case::price_changed(derive_trade_id(Ustr::from("XBTUSD"), 1, "2", "1", "buy"))]
+    #[case::amount_changed(derive_trade_id(Ustr::from("XBTUSD"), 1, "1", "2", "buy"))]
+    #[case::side_changed(derive_trade_id(Ustr::from("XBTUSD"), 1, "1", "1", "sell"))]
     fn test_derive_trade_id_each_field_affects_output(#[case] altered: TradeId) {
-        let baseline = derive_trade_id(Ustr::from("XBTUSD"), 1, 1.0, 1.0, "buy");
+        let baseline = derive_trade_id(Ustr::from("XBTUSD"), 1, "1", "1", "buy");
         assert_ne!(baseline, altered);
     }
 
@@ -686,8 +775,25 @@ mod tests {
     fn test_derive_trade_id_field_delimiter_prevents_collision() {
         // Without the 0x1f delimiter, concatenated bytes for these two inputs
         // would collapse into the same stream.
-        let a = derive_trade_id(Ustr::from("A"), 1, 0.0, 0.0, "buy");
-        let b = derive_trade_id(Ustr::from("A\x00"), 256, 0.0, 0.0, "buy");
+        let a = derive_trade_id(Ustr::from("A"), 1, "0", "0", "buy");
+        let b = derive_trade_id(Ustr::from("A\x00"), 256, "0", "0", "buy");
         assert_ne!(a, b);
+    }
+
+    #[rstest]
+    fn test_derive_trade_id_matches_csv_and_machine_text() {
+        let price = dec!(7996.50).normalize().to_string();
+        let amount = dec!(0.000000150).normalize().to_string();
+
+        let machine = derive_trade_id(Ustr::from("XBTUSD"), 1, &price, &amount, "buy");
+        let csv = derive_trade_id(
+            Ustr::from("XBTUSD"),
+            1,
+            &7996.5_f64.to_string(),
+            &0.000_000_15_f64.to_string(),
+            "buy",
+        );
+
+        assert_eq!(machine, csv);
     }
 }

@@ -18,7 +18,7 @@ use std::{cell::RefCell, rc::Rc};
 use nautilus_backtest::data_client::BacktestDataClient;
 use nautilus_common::{
     cache::Cache,
-    clock::{Clock, TestClock},
+    clock::{Clock, VirtualClock},
     messages::data::{DataCommand, SubscribeCommand, SubscribeOptionChain},
     msgbus::MessageBus,
 };
@@ -50,11 +50,12 @@ fn make_btc_option(strike: &str, kind: OptionKind) -> InstrumentAny {
             .raw_symbol(Symbol::from(raw_symbol_str))
             .underlying(Currency::from("BTC"))
             .quote_currency(Currency::USD())
+            .strike_currency(Currency::USD())
             .settlement_currency(Currency::from("BTC"))
             .is_inverse(false)
             .option_kind(kind)
             .strike_price(Price::from(strike))
-            .activation_ns(UnixNanos::from(1_671_696_000_000_000_000u64))
+            .activation_ns(UnixNanos::from(1_671_696_000_000_000_000_u64))
             .expiration_ns(UnixNanos::from(EXPIRATION_NS))
             .price_precision(3)
             .size_precision(1)
@@ -77,7 +78,7 @@ fn test_atm_relative_subscription_unblocks_via_backtest_client() {
     let _ =
         MessageBus::new(TraderId::test_default(), UUID4::new(), None, None).register_message_bus();
 
-    let clock = Rc::new(RefCell::new(TestClock::new()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let cache = Rc::new(RefCell::new(Cache::default()));
 
     let data_engine = Rc::new(RefCell::new(DataEngine::new(
@@ -110,26 +111,29 @@ fn test_atm_relative_subscription_unblocks_via_backtest_client() {
             .add_instrument(make_btc_option(strike, OptionKind::Put));
     }
 
-    let series_id = OptionSeriesId::new(
+    let series_id = OptionSeriesId::new_derived(
         venue,
         Ustr::from("BTC"),
         Ustr::from("BTC"),
         UnixNanos::from(EXPIRATION_NS),
     );
 
-    let cmd = DataCommand::Subscribe(SubscribeCommand::OptionChain(SubscribeOptionChain::new(
-        series_id,
-        StrikeRange::AtmRelative {
-            strikes_above: 2,
-            strikes_below: 2,
-        },
-        Some(1000),
-        UUID4::new(),
-        UnixNanos::default(),
-        Some(client_id),
-        Some(venue),
-        None,
-    )));
+    let cmd = DataCommand::Subscribe(SubscribeCommand::OptionChain(
+        SubscribeOptionChain::new(
+            series_id,
+            StrikeRange::AtmRelative {
+                strikes_above: 2,
+                strikes_below: 2,
+            },
+            Some(1000),
+            UUID4::new(),
+            UnixNanos::default(),
+            Some(client_id),
+            Some(venue),
+            None,
+        )
+        .unwrap(),
+    ));
 
     data_engine.borrow_mut().execute(cmd);
 

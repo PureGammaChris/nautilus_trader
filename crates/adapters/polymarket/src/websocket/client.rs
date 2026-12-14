@@ -15,21 +15,28 @@
 
 //! Provides the WebSocket client for the Polymarket CLOB API.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+use std::{
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+    time::Duration,
 };
 
+use nautilus_core::datetime::MILLISECONDS_IN_SECOND;
 use nautilus_live::{
     SocketControl,
+    book::snapshot::SnapshotGate,
     task::{TaskJoinOutcome, TaskSlot, finish_task},
 };
 use nautilus_network::{
-    SocketStateSink,
+    ConnectionUrl, SocketStateSink,
+    http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     websocket::{
-        AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_epoch_message_handler, proxy::ProxyUrl,
+        AuthTracker, InitialConnectRetryPolicy, SubscriptionState, TransportBackend,
+        WebSocketClient, WebSocketConfig, channel_epoch_message_handler, proxy::ProxyUrl,
     },
 };
 
@@ -54,7 +61,7 @@ pub(super) const POLYMARKET_HEARTBEAT_PAYLOAD: &str = "PING";
 const POLYMARKET_HEARTBEAT_TIMEOUT_SECS: u64 = POLYMARKET_HEARTBEAT_SECS * 3;
 
 /// Polymarket WebSocket channel: market data or authenticated user data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WsChannel {
     Market,
     User,
@@ -87,14 +94,24 @@ impl WsSubscriptionHandle {
             .map_err(|e| anyhow::anyhow!("Failed to send UnsubscribeMarket: {e}"))
     }
 
-    // Constructs a handle around a raw command sender. Test-only: lets unit
-    // tests observe the commands the handle emits without spinning up the real
-    // feed handler.
-    #[cfg(test)]
-    pub(crate) fn from_sender(sender: tokio::sync::mpsc::UnboundedSender<HandlerCommand>) -> Self {
-        Self {
-            cmd_tx: Arc::new(tokio::sync::RwLock::new(sender)),
-        }
+    /// Sends a recovery subscription-cycle command to the handler.
+    pub async fn cycle_market_subscription(
+        &self,
+        asset_ids: Vec<String>,
+        cancel: tokio_util::sync::CancellationToken,
+        responder: tokio::sync::oneshot::Sender<super::handler::CycleMarketOutcome>,
+        gate: SnapshotGate,
+    ) -> anyhow::Result<()> {
+        self.cmd_tx
+            .read()
+            .await
+            .send(HandlerCommand::CycleMarketSubscription {
+                asset_ids,
+                cancel,
+                responder,
+                gate,
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to send CycleMarketSubscription: {e}"))
     }
 }
 
@@ -106,7 +123,7 @@ impl WsSubscriptionHandle {
 #[derive(Debug)]
 pub struct PolymarketWebSocketClient {
     channel: WsChannel,
-    url: String,
+    url: ConnectionUrl,
     connection_mode: Arc<AtomicU8>,
     signal: Arc<AtomicBool>,
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
@@ -121,6 +138,7 @@ pub struct PolymarketWebSocketClient {
     task_handle: TaskSlot<()>,
     subscribe_new_markets: bool,
     transport_backend: TransportBackend,
+    connect_timeout_ms: u64,
     proxy_url: Option<ProxyUrl>,
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
@@ -209,9 +227,10 @@ impl PolymarketWebSocketClient {
         proxy_url: Option<ProxyUrl>,
     ) -> Self {
         let (placeholder_tx, _) = tokio::sync::mpsc::unbounded_channel();
+
         Self {
             channel,
-            url,
+            url: url.into(),
             connection_mode: Arc::new(AtomicU8::new(ConnectionMode::Closed.as_u8())),
             signal: Arc::new(AtomicBool::new(false)),
             cmd_tx: Arc::new(tokio::sync::RwLock::new(placeholder_tx)),
@@ -224,10 +243,16 @@ impl PolymarketWebSocketClient {
             task_handle: TaskSlot::new(),
             subscribe_new_markets,
             transport_backend,
+            connect_timeout_ms: 15_000,
             proxy_url,
             socket_sink: None,
             socket_control: None,
         }
+    }
+
+    pub(crate) fn with_connect_timeout(mut self, timeout_secs: u64) -> Self {
+        self.connect_timeout_ms = timeout_secs.saturating_mul(MILLISECONDS_IN_SECOND);
+        self
     }
 
     /// Configures socket state reporting for the underlying transport.
@@ -242,11 +267,6 @@ impl PolymarketWebSocketClient {
     pub(crate) fn with_socket_control(mut self, control: SocketControl) -> Self {
         self.socket_control = Some(control);
         self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn proxy_url(&self) -> Option<&ProxyUrl> {
-        self.proxy_url.as_ref()
     }
 
     /// Establishes the WebSocket connection and spawns the message handler.
@@ -267,6 +287,9 @@ impl PolymarketWebSocketClient {
         let client = WebSocketClient::epoch_builder()
             .config(cfg)
             .epoch_handler(message_handler)
+            .maybe_initial_connect_retry_policy(
+                (self.channel == WsChannel::Market).then(Self::initial_connect_retry_policy),
+            )
             .maybe_state_sink(
                 self.socket_control
                     .as_ref()
@@ -280,6 +303,7 @@ impl PolymarketWebSocketClient {
             let handle = client.reconnect_handle();
             control.register(move || handle.request_reconnect());
         }
+
         let connection_epoch = client.connection_epoch();
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
@@ -291,7 +315,7 @@ impl PolymarketWebSocketClient {
         let client_mode = client.connection_mode_atomic();
         self.connection_mode = client_mode;
 
-        log::debug!("Polymarket WebSocket connected: {}", self.url);
+        log::debug!("Polymarket WebSocket connected: {}", self.url.origin());
 
         // Replay retained state onto the new session. Unlike the RECONNECTED sentinel
         // path, a fresh connect() never fires resubscribe_all() inside the handler.
@@ -316,6 +340,7 @@ impl PolymarketWebSocketClient {
                         .send(HandlerCommand::SubscribeUser)
                         .map_err(|e| anyhow::anyhow!("Failed to replay SubscribeUser: {e}"))?;
                 }
+
                 None
             }
         };
@@ -347,45 +372,51 @@ impl PolymarketWebSocketClient {
             );
 
             loop {
-                match handler.next().await {
-                    Some(PolymarketWsMessage::Reconnected) => {
+                let msg = match handler.next().await {
+                    Some(PolymarketWsMessage::Reconnected { .. }) => {
                         log::info!("Polymarket WebSocket reconnected");
-
-                        if handler.send(PolymarketWsMessage::Reconnected).is_err() {
-                            if handler.is_stopped() {
-                                log::debug!("Output channel closed, stopping handler");
-                            } else {
-                                log::error!("Output channel closed, stopping handler");
-                            }
-                            break;
-                        }
+                        PolymarketWsMessage::Reconnected { shard_id: None }
                     }
-                    Some(msg) => {
-                        if handler.send(msg).is_err() {
-                            if handler.is_stopped() {
-                                log::debug!("Output channel closed, stopping handler");
-                            } else {
-                                log::error!("Output channel closed, stopping handler");
-                            }
-                            break;
-                        }
-                    }
+                    Some(msg) => msg,
                     None => {
                         if handler.is_stopped() {
                             log::debug!("Stop signal received, ending handler task");
                         } else {
                             log::warn!("Polymarket WebSocket stream ended unexpectedly");
                         }
+
                         break;
                     }
+                };
+
+                if handler.send(msg).is_err() {
+                    if handler.is_stopped() {
+                        log::debug!("Output channel closed, stopping handler");
+                    } else {
+                        log::error!("Output channel closed, stopping handler");
+                    }
+
+                    break;
                 }
             }
+
             log::debug!("Polymarket WebSocket handler task completed");
         }) {
             self.out_rx = None;
             anyhow::bail!("Failed to start Polymarket WebSocket handler task: {e}");
         }
+
         Ok(())
+    }
+
+    fn initial_connect_retry_policy() -> InitialConnectRetryPolicy {
+        InitialConnectRetryPolicy {
+            max_attempts: NonZeroU32::new(5).expect("initial connect attempts must be non-zero"),
+            delay_initial: Duration::from_millis(500),
+            delay_max: Duration::from_secs(5),
+            backoff_factor: 2.0,
+            jitter_ms: 250,
+        }
     }
 
     fn websocket_config(&self) -> WebSocketConfig {
@@ -396,12 +427,14 @@ impl PolymarketWebSocketClient {
             WsChannel::User => Some(POLYMARKET_HEARTBEAT_PAYLOAD.to_string()),
         };
 
+        let headers = create_standard_nautilus_headers();
+
         WebSocketConfig {
-            url: self.url.clone(),
-            headers: vec![],
+            url: self.url.expose().to_owned(),
+            headers,
             heartbeat_interval_secs: Some(POLYMARKET_HEARTBEAT_SECS),
             heartbeat_payload,
-            connect_timeout_ms: Some(15_000),
+            connect_timeout_ms: Some(self.connect_timeout_ms),
             reconnect_delay_initial_ms: Some(250),
             reconnect_delay_max_ms: Some(5_000),
             reconnect_backoff_factor: Some(2.0),
@@ -409,8 +442,11 @@ impl PolymarketWebSocketClient {
             reconnect_max_attempts: None,
             heartbeat_timeout_secs: Some(POLYMARKET_HEARTBEAT_TIMEOUT_SECS),
             idle_timeout_ms: None,
+            writer_capacity: None,
             backend: self.transport_backend,
             proxy_url: self.proxy_url.as_ref().map(|url| url.expose().to_string()),
+            max_message_size_bytes: None,
+            max_frame_size_bytes: None,
         }
     }
 
@@ -460,6 +496,7 @@ impl PolymarketWebSocketClient {
                 "Polymarket WebSocket handler did not stop after abort"
             )),
         };
+
         // Invalidate after the task has stopped so any in-flight auth_tracker.succeed()
         // calls from the handler cannot race with and survive the invalidation.
         self.auth_tracker.invalidate();
@@ -467,6 +504,7 @@ impl PolymarketWebSocketClient {
         if let Some(control) = &self.socket_control {
             control.deregister();
         }
+
         log::debug!("Polymarket WebSocket disconnected");
         task_result
     }
@@ -484,7 +522,7 @@ impl PolymarketWebSocketClient {
     /// Returns the URL this client connects to.
     #[must_use]
     pub fn url(&self) -> &str {
-        &self.url
+        self.url.expose()
     }
 
     /// Returns the number of active market asset subscriptions (pending + confirmed).
@@ -524,6 +562,7 @@ impl PolymarketWebSocketClient {
                 "subscribe_market() requires a market-channel client (created with new_market())"
             );
         }
+
         self.cmd_tx
             .read()
             .await
@@ -531,20 +570,27 @@ impl PolymarketWebSocketClient {
             .map_err(|e| anyhow::anyhow!("Failed to send SubscribeMarket: {e}"))
     }
 
-    /// Remove asset IDs from the active subscription set.
+    /// Queues removal of the given market asset subscriptions.
     ///
-    /// The IDs are dropped from the reconnect set so they will not be
-    /// re-subscribed after a reconnect. No wire message is sent.
+    /// The handler removes the IDs from reconnect replay and attempts a wire unsubscribe
+    /// on the current connection. If that connection changes before the write, the
+    /// unsubscribe is dropped rather than sent on the replacement connection.
+    ///
+    /// Success means the command was queued, not acknowledged by the venue. The handler
+    /// logs wire-send failures rather than returning them to the caller.
     ///
     /// # Errors
     ///
-    /// Returns an error if called on a user-channel client (incompatible channel).
+    /// Returns an error if:
+    /// - Called on a user-channel client.
+    /// - The command cannot be queued.
     pub async fn unsubscribe_market(&self, asset_ids: Vec<String>) -> anyhow::Result<()> {
         if self.channel != WsChannel::Market {
             anyhow::bail!(
                 "unsubscribe_market() requires a market-channel client (created with new_market())"
             );
         }
+
         self.cmd_tx
             .read()
             .await
@@ -563,6 +609,7 @@ impl PolymarketWebSocketClient {
                 "subscribe_user() requires a user-channel client (created with new_user())"
             );
         }
+
         self.cmd_tx
             .read()
             .await
@@ -623,47 +670,43 @@ impl Drop for PolymarketWebSocketClient {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-
-    use axum::{
-        Router,
-        extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade},
-        response::Response,
-        routing::get,
-    };
-    use nautilus_network::{
-        RECONNECTED,
-        websocket::{TransportBackend, WebSocketConfig, proxy::ProxyUrl},
-    };
+    use nautilus_network::websocket::{TransportBackend, WebSocketConfig, proxy::ProxyUrl};
     use rstest::rstest;
 
     use super::*;
 
-    async fn handle_upgrade(ws: WebSocketUpgrade) -> Response {
-        ws.on_upgrade(handle_socket)
+    impl WsSubscriptionHandle {
+        pub(crate) fn from_sender(
+            sender: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+        ) -> Self {
+            Self {
+                cmd_tx: Arc::new(tokio::sync::RwLock::new(sender)),
+            }
+        }
     }
 
-    async fn handle_socket(mut socket: WebSocket) {
-        let _ = socket
-            .send(AxumWsMessage::Text(RECONNECTED.to_string().into()))
-            .await;
+    impl PolymarketWebSocketClient {
+        pub(crate) fn proxy_url(&self) -> Option<&ProxyUrl> {
+            self.proxy_url.as_ref()
+        }
     }
 
-    async fn start_test_server() -> SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind test websocket server");
-        let addr = listener.local_addr().expect("test websocket address");
-        let router = Router::new().route("/ws", get(handle_upgrade));
-
-        tokio::spawn(async move {
-            axum::serve(listener, router)
-                .await
-                .expect("test websocket server failed");
-        });
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-        addr
+    #[rstest]
+    #[case("wss://stream.example.com/feed", "wss://stream.example.com")]
+    #[case(
+        "wss://SYN-user:SYN-password@stream.example.com:9443/SYN-path?token=SYN-query#SYN-fragment",
+        "wss://stream.example.com:9443"
+    )]
+    fn test_debug_preserves_url_origin(#[case] url: &str, #[case] origin: &str) {
+        let client = PolymarketWebSocketClient::new_market(
+            Some(url.to_string()),
+            false,
+            TransportBackend::default(),
+        );
+        let debug = format!("{client:?}");
+        assert!(debug.contains(&format!("url: {origin:?}")));
+        assert!(!debug.contains("SYN-"));
+        assert_eq!(client.url.expose(), url);
     }
 
     #[tokio::test]
@@ -675,6 +718,7 @@ mod tests {
         );
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         client.cmd_tx = Arc::new(tokio::sync::RwLock::new(cmd_tx));
+
         client
             .task_handle
             .insert(tokio::spawn(std::future::pending()));
@@ -692,31 +736,18 @@ mod tests {
     }
 
     #[rstest]
-    #[tokio::test]
-    async fn connect_forwards_reconnected_message_to_receiver() {
-        let addr = start_test_server().await;
-        let mut client = PolymarketWebSocketClient::new_market(
-            Some(format!("ws://{addr}/ws")),
-            false,
-            TransportBackend::default(),
+    #[case::default(30, 30_000)]
+    #[case::custom(41, 41_000)]
+    #[case::large(u64::MAX, u64::MAX)]
+    fn market_connection_timeout(#[case] timeout_secs: u64, #[case] expected_ms: u64) {
+        let client =
+            PolymarketWebSocketClient::new_market(None, false, TransportBackend::default())
+                .with_connect_timeout(timeout_secs);
+
+        assert_eq!(
+            client.websocket_config().connect_timeout_ms,
+            Some(expected_ms)
         );
-
-        client.connect().await.expect("connect websocket client");
-
-        let message =
-            tokio::time::timeout(tokio::time::Duration::from_secs(2), client.next_message())
-                .await
-                .expect("wait for websocket message");
-
-        assert!(matches!(
-            message,
-            Some(super::super::messages::PolymarketWsMessage::Reconnected)
-        ));
-
-        client
-            .disconnect()
-            .await
-            .expect("disconnect websocket client");
     }
 
     #[rstest]
@@ -745,8 +776,8 @@ mod tests {
         let user_config = user.websocket_config();
         let market_debug = format!("{market:?}");
         let user_debug = format!("{user:?}");
+
         let assert_common = |config: &WebSocketConfig| {
-            assert_eq!(config.headers, Vec::<(String, String)>::new());
             assert_eq!(config.heartbeat_interval_secs, Some(10));
             assert_eq!(config.connect_timeout_ms, Some(15_000));
             assert_eq!(config.reconnect_delay_initial_ms, Some(250));

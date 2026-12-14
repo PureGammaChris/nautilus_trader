@@ -15,7 +15,7 @@
 
 //! Binance venue constants and API endpoints.
 
-use std::{num::NonZeroU32, sync::LazyLock};
+use std::{num::NonZeroU32, sync::LazyLock, time::Duration};
 
 use nautilus_model::identifiers::{ClientId, Venue};
 use nautilus_network::ratelimiter::quota::Quota;
@@ -33,12 +33,12 @@ pub static BINANCE_VENUE: LazyLock<Venue> = LazyLock::new(|| Venue::new(Ustr::fr
 pub static BINANCE_CLIENT_ID: LazyLock<ClientId> =
     LazyLock::new(|| ClientId::new(Ustr::from(BINANCE)));
 
-/// Binance Link and Trade broker ID for Spot.
+/// Binance Link and Trade integration ID for Spot.
 ///
 /// <https://developers.binance.com/docs/binance_link/link-and-trade>
 pub const BINANCE_NAUTILUS_SPOT_BROKER_ID: &str = "TD67BGP9";
 
-/// Binance Link and Trade broker ID for Futures.
+/// Binance Link and Trade integration ID for Futures.
 ///
 /// <https://developers.binance.com/docs/binance_link/link-and-trade>
 pub const BINANCE_NAUTILUS_FUTURES_BROKER_ID: &str = "aHRE4BCj";
@@ -63,6 +63,15 @@ pub const BINANCE_WS_HEARTBEAT_SECS: u64 = 20;
 
 /// Binance European Options API base URL (live exchange).
 pub const BINANCE_OPTIONS_HTTP_URL: &str = "https://eapi.binance.com";
+
+/// Binance Portfolio Margin API base URL (live exchange).
+///
+/// The Portfolio Margin General Info page documents only this production host; no PAPI testnet or
+/// demo host exists. Testnet and demo environments must be rejected rather than redirected here
+/// or to a standard Futures host.
+///
+/// <https://developers.binance.com/docs/derivatives/portfolio-margin/general-info>
+pub const BINANCE_PAPI_HTTP_URL: &str = "https://papi.binance.com";
 
 /// Binance European Options API base URL (testnet/demo).
 pub const BINANCE_OPTIONS_TESTNET_HTTP_URL: &str = "https://testnet.binancefuture.com";
@@ -179,6 +188,9 @@ pub const BINANCE_EAPI_PATH: &str = "/eapi/v1";
 /// Binance SAPI version path for wallet, margin, and other account management endpoints.
 pub const BINANCE_SAPI_PATH: &str = "/sapi/v1";
 
+/// Binance Portfolio Margin API version path.
+pub const BINANCE_PAPI_PATH: &str = "/papi/v1";
+
 /// Describes a static rate limit quota for a product type.
 #[derive(Clone, Copy, Debug)]
 pub struct BinanceRateLimitQuota {
@@ -192,6 +204,9 @@ pub struct BinanceRateLimitQuota {
     pub limit: u32,
 }
 
+pub(crate) const BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE: NonZeroU32 =
+    NonZeroU32::new(1_200).expect("non-zero");
+
 /// Spot & margin REST limits (default IP weights).
 ///
 /// References:
@@ -201,7 +216,7 @@ pub const BINANCE_SPOT_RATE_LIMITS: &[BinanceRateLimitQuota] = &[
         rate_limit_type: BinanceRateLimitType::RequestWeight,
         interval: BinanceRateLimitInterval::Minute,
         interval_num: 1,
-        limit: 1_200,
+        limit: BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE.get(),
     },
     BinanceRateLimitQuota {
         rate_limit_type: BinanceRateLimitType::Orders,
@@ -292,12 +307,35 @@ pub const BINANCE_EAPI_RATE_LIMITS: &[BinanceRateLimitQuota] = &[
     },
 ];
 
-/// WebSocket subscription rate limit: 5 messages per second.
+/// Portfolio Margin REST limits (default IP weights and account order counts).
 ///
-/// Binance limits incoming WebSocket messages (subscribe/unsubscribe) to 5 per second.
-pub static BINANCE_WS_SUBSCRIPTION_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
-    Quota::per_second(NonZeroU32::new(5).expect("non-zero")).expect("valid constant")
-});
+/// References:
+/// - <https://developers.binance.com/docs/derivatives/portfolio-margin/general-info>
+pub const BINANCE_PAPI_RATE_LIMITS: &[BinanceRateLimitQuota] = &[
+    BinanceRateLimitQuota {
+        rate_limit_type: BinanceRateLimitType::RequestWeight,
+        interval: BinanceRateLimitInterval::Minute,
+        interval_num: 1,
+        limit: 6_000,
+    },
+    BinanceRateLimitQuota {
+        rate_limit_type: BinanceRateLimitType::Orders,
+        interval: BinanceRateLimitInterval::Minute,
+        interval_num: 1,
+        limit: 1_200,
+    },
+];
+
+/// WebSocket subscription rate limit: one message per 300 ms with no burst.
+///
+/// Binance limits incoming WebSocket messages (subscribe/unsubscribe) to 5 per second and
+/// closes the connection with code 1008 ("Too many requests") when that is exceeded. A
+/// `Quota::per_second(5)` token bucket allows a burst of 5 followed by one refill every
+/// 200 ms, so up to 9 messages can land within the first rolling second and trip the
+/// limit. A fixed 300 ms period (about 3.3 messages per second) spaces every message
+/// evenly and stays under the venue limit with headroom.
+pub static BINANCE_WS_SUBSCRIPTION_QUOTA: LazyLock<Quota> =
+    LazyLock::new(|| Quota::with_period(Duration::from_millis(300)).expect("valid constant"));
 
 /// WebSocket connection rate limit: 1 per second (conservative).
 ///
@@ -318,12 +356,15 @@ pub const BINANCE_GTX_ORDER_REJECT_CODE: i64 = -5022;
 
 /// Binance error code for new order rejected.
 ///
-/// For spot LIMIT_MAKER orders, this code is returned with the message
+/// For spot `LIMIT_MAKER` orders, this code is returned with the message
 /// "Order would immediately match and take." to indicate a post-only rejection.
 pub const BINANCE_NEW_ORDER_REJECTED_CODE: i64 = -2010;
 
 /// Binance error code returned when an order is not found.
 pub const BINANCE_NO_SUCH_ORDER_CODE: i64 = -2013;
+
+/// Binance error code returned when a listen key does not exist.
+pub const BINANCE_INVALID_LISTEN_KEY_CODE: i64 = -1125;
 
 /// Binance error code returned when order execution status is unknown.
 pub const BINANCE_UNEXPECTED_RESPONSE_CODE: i64 = -1006;
@@ -338,10 +379,13 @@ pub const BINANCE_STATUS_UNKNOWN_CODE: i64 = -1007;
 /// account-level hedge mode that PM keeps in sync across UM/CM.
 pub const BINANCE_FUTURES_DUAL_SIDE_SYNC_REJECT_CODE: i64 = -4531;
 
-/// Binance Spot LIMIT_MAKER rejection message.
+/// Binance Spot `LIMIT_MAKER` rejection message.
 ///
-/// This message is specific to post-only (LIMIT_MAKER) orders that would match immediately.
+/// This message is specific to post-only (`LIMIT_MAKER`) orders that would match immediately.
 pub const BINANCE_SPOT_POST_ONLY_REJECT_MSG: &str = "Order would immediately match and take.";
+
+/// Maximum depth of a Binance partial order book snapshot.
+pub const BINANCE_PARTIAL_BOOK_DEPTH: usize = 20;
 
 /// Valid order book depth levels for Binance.
 pub const BINANCE_BOOK_DEPTHS: [u32; 7] = [5, 10, 20, 50, 100, 500, 1000];
@@ -357,6 +401,7 @@ mod tests {
         assert_eq!(BINANCE_GTX_ORDER_REJECT_CODE, -5022);
         assert_eq!(BINANCE_NEW_ORDER_REJECTED_CODE, -2010);
         assert_eq!(BINANCE_NO_SUCH_ORDER_CODE, -2013);
+        assert_eq!(BINANCE_INVALID_LISTEN_KEY_CODE, -1125);
         assert_eq!(BINANCE_UNEXPECTED_RESPONSE_CODE, -1006);
         assert_eq!(BINANCE_STATUS_UNKNOWN_CODE, -1007);
         assert_eq!(BINANCE_FUTURES_DUAL_SIDE_SYNC_REJECT_CODE, -4531);
@@ -368,5 +413,12 @@ mod tests {
     #[case(BINANCE_SPOT_SBE_WS_API_DEMO_URL)]
     fn test_spot_sbe_ws_api_urls_use_current_schema(#[case] url: &str) {
         assert!(url.ends_with("sbeSchemaId=3&sbeSchemaVersion=5"));
+    }
+
+    #[rstest]
+    fn test_ws_subscription_quota_paces_one_message_per_period() {
+        let quota = *BINANCE_WS_SUBSCRIPTION_QUOTA;
+        assert_eq!(quota.burst_size().get(), 1);
+        assert_eq!(quota.replenish_interval(), Duration::from_millis(300));
     }
 }

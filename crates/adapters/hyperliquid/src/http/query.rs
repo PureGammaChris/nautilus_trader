@@ -13,19 +13,22 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use serde::Serialize;
+use serde::{Serialize, ser::SerializeStruct};
 
 use crate::{
-    common::enums::{HyperliquidBarInterval, HyperliquidInfoRequestType},
+    common::{
+        enums::{HyperliquidBarInterval, HyperliquidInfoRequestType},
+        parse::is_false_or_none,
+    },
     http::models::{
-        HyperliquidExchangeBuilderFee, HyperliquidExchangeCancelByCloidRequest,
+        Cloid, HyperliquidExchangeBuilderFee, HyperliquidExchangeCancelByCloidRequest,
         HyperliquidExchangeGrouping, HyperliquidExchangeModifyOrderRequest,
         HyperliquidExchangePlaceOrderRequest,
     },
 };
 
 /// Exchange action types for Hyperliquid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ExchangeActionType {
     /// Place orders
@@ -56,7 +59,7 @@ impl AsRef<str> for ExchangeActionType {
 }
 
 /// Parameters for placing orders.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct OrderParams {
     pub orders: Vec<HyperliquidExchangePlaceOrderRequest>,
     pub grouping: HyperliquidExchangeGrouping,
@@ -65,22 +68,24 @@ pub struct OrderParams {
 }
 
 /// Parameters for canceling orders.
-#[derive(Debug, Clone, Serialize)]
+///
+/// The fast-cancel flag is serialized only when true.
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelParams {
     pub cancels: Vec<HyperliquidExchangeCancelByCloidRequest>,
-    #[serde(rename = "f", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "f", skip_serializing_if = "is_false_or_none")]
     pub fast: Option<bool>,
 }
 
 /// Parameters for modifying an order.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ModifyParams {
     #[serde(flatten)]
     pub request: HyperliquidExchangeModifyOrderRequest,
 }
 
 /// Parameters for updating leverage.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateLeverageParams {
     pub asset: u32,
@@ -89,7 +94,7 @@ pub struct UpdateLeverageParams {
 }
 
 /// Parameters for updating isolated margin.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateIsolatedMarginParams {
     pub asset: u32,
@@ -98,32 +103,54 @@ pub struct UpdateIsolatedMarginParams {
 }
 
 /// Parameters for L2 book request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct L2BookParams {
     pub coin: String,
 }
 
 /// Parameters for recent trades request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RecentTradesParams {
     pub coin: String,
 }
 
 /// Parameters for user fills request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug)]
 pub struct UserFillsParams {
     pub user: String,
 }
 
+impl Serialize for UserFillsParams {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut state = serializer.serialize_struct("UserFillsParams", 2)?;
+        state.serialize_field("user", &self.user)?;
+        state.serialize_field("aggregateByTime", &false)?;
+        state.end()
+    }
+}
+
 /// Parameters for order status request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct OrderStatusParams {
     pub user: String,
     pub oid: u64,
 }
 
+/// Parameters for order status request by CLOID.
+///
+/// Hyperliquid names this field `oid`, but accepts a CLOID in place of the numeric order ID.
+#[derive(Clone, Debug, Serialize)]
+pub struct OrderStatusByCloidParams {
+    pub user: String,
+    #[serde(rename = "oid")]
+    pub cloid: Cloid,
+}
+
 /// Parameters for open orders request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct OpenOrdersParams {
     pub user: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,7 +158,7 @@ pub struct OpenOrdersParams {
 }
 
 /// Parameters for clearinghouse state request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ClearinghouseStateParams {
     pub user: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -139,13 +166,13 @@ pub struct ClearinghouseStateParams {
 }
 
 /// Parameters for spot clearinghouse state request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SpotClearinghouseStateParams {
     pub user: String,
 }
 
 /// Parameters for candle snapshot request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandleSnapshotReq {
     pub coin: String,
@@ -155,13 +182,13 @@ pub struct CandleSnapshotReq {
 }
 
 /// Wrapper for candle snapshot parameters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CandleSnapshotParams {
     pub req: CandleSnapshotReq,
 }
 
 /// Parameters for funding history request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FundingHistoryParams {
     pub coin: String,
@@ -171,13 +198,14 @@ pub struct FundingHistoryParams {
 }
 
 /// Info request parameters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum InfoRequestParams {
     L2Book(L2BookParams),
     RecentTrades(RecentTradesParams),
     UserFills(UserFillsParams),
     OrderStatus(OrderStatusParams),
+    OrderStatusByCloid(OrderStatusByCloidParams),
     OpenOrders(OpenOrdersParams),
     ClearinghouseState(ClearinghouseStateParams),
     SpotClearinghouseState(SpotClearinghouseStateParams),
@@ -187,7 +215,7 @@ pub enum InfoRequestParams {
 }
 
 /// Represents an info request wrapper for `POST /info`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct InfoRequest {
     #[serde(rename = "type")]
     pub request_type: HyperliquidInfoRequestType,
@@ -293,6 +321,17 @@ impl InfoRequest {
         }
     }
 
+    /// Creates a request to get order status for a user by CLOID.
+    pub(crate) fn order_status_by_cloid(user: &str, cloid: Cloid) -> Self {
+        Self {
+            request_type: HyperliquidInfoRequestType::OrderStatus,
+            params: InfoRequestParams::OrderStatusByCloid(OrderStatusByCloidParams {
+                user: user.to_string(),
+                cloid,
+            }),
+        }
+    }
+
     /// Creates a request to get all open orders for a user.
     pub fn open_orders(user: &str) -> Self {
         Self::open_orders_for_dex(user, None)
@@ -362,6 +401,16 @@ impl InfoRequest {
         }
     }
 
+    /// Creates a request to get the account abstraction mode for a user.
+    pub fn user_abstraction(user: &str) -> Self {
+        Self {
+            request_type: HyperliquidInfoRequestType::UserAbstraction,
+            params: InfoRequestParams::SpotClearinghouseState(SpotClearinghouseStateParams {
+                user: user.to_string(),
+            }),
+        }
+    }
+
     /// Creates a request to get user fee schedule and effective rates.
     pub fn user_fees(user: &str) -> Self {
         Self {
@@ -407,7 +456,7 @@ impl InfoRequest {
 }
 
 /// Exchange action parameters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum ExchangeActionParams {
     Order(OrderParams),
@@ -418,7 +467,7 @@ pub enum ExchangeActionParams {
 }
 
 /// Represents an exchange action wrapper for `POST /exchange`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ExchangeAction {
     #[serde(rename = "type", serialize_with = "serialize_action_type")]
     pub action_type: ExchangeActionType,
@@ -520,6 +569,40 @@ mod tests {
     };
 
     #[rstest]
+    fn test_cancel_action_serialization(
+        #[values(None, Some(false), Some(true))] fast: Option<bool>,
+        #[values(false, true)] by_cloid: bool,
+    ) {
+        let cancels = vec![HyperliquidExchangeCancelByCloidRequest {
+            asset: 7,
+            cloid: Cloid::from_hex("0x0123456789abcdef0123456789abcdef").unwrap(),
+        }];
+
+        let (mut action, name) = if by_cloid {
+            (ExchangeAction::cancel_by_cloid(cancels), "cancel_by_cloid")
+        } else {
+            (ExchangeAction::cancel(cancels), "query_cancel")
+        };
+
+        let ExchangeActionParams::Cancel(params) = &mut action.params else {
+            panic!("Expected cancel parameters");
+        };
+
+        params.fast = fast;
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/cancel_actions.json")).unwrap();
+        let expected = &fixtures[name][if fast == Some(true) { "fast" } else { "normal" }];
+        let json = serde_json::to_value(&action).unwrap();
+        let msgpack = rmp_serde::to_vec_named(&action).unwrap();
+
+        assert_eq!(json, expected["json"]);
+        assert_eq!(
+            nautilus_core::hex::encode(msgpack),
+            expected["msgpack"].as_str().unwrap()
+        );
+    }
+
+    #[rstest]
     fn test_info_request_meta() {
         let req = InfoRequest::meta();
 
@@ -562,6 +645,27 @@ mod tests {
         assert_eq!(req.request_type, HyperliquidInfoRequestType::RecentTrades);
         let json = serde_json::to_string(&req).unwrap();
         assert_eq!(json, r#"{"type":"recentTrades","coin":"BTC"}"#);
+    }
+
+    #[rstest]
+    fn test_info_request_order_status_serialization() {
+        let cloid = Cloid::from_hex("0x00000000000000000000000000000abc").unwrap();
+        let by_oid = serde_json::to_value(InfoRequest::order_status("0xabc", 42)).unwrap();
+        let by_cloid =
+            serde_json::to_value(InfoRequest::order_status_by_cloid("0xabc", cloid)).unwrap();
+
+        assert_eq!(
+            by_oid,
+            serde_json::json!({"type": "orderStatus", "user": "0xabc", "oid": 42})
+        );
+        assert_eq!(
+            by_cloid,
+            serde_json::json!({
+                "type": "orderStatus",
+                "user": "0xabc",
+                "oid": "0x00000000000000000000000000000abc",
+            })
+        );
     }
 
     #[rstest]
@@ -629,6 +733,16 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""type":"spotClearinghouseState""#));
         assert!(json.contains(r#""user":"0xabc""#));
+    }
+
+    #[rstest]
+    fn test_info_request_user_abstraction() {
+        let req = InfoRequest::user_abstraction("0xabc");
+
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({"type": "userAbstraction", "user": "0xabc"})
+        );
     }
 
     #[rstest]

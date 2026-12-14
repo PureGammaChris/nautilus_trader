@@ -26,6 +26,15 @@ The adapter is implemented in Rust with optional Python bindings. Its components
 NautilusTrader, so it does not require a separate Tardis client library installation. Consult the
 [Tardis documentation](https://docs.tardis.dev/) for the upstream APIs, formats, and server.
 
+The minimum tested Tardis Node version used by Tardis Machine is **18.3.8**. This version includes
+the Deribit fix introduced in 18.2.2 for order book normalization when queued updates already
+covered by a snapshot arrive after it. NautilusTrader does not pin the version in your Tardis Machine
+deployment.
+
+For OKX real-time streaming after **2026-10-31**, use Tardis Node 18.3.8 or later. This release
+connects OKX WebSockets on port 443; OKX stopped accepting public-internet WebSocket connections on
+port 8443 on that date.
+
 ## Supported formats
 
 Tardis provides *normalized* market data, a unified format consistent across supported exchanges.
@@ -38,7 +47,7 @@ The following normalized Tardis Machine formats are supported by NautilusTrader.
 | Tardis format       | Nautilus data type                                            |
 | :------------------ | :------------------------------------------------------------ |
 | `book_change`       | `OrderBookDeltas`                                             |
-| `book_snapshot_*`   | `OrderBookDepth10` or `OrderBookDeltas`                       |
+| `book_snapshot_*`   | `OrderBookDepth` or `OrderBookDeltas`                         |
 | `quote`             | `QuoteTick`                                                   |
 | `quote_10s`         | `QuoteTick`                                                   |
 | `trade`             | `TradeTick`                                                   |
@@ -47,7 +56,7 @@ The following normalized Tardis Machine formats are supported by NautilusTrader.
 | `option_summary`    | `OptionGreeks`; optional `QuoteTick` from BBO fields          |
 | `disconnect`        | Ignored                                                       |
 
-**Notes:**
+**Notes**:
 
 - Tardis documents `quote` as an alias for `book_snapshot_1_0ms`.
 - Tardis documents `quote_10s` as an alias for `book_snapshot_1_10s`.
@@ -55,8 +64,7 @@ The following normalized Tardis Machine formats are supported by NautilusTrader.
 - The data client emits funding rate, mark price, and index price updates from `derivative_ticker`
   messages only when their values change. The catalog replay pipeline does not write these updates.
 - Tardis `option_summary` messages include best bid/offer fields. Nautilus always maps this feed to
-  `OptionGreeks`; set `extract_bbo_as_quotes` to `true` to also emit `QuoteTick` from those BBO
-  fields.
+  `OptionGreeks`. Set `extract_bbo_as_quotes` to `true` to also emit `QuoteTick` from those BBO fields.
 - The adapter does not parse the Tardis `book_ticker`, `liquidation`, or `error` normalized formats.
 
 :::info
@@ -81,10 +89,9 @@ aggregation.
 
 ## Symbology and normalization
 
-The Tardis integration ensures compatibility with NautilusTrader's crypto exchange adapters
-by consistently normalizing symbols. Typically, NautilusTrader uses the native exchange naming
-conventions provided by Tardis. For certain exchanges, raw symbols are adjusted to adhere to
-Nautilus symbology normalization, as outlined below:
+The Tardis integration normalizes symbols consistently for compatibility with NautilusTrader's crypto exchange
+adapters. NautilusTrader usually uses the native exchange names supplied by Tardis. For some exchanges, it
+adjusts raw symbols to match Nautilus symbology, as shown below:
 
 ### Common rules
 
@@ -122,7 +129,7 @@ The table below outlines the mappings between Nautilus venues and corresponding 
 | `BITFINEX`         | `bitfinex`, `bitfinex-derivatives`                                                                           |
 | `BITFLYER`         | `bitflyer`                                                                                                   |
 | `BITGET`           | `bitget`, `bitget-futures`                                                                                   |
-| `BITMEX`           | `bitmex`                                                                                                     |
+| `BITMEX`           | `bitmex` (*historical data only*)                                                                            |
 | `BITNOMIAL`        | `bitnomial`                                                                                                  |
 | `BITSTAMP`         | `bitstamp`                                                                                                   |
 | `BLOCKCHAIN_COM`   | `blockchain-com`                                                                                             |
@@ -161,6 +168,9 @@ Some exchange IDs represent delisted venues retained for historical data. Consul
 [historical data details](https://docs.tardis.dev/historical-data-details) for availability and
 delisting status.
 
+Tardis Node [18.2.3](https://github.com/tardis-dev/tardis-node/releases/tag/18.2.3) removes BitMEX
+real-time streaming. Historical BitMEX replay, channels, and normalization remain supported.
+
 ## Environment variables
 
 The following environment variables are used by Tardis and NautilusTrader.
@@ -179,6 +189,16 @@ pro and business Tardis subscriptions.
 The [Tardis Machine Server](https://docs.tardis.dev/tardis-machine/quickstart) is a locally
 runnable server with built-in data caching. It provides tick-level historical and consolidated
 real-time cryptocurrency market data through HTTP and WebSocket APIs.
+
+:::warning
+If you cancel a historical WebSocket replay before completion, Tardis Machine 18.2.2 can terminate. This
+occurs with Tardis Node 18.2.3 on Node.js 26.7.0. The replay can leave a cached-file handle open, causing an
+`ERR_INVALID_STATE` error when garbage collection closes it. The server exit also interrupts other connected
+clients.
+
+Let replays finish where practical. The same server on Node.js 24.19.0 avoids the observed crash, but still
+produces a `DEP0137` warning. It does not fix the upstream file-handle leak.
+:::
 
 You can run complete Tardis Machine WebSocket replays from Python or Rust and write the results in
 Nautilus Parquet format. Both interfaces call the same Rust replay implementation.
@@ -251,10 +271,12 @@ Next, ensure you have a configuration JSON file available.
 
 - `tardis_ws_url` (`str | null`): Tardis Machine WebSocket URL. Defaults to
   `TARDIS_MACHINE_WS_URL`.
+- `tardis_http_url` (`str | null`): Tardis HTTP API base URL. Defaults to
+  `https://api.tardis.dev/v1`.
 - `normalize_symbols` (`bool | null`): applies Nautilus symbol normalization. Defaults to `true`.
 - `output_path` (`str | null`): output directory for Parquet data. When unset, uses
   `<NAUTILUS_PATH>/catalog/data` if `NAUTILUS_PATH` is set, then the current working directory.
-- `book_snapshot_output` (`"deltas" | "depth10" | null`): output format for snapshots. Defaults
+- `book_snapshot_output` (`"deltas" | "depth" | null`): output format for snapshots. Defaults
   to `"deltas"`.
 - `extract_bbo_as_quotes` (`bool | null`): also writes `QuoteTick` data from best bid/offer fields
   in Tardis Machine `option_summary` messages. Defaults to `false`.
@@ -291,22 +313,22 @@ An example configuration file is available at `crates/adapters/tardis/bin/exampl
 The `book_snapshot_output` configuration option controls how Tardis `book_snapshot_*` messages are
 converted and stored.
 
-| Value     | Nautilus type      | Output directory     | Description                             |
-| :-------- | :----------------- | :------------------- | :-------------------------------------- |
-| `deltas`  | `OrderBookDeltas`  | `order_book_deltas/` | Clear and add deltas for each snapshot. |
-| `depth10` | `OrderBookDepth10` | `order_book_depths/` | Snapshots with up to 10 price levels.   |
+| Value    | Nautilus type     | Output directory     | Description                             |
+| :------- | :---------------- | :------------------- | :-------------------------------------- |
+| `deltas` | `OrderBookDeltas` | `order_book_deltas/` | Clear and add deltas for each snapshot. |
+| `depth`  | `OrderBookDepth`  | `order_book_depths/` | Snapshots with all price levels.        |
 
-**When to use each format:**
+**When to use each format**:
 
 - **`deltas` (default)**: use when you need to reconstruct book state or combine snapshots with
   `book_change` data. Each snapshot becomes a clear delta followed by an add delta for each level.
-- **`depth10`**: use when a strategy needs periodic depth snapshots. Each snapshot is a single
-  record, and snapshots with more than 10 levels keep only the first 10.
+- **`depth`**: use when a strategy needs periodic depth snapshots. Each snapshot is a single
+  record with all price levels from the venue message.
 
-**Avoiding file overwrites:**
+**Avoiding file overwrites**:
 
 When downloading both `book_snapshot_*` and `book_change` data for the same instrument and date
-range, `depth10` writes snapshots to `order_book_depths/` and avoids overwriting
+range, `depth` writes snapshots to `order_book_depths/` and avoids overwriting
 `order_book_deltas/`.
 
 Example configuration with explicit format:
@@ -314,7 +336,7 @@ Example configuration with explicit format:
 ```json
 {
   "tardis_ws_url": "ws://localhost:8001",
-  "book_snapshot_output": "depth10",
+  "book_snapshot_output": "depth",
   "options": [
     {
       "exchange": "binance-futures",
@@ -375,7 +397,8 @@ if __name__ == "__main__":
 
 ### Rust replays
 
-To run a replay in Rust, create a binary similar to the following:
+To run a replay in Rust, enable the `nautilus-tardis` `replay` feature flag and create a binary
+similar to the following:
 
 ```rust
 use std::path::PathBuf;
@@ -403,7 +426,7 @@ A working example binary is available at `crates/adapters/tardis/bin/example_rep
 This can also be run using cargo:
 
 ```bash
-cargo run -p nautilus-tardis --bin tardis-replay <path_to_your_config>
+cargo run -p nautilus-tardis --features replay --bin tardis-replay <path_to_your_config>
 ```
 
 ### Option-chain backtest catalog
@@ -422,11 +445,10 @@ option instrument IDs. The option-chain manager aggregates the replayed BBO and 
 into `OptionChainSlice` snapshots. Use `snapshot_interval_ms=None` for raw publishing,
 or set an interval in milliseconds to publish thinned snapshots.
 
-Strategies can select contracts by moneyness with ATM-relative or ATM-percent strike
-ranges, by delta with `StrikeRange.delta(target, tolerance)`, or by fixed strike with
-`StrikeRange.fixed([...])`. Option order matching in backtests is quote-driven:
-marketable orders fill as takers against the opposing BBO, while passive limits can
-fill as makers when later BBO updates trade through the limit.
+Strategies can select contracts by moneyness with ATM-relative or ATM-percent strike ranges, by delta with
+`StrikeRange.delta(target, tolerance)`, or by fixed strike with `StrikeRange.fixed([...])`. Option order
+matching in backtests is quote-driven. Marketable orders fill as takers against the opposing BBO. Passive
+limits can fill as makers when later BBO updates trade through the limit.
 
 Configure option fees explicitly on the simulated venue with structural fee models such
 as `CappedOptionFeeModel` or `TieredNotionalOptionFeeModel`. There is no automatic
@@ -434,24 +456,24 @@ Tardis exchange to fee model mapping.
 
 ### Option-chain CSV catalog conversion
 
-For historical option chains from downloadable Tardis CSV files, use
-`convert_tardis_options_chain_csv(...)` to convert `options_chain` rows into
-Nautilus catalog data. This path does not call Tardis Machine or the instrument metadata API, so
-it is useful when you already have Tardis CSV files or want a no-API-key catalog bootstrap from
-downloaded data.
+For historical option chains from downloadable Tardis CSV files, use `convert_tardis_options_chain_csv(...)`
+to convert `options_chain` rows into Nautilus catalog data. This path calls neither Tardis Machine nor the
+instrument metadata API. Use it with existing Tardis CSV files or to bootstrap a catalog from downloaded data
+without an API key.
 
-The converter writes `OptionGreeks` for every selected row. With the default
-`extract_bbo_as_quotes=True`, complete best bid/offer rows also write `QuoteTick`. Keep this
-enabled for option-chain backtests: greeks-only catalogs do not provide quotes, so the chain
-manager cannot publish populated `OptionChainSlice` snapshots for strikes without BBO data.
+The converter writes `OptionGreeks` for every selected row. With the default `extract_bbo_as_quotes=True`,
+complete best bid/offer rows also write `QuoteTick`. Keep this enabled for option-chain backtests. Greeks-only
+catalogs do not provide quotes. Thus, the chain manager cannot publish populated `OptionChainSlice` snapshots
+for strikes without BBO data.
 
-Instrument derivation supports only Deribit options. For other option venues, set
-`write_instruments=False` before conversion and load the instruments through another source
-before backtesting. Leaving it enabled for a non-Deribit file can fail after data files have
-been written to the catalog. Pass daily `options_chain` CSV paths in chronological order. The
-`underlyings` filter matches symbol prefixes such as `["BTC-"]`. Set `snapshot_interval_ms` to
-keep the last row per instrument per interval within each input file, or use `None` to write
-every selected row. Rows must be ordered by `local_timestamp` within each file when thinning.
+Instrument derivation supports only Deribit options. For other option venues, set `write_instruments=False`
+before conversion and load the instruments through another source before backtesting. Leaving it enabled for a
+non-Deribit file can fail after data files have been written to the catalog.
+
+Pass daily `options_chain` CSV paths in chronological order. The `underlyings` filter matches symbol prefixes
+such as `["BTC-"]`. To keep the last row per instrument per interval within each input file, set
+`snapshot_interval_ms`. Alternatively, use `None` to write every selected row. Rows must be ordered by
+`local_timestamp` within each file when thinning.
 
 Provide explicit `price_precision` and `size_precision` for deterministic quote
 metadata. Inferred precision can increase as later rows are read, so data written earlier in a
@@ -480,6 +502,10 @@ from disk and parses it into Nautilus data. Both interfaces call the same Rust l
 
 You can also specify a `limit` parameter for the `load_*` functions to control the maximum number
 of rows loaded.
+
+The delta loaders and streamers skip any rows before the first snapshot row in the file, per the
+[Tardis FAQ](https://docs.tardis.dev/faq/order-books). A CSV that has been trimmed or split so it
+no longer starts with a snapshot row will produce zero deltas.
 
 :::note
 Loading mixed-instrument CSV files is challenging due to precision requirements and is not
@@ -558,15 +584,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Streaming Tardis CSV data
 
-For memory-efficient processing of large CSV files, the Tardis integration can load and process
-data in configurable chunks rather than loading entire files into memory at once. This is useful for
-processing multi-gigabyte CSV files without exhausting system memory.
+The Tardis integration can load and process large CSV files in configurable chunks. This lets you process
+multi-gigabyte files without loading whole files into memory or exhausting system memory.
 
 Python provides streaming functions for the following CSV data:
 
 - Order book deltas (`stream_tardis_deltas` and `stream_tardis_batched_deltas`).
-- Order book depth snapshots (`stream_tardis_depth10_from_snapshot5` and
-  `stream_tardis_depth10_from_snapshot25`).
+- Order book depth snapshots (`stream_tardis_depth_from_snapshot5` and
+  `stream_tardis_depth_from_snapshot25`).
 - Quote ticks (`stream_tardis_quotes`).
 - Trade ticks (`stream_tardis_trades`).
 - Funding rates (`stream_tardis_funding_rates`).
@@ -613,7 +638,7 @@ For order book data, streaming is available for both deltas and depth snapshots:
 from pathlib import Path
 
 from nautilus_trader.adapters.tardis import stream_tardis_deltas
-from nautilus_trader.adapters.tardis import stream_tardis_depth10_from_snapshot5
+from nautilus_trader.adapters.tardis import stream_tardis_depth_from_snapshot5
 
 
 filepath = Path("book_snapshot_5.csv")
@@ -623,8 +648,8 @@ for chunk in stream_tardis_deltas(filepath):
     print(f"Processing {len(chunk)} deltas")
     # Process delta chunk
 
-# Stream depth10 snapshots from snapshot_5 files
-for chunk in stream_tardis_depth10_from_snapshot5(filepath):
+# Stream depth snapshots from snapshot_5 files
+for chunk in stream_tardis_depth_from_snapshot5(filepath):
     print(f"Processing {len(chunk)} depth snapshots")
     # Process depth chunk
 ```
@@ -779,6 +804,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Option exercise style and settlement type
+
+Tardis metadata carries neither field. The adapter sets `exercise_style` and `settlement_type` on each
+`CryptoOption` from the Tardis exchange, with the same values as the Deribit, OKX, and Bybit adapters:
+
+| Tardis exchange                 | `exercise_style` | `settlement_type` |
+| ------------------------------- | ---------------- | ----------------- |
+| `deribit`                       | `EUROPEAN`       | `None`            |
+| `bybit-options`, `okex-options` | `EUROPEAN`       | `CASH`            |
+| Any other exchange              | `None`           | `None`            |
+
+[Option-chain CSV catalog conversion](#option-chain-csv-catalog-conversion) applies the `deribit` row.
+See [Options](../concepts/options.md#exercise-style-and-settlement-type) for the values.
+
 ## Nautilus data client
 
 `TardisDataClientConfig` and `TardisDataClientFactory` integrate a configured Tardis Machine stream
@@ -786,11 +825,15 @@ with a Nautilus node. The configuration selects one mode:
 
 - A non-empty `options` list connects to the historical `ws-replay-normalized` endpoint.
 - When `options` is empty, a non-empty `stream_options` list connects to the real-time
-  `ws-stream-normalized` endpoint and reconnects automatically after an interruption.
+  `ws-stream-normalized` endpoint and reconnects automatically after a recoverable interruption.
 
 One list must be non-empty. If both are set, `options` selects historical replay mode. These request
 options determine the upstream exchanges, symbols, and data types. Nautilus subscription commands
 do not add or remove data from the Tardis Machine WebSocket.
+
+When `options` is empty, a BitMEX entry in `stream_options` fails before any network request.
+Use historical `options` for BitMEX replay. An unsupported-exchange close from Tardis Machine
+terminates the live stream without reconnecting.
 
 The data client adds `derivative_ticker` to every configured request so it can publish funding
 rates, mark prices, and index prices when their values change. It also supports the other outputs in
@@ -816,24 +859,40 @@ Pass `factory` and `config` to `LiveNode.builder(...).add_data_client(...)`. See
 `examples/live/tardis/data_tester.py` for the node registration pattern and
 `crates/adapters/tardis/examples/node_data_tester.rs` for a complete Rust replay client.
 
-The Rust data client config can set `book_snapshot_output` to `depth10`. The Python data client
-config uses the default `deltas` output; the standalone replay JSON configuration supports both
-values.
+The Rust data client config can set `book_snapshot_output` to `depth`. The Python data client config uses the
+default `deltas` output. The standalone replay JSON configuration supports both values.
 
 ## Trade ID derivation
 
-Trade ticks use the venue-provided trade ID from the Tardis message or CSV row
-as the `TradeId`. When the venue omits the trade ID (empty string or null on
-some exchanges), both the WebSocket parser and CSV parser fall back to a
-deterministic FNV-1a hash of the symbol, timestamp, price, amount, and side.
-The same venue event yields the same trade ID across replays, keeping
-downstream dedup intact.
+Trade ticks use the venue-provided trade ID from the Tardis message or CSV row as the `TradeId`. If the venue
+omits the trade ID (empty string or null on some exchanges), both parsers use a deterministic FNV-1a hash. The
+hash includes the symbol, timestamp, price, amount, and side. Price and amount hash by decimal value, so both
+parsers derive the same ID for the same event, provided its CSV values round-trip through `f64` unchanged. The
+same venue event yields the same trade ID across replays, keeping downstream dedup intact.
 
 ## Limitations and considerations
 
 `TardisDataClient` does not implement Nautilus data requests, including instrument, order book,
 quote, trade, funding rate, and bar requests. Configure historical replay through `options`, or use
 `run_tardis_machine_replay` for catalog workflows.
+
+## Testing Tardis Node compatibility
+
+The Deribit regression feeds a snapshot, covered queued updates, and a fresh update through the
+installed Tardis Node normalizer, then checks the complete Nautilus order book. The OKX regression
+checks that the `okex`, `okex-futures`, `okex-swap`, and `okex-options` feeds resolve the
+`/ws/v5/public` endpoint on port 443 without opening a network connection. Both regressions require
+Node.js compatible with the tested `tardis-dev` package and run separately from the default Rust
+tests. From the repository root:
+
+```bash
+tardis_test_dir=$(mktemp -d)
+npm install --prefix "$tardis_test_dir" --ignore-scripts --no-audit --no-fund tardis-dev@18.3.8
+TARDIS_NODE_MODULE="$tardis_test_dir/node_modules/tardis-dev" \
+  CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4 cargo nextest run --locked -p nautilus-tardis \
+  --cargo-profile nextest --run-ignored only -E 'test(with_tardis_node)'
+rm -rf "$tardis_test_dir"
+```
 
 ## Contributing
 

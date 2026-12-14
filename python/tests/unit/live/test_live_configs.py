@@ -35,6 +35,7 @@ from nautilus_trader.live import PluginConfig
 from nautilus_trader.live import PortfolioConfig
 from nautilus_trader.live import QueueMonitorConfig
 from nautilus_trader.live import RoutingConfig
+from nautilus_trader.live import SubmissionRecoveryPolicy
 from nautilus_trader.model import BarIntervalType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import Venue
@@ -151,6 +152,7 @@ def test_data_client_config_explicit() -> None:
     """
     ip = InstrumentProviderConfig(load_all=True)
     rc = RoutingConfig(default=True)
+
     config = DataClientConfig(
         handle_revised_bars=True,
         instrument_provider=ip,
@@ -176,6 +178,7 @@ def test_live_data_engine_config_explicit() -> None:
     Test live data engine config explicit.
     """
     client_id = ClientId("DATA-001")
+
     config = LiveDataEngineConfig(
         time_bars_build_with_no_updates=False,
         time_bars_timestamp_on_close=False,
@@ -268,8 +271,86 @@ def test_live_exec_engine_config_defaults() -> None:
     config = LiveExecutionEngineConfig()
 
     assert isinstance(config, LiveExecutionEngineConfig)
+    assert config.submission_recovery_policy == SubmissionRecoveryPolicy.RETAIN_UNRESOLVED
     assert config.snapshot_orders is False
     assert config.snapshot_positions is False
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        pytest.param({}, 60, id="omitted"),
+        pytest.param({"open_check_lookback_mins": None}, None, id="unbounded"),
+        pytest.param({"open_check_lookback_mins": 120}, 120, id="explicit"),
+    ],
+)
+def test_live_exec_engine_config_open_check_lookback(
+    kwargs: dict[str, int | None],
+    expected: int | None,
+) -> None:
+    """
+    Test omitted and explicit lookbacks survive engine and node configuration.
+    """
+    config = LiveExecutionEngineConfig(**kwargs)
+    node_config = LiveNodeConfig(exec_engine=config)
+
+    assert config.open_check_lookback_mins == expected
+    assert node_config.exec_engine.open_check_lookback_mins == expected
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        (None, SubmissionRecoveryPolicy.RETAIN_UNRESOLVED),
+        (
+            SubmissionRecoveryPolicy.RESOLVE_LOCALLY,
+            SubmissionRecoveryPolicy.RESOLVE_LOCALLY,
+        ),
+        (
+            SubmissionRecoveryPolicy.RETAIN_UNRESOLVED,
+            SubmissionRecoveryPolicy.RETAIN_UNRESOLVED,
+        ),
+    ],
+)
+def test_submission_recovery_policy_readback(
+    policy: SubmissionRecoveryPolicy | None,
+    expected: SubmissionRecoveryPolicy,
+) -> None:
+    """
+    Test typed policy selection and nested configuration readback.
+    """
+    config = LiveExecutionEngineConfig(submission_recovery_policy=policy)
+    node_config = LiveNodeConfig(exec_engine=config)
+
+    assert config.submission_recovery_policy == expected
+    assert node_config.exec_engine.submission_recovery_policy == expected
+
+
+@pytest.mark.parametrize("policy", ["retain_unresolved", 1, True])
+def test_submission_recovery_policy_rejects_untyped_values(policy: object) -> None:
+    """
+    Test policy validation rejects strings and integer-like values.
+    """
+    with pytest.raises(TypeError, match="submission_recovery_policy"):
+        LiveExecutionEngineConfig(submission_recovery_policy=policy)
+
+
+def test_live_exec_engine_config_preserves_positional_arguments() -> None:
+    """
+    Test existing positional slots before and after the policy's Rust field position.
+    """
+    args = [None] * 37
+    args[16] = 2.5  # open_check_interval_secs
+    args[34] = True  # debug
+    args[35] = True  # snapshot_orders
+    args[36] = True  # snapshot_positions
+    config = LiveExecutionEngineConfig(*args)
+
+    assert config.open_check_interval_secs == 2.5
+    assert config.debug is True
+    assert config.snapshot_orders is True
+    assert config.snapshot_positions is True
+    assert config.submission_recovery_policy == SubmissionRecoveryPolicy.RETAIN_UNRESOLVED
 
 
 def test_live_exec_engine_config_readback() -> None:
@@ -277,6 +358,7 @@ def test_live_exec_engine_config_readback() -> None:
     Test live exec engine config readback.
     """
     client_id = ClientId("EXEC-001")
+
     config = LiveExecutionEngineConfig(
         load_cache=False,
         manage_own_order_books=True,
@@ -311,6 +393,7 @@ def test_live_exec_engine_config_readback() -> None:
         purge_closed_positions_buffer_mins=20,
         purge_account_events_interval_mins=21,
         purge_account_events_lookback_mins=22,
+        purge_from_database=True,
         own_books_audit_interval_secs=23.5,
         debug=True,
         snapshot_orders=True,
@@ -350,6 +433,7 @@ def test_live_exec_engine_config_readback() -> None:
     assert config.purge_closed_positions_buffer_mins == 20
     assert config.purge_account_events_interval_mins == 21
     assert config.purge_account_events_lookback_mins == 22
+    assert config.purge_from_database is True
     assert config.own_books_audit_interval_secs == 23.5
     assert config.debug is True
     assert config.snapshot_orders is True
@@ -360,9 +444,6 @@ def test_live_exec_engine_config_rejects_unsupported_args() -> None:
     """
     Test live exec engine config rejects unsupported args.
     """
-    with pytest.raises(TypeError, match="purge_from_database"):
-        LiveExecutionEngineConfig(purge_from_database=True)
-
     with pytest.raises(TypeError, match="qsize"):
         LiveExecutionEngineConfig(qsize=1)
 
@@ -383,7 +464,10 @@ def test_live_exec_engine_config_rejects_invalid_reconciliation_instrument_ids()
     assert str(exc_info.value) == expected_err
 
 
-@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    "value",
+    [-1.0, float("nan"), float("inf"), float("-inf"), 86_400.1, 1e19, 1e20],
+)
 def test_live_exec_engine_config_rejects_hostile_startup_delay(value: object) -> None:
     """
     Test live exec engine config rejects hostile startup delay.
@@ -403,7 +487,7 @@ def test_live_exec_engine_config_rejects_hostile_startup_delay(value: object) ->
 )
 @pytest.mark.parametrize(
     "value",
-    [0.0, 0.5e-9, -1.0, float("nan"), float("inf"), float("-inf"), 1e300],
+    [0.0, 0.4e-9, -1.0, float("nan"), float("inf"), float("-inf"), 1e300],
 )
 def test_live_exec_engine_config_rejects_invalid_intervals(field: object, value: object) -> None:
     """
@@ -437,6 +521,7 @@ def test_live_node_config_accepts_queue_monitor_config_argument() -> None:
         mean_dispatch_ns_trigger=250_000,
         mean_dispatch_ns_clear=150_000,
     )
+
     config = LiveNodeConfig(queue_monitor=queue_monitor)
 
     resolved = config.queue_monitor
@@ -473,6 +558,7 @@ def test_live_node_config_accepts_portfolio_config_argument() -> None:
     data_engine = LiveDataEngineConfig(debug=True)
     risk_engine = LiveRiskEngineConfig(bypass=True)
     exec_engine = LiveExecutionEngineConfig(load_cache=False)
+
     config = LiveNodeConfig(
         logging=logging,
         instance_id=instance_id,
@@ -612,3 +698,21 @@ def test_portfolio_config_properties() -> None:
     assert config.use_mark_xrates is False
     assert config.debug is False
     assert config.min_account_state_logging_interval_ms is None
+
+
+@pytest.mark.parametrize("zone", ["America/New_York", "UTC", "Australia/Sydney"])
+def test_calendar_time_zone_config(zone: str) -> None:
+    """
+    Preserve configured IANA zones, including an explicit UTC override.
+    """
+    config = LiveDataEngineConfig(time_bars_time_zone=zone)
+    assert config.time_bars_time_zone == zone
+    assert LiveDataEngineConfig().time_bars_time_zone is None
+
+
+def test_calendar_time_zone_config_rejects_unknown_zone() -> None:
+    """
+    Reject a zone name absent from the bundled database.
+    """
+    with pytest.raises(ValueError, match="Not/A_Zone"):
+        LiveDataEngineConfig(time_bars_time_zone="Not/A_Zone")

@@ -16,6 +16,7 @@
 //! WebSocket lifecycle checks on the deterministic transport path.
 
 #![cfg(all(feature = "simulation", madsim))]
+#![warn(clippy::clone_on_ref_ptr)]
 
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use nautilus_network::{
     RECONNECTED,
     backoff::ExponentialBackoff,
     dst::net::TcpListener,
+    http::{HttpClient, HttpClientError},
     websocket::{
         WebSocketClient, WebSocketConfig, config::TransportBackend, types::channel_message_handler,
     },
@@ -67,6 +69,7 @@ async fn tungstenite_reconnect_preserves_payloads() {
                     .send(Message::text(format!("state-{generation}")))
                     .await
                     .unwrap();
+
                 if generation == 1 {
                     socket.close(None).await.unwrap();
                 } else {
@@ -76,8 +79,10 @@ async fn tungstenite_reconnect_preserves_payloads() {
                     ));
                 }
             }
+
             requests
         });
+
         let (handler, mut messages) = channel_message_handler();
         let config = WebSocketConfig::builder()
             .url("ws://127.0.0.1:18081/feed".into())
@@ -138,7 +143,7 @@ async fn unsupported_endpoints_are_rejected(#[case] url: &str, #[case] proxy: Op
 #[rstest::rstest]
 fn jitter_restarts_with_runtime_seed() {
     let sample = || {
-        let runtime = madsim::runtime::Runtime::with_seed_and_config(7, Default::default());
+        let runtime = madsim::runtime::Runtime::with_seed_and_config(7, madsim::Config::default());
         runtime.block_on(async {
             let mut backoff = ExponentialBackoff::new(
                 Duration::from_millis(100),
@@ -151,5 +156,18 @@ fn jitter_restarts_with_runtime_seed() {
             (0..8).map(|_| backoff.next_duration()).collect::<Vec<_>>()
         })
     };
+
     assert_eq!(sample(), sample());
+}
+
+#[rstest::rstest]
+fn http_client_certificates_are_rejected_under_simulation() {
+    let result = HttpClient::builder()
+        .certs_dir("nonexistent-certificates".to_string())
+        .build();
+
+    assert!(
+        matches!(result, Err(HttpClientError::ClientBuildError(message))
+        if message == "HTTP client certificates are unsupported under simulation")
+    );
 }

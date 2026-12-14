@@ -16,6 +16,23 @@
 //! Represents a medium of exchange in a specified denomination with a fixed decimal precision.
 //!
 //! Handles up to 16 decimals of precision.
+//!
+//! A struct literal can set a different precision for the same currency code.
+//!
+//! ```
+//! use nautilus_model::types::Currency;
+//!
+//! let usd = Currency::USD();
+//! let currency = Currency {
+//!     code: usd.code,
+//!     precision: 4,
+//!     iso4217: usd.iso4217,
+//!     name: usd.name,
+//!     currency_type: usd.currency_type,
+//! };
+//! assert_eq!(currency.precision, 4);
+//! assert_eq!(currency.code, usd.code);
+//! ```
 
 use std::{
     fmt::{Debug, Display},
@@ -32,10 +49,10 @@ use ustr::Ustr;
 
 #[allow(unused_imports)]
 use super::fixed::{FIXED_PRECISION, check_fixed_precision};
-use crate::{currencies::CURRENCY_MAP, enums::CurrencyType};
+use crate::{currencies::CURRENCY_MAP, deserialization::StringInput, enums::CurrencyType};
 
 /// Error returned when a currency cannot be resolved from the model currency map.
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CurrencyLookupError {
     /// A legacy currency-map lock failure.
     ///
@@ -133,11 +150,20 @@ impl Currency {
     /// - If `overwrite` is `true`, any existing currency will be replaced.
     /// - If `overwrite` is `false` and the currency already exists, the operation is a no-op.
     ///
+    /// Registered DeFi tokens retain their first name and amount definition, including when
+    /// `overwrite` is `true`.
+    ///
     /// # Errors
     ///
-    /// This function does not currently return an error.
+    /// Returns an error if the amount definition conflicts with a registered DeFi token.
     pub fn register(currency: Self, overwrite: bool) -> CorrectnessResult<()> {
         let mut map = CURRENCY_MAP.lock();
+
+        #[cfg(feature = "defi")]
+        if let Some(registered) = crate::defi::currency::check_registration(currency)? {
+            map.insert(registered.code.to_string(), registered);
+            return Ok(());
+        }
 
         if !overwrite && map.contains_key(currency.code.as_str()) {
             // If overwrite is false and the currency already exists, simply return
@@ -201,9 +227,13 @@ impl Currency {
         let code_str = code.as_ref();
         Self::try_from_str(code_str).unwrap_or_else(|| {
             let currency = Self::new(code_str, 8, 0, code_str, CurrencyType::Crypto);
-
             if let Err(e) = Self::register(currency, false) {
                 log::error!("Failed to register currency '{code_str}': {e}");
+
+                #[cfg(feature = "defi")]
+                if let Some((registered, _)) = crate::defi::currency::lookup(currency.code) {
+                    return registered;
+                }
             }
 
             currency
@@ -312,14 +342,18 @@ impl<'de> Deserialize<'de> for Currency {
     where
         D: serde::Deserializer<'de>,
     {
-        let currency_str: std::borrow::Cow<'de, str> = Deserialize::deserialize(deserializer)?;
+        let StringInput(currency_str) = Deserialize::deserialize(deserializer)?;
         Self::from_str(currency_str.as_ref()).map_err(serde::de::Error::custom)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{
+        collections::hash_map::DefaultHasher,
+        hash::{Hash, Hasher},
+        str::FromStr,
+    };
 
     use rstest::rstest;
 
@@ -377,10 +411,11 @@ mod tests {
             "Test Currency 2 Updated",
             CurrencyType::Fiat,
         );
+
         Currency::register(currency2, false).unwrap();
 
         let found = Currency::try_from_str("TEST1").unwrap();
-        assert_eq!(found.name, "Test Currency 1");
+        assert_eq!(found.name.as_str(), "Test Currency 1");
     }
 
     #[rstest]
@@ -395,20 +430,21 @@ mod tests {
             "Test Currency 2 Overwritten",
             CurrencyType::Fiat,
         );
+
         Currency::register(currency2, true).unwrap();
 
         let found = Currency::try_from_str("TEST2").unwrap();
-        assert_eq!(found.name, "Test Currency 2 Overwritten");
+        assert_eq!(found.name.as_str(), "Test Currency 2 Overwritten");
     }
 
     #[rstest]
     fn test_new_for_fiat() {
         let currency = Currency::new("AUD", 2, 36, "Australian dollar", CurrencyType::Fiat);
         assert_eq!(currency, currency);
-        assert_eq!(currency.code, "AUD");
+        assert_eq!(currency.code.as_str(), "AUD");
         assert_eq!(currency.precision, 2);
         assert_eq!(currency.iso4217, 36);
-        assert_eq!(currency.name, "Australian dollar");
+        assert_eq!(currency.name.as_str(), "Australian dollar");
         assert_eq!(currency.currency_type, CurrencyType::Fiat);
     }
 
@@ -416,10 +452,10 @@ mod tests {
     fn test_new_for_crypto() {
         let currency = Currency::new("ETH", 8, 0, "Ether", CurrencyType::Crypto);
         assert_eq!(currency, currency);
-        assert_eq!(currency.code, "ETH");
+        assert_eq!(currency.code.as_str(), "ETH");
         assert_eq!(currency.precision, 8);
         assert_eq!(currency.iso4217, 0);
-        assert_eq!(currency.name, "Ether");
+        assert_eq!(currency.name.as_str(), "Ether");
         assert_eq!(currency.currency_type, CurrencyType::Crypto);
     }
 
@@ -440,18 +476,19 @@ mod tests {
     }
 
     #[rstest]
-    fn test_equality() {
-        let currency1 = Currency::new("USD", 2, 840, "United States dollar", CurrencyType::Fiat);
-        let currency2 = Currency::new("USD", 2, 840, "United States dollar", CurrencyType::Fiat);
-        assert_eq!(currency1, currency2);
-    }
+    fn test_currency_identity_uses_only_code() {
+        let original = Currency::USD();
+        let other_metadata =
+            Currency::new("USD", 8, 100, "Completely Different", CurrencyType::Crypto);
 
-    #[rstest]
-    fn test_currency_partial_eq_only_checks_code() {
-        let c1 = Currency::new("ABC", 2, 999, "Currency ABC", CurrencyType::Fiat);
-        let c2 = Currency::new("ABC", 8, 100, "Completely Different", CurrencyType::Crypto);
+        let mut original_hash = DefaultHasher::new();
+        let mut other_hash = DefaultHasher::new();
+        original.hash(&mut original_hash);
+        other_metadata.hash(&mut other_hash);
 
-        assert_eq!(c1, c2, "Should be equal if 'code' is the same");
+        assert_eq!(original, other_metadata);
+        assert_eq!(original_hash.finish(), other_hash.finish());
+        assert_eq!(serde_json::to_string(&other_metadata).unwrap(), "\"USD\"");
     }
 
     #[rstest]
@@ -572,7 +609,7 @@ mod tests {
     fn test_get_or_create_crypto_existing() {
         // Test with an existing currency (BTC is in the default map)
         let currency = Currency::get_or_create_crypto("BTC");
-        assert_eq!(currency.code, "BTC");
+        assert_eq!(currency.code.as_str(), "BTC");
         assert_eq!(currency.currency_type, CurrencyType::Crypto);
     }
 
@@ -580,10 +617,10 @@ mod tests {
     fn test_get_or_create_crypto_new() {
         // Test with a non-existent currency code
         let currency = Currency::get_or_create_crypto("NEWCOIN");
-        assert_eq!(currency.code, "NEWCOIN");
+        assert_eq!(currency.code.as_str(), "NEWCOIN");
         assert_eq!(currency.precision, 8);
         assert_eq!(currency.iso4217, 0);
-        assert_eq!(currency.name, "NEWCOIN");
+        assert_eq!(currency.name.as_str(), "NEWCOIN");
         assert_eq!(currency.currency_type, CurrencyType::Crypto);
 
         // Verify it was registered and can be retrieved
@@ -610,7 +647,7 @@ mod tests {
         // Test that it works with Ustr (via AsRef<str>)
         let code = Ustr::from("USTRCOIN");
         let currency = Currency::get_or_create_crypto(code);
-        assert_eq!(currency.code, "USTRCOIN");
+        assert_eq!(currency.code.as_str(), "USTRCOIN");
         assert_eq!(currency.currency_type, CurrencyType::Crypto);
     }
 
@@ -636,7 +673,7 @@ mod tests {
     fn test_get_or_create_crypto_with_context_unknown() {
         // Unknown codes should create a new Currency, preserving newly listed assets
         let result = Currency::get_or_create_crypto_with_context("NEWCOIN", Some("test context"));
-        assert_eq!(result.code, "NEWCOIN");
+        assert_eq!(result.code.as_str(), "NEWCOIN");
         assert_eq!(result.precision, 8);
     }
 }

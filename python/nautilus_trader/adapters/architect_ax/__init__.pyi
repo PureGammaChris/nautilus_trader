@@ -2,7 +2,6 @@
 # ruff: noqa: E501
 
 import datetime
-import decimal
 import enum
 import typing
 
@@ -19,6 +18,7 @@ __all__ = [
     "AxExecutionClientConfig",
     "AxExecutionClientFactory",
     "AxMarketDataLevel",
+    "AxSelfTradeBehavior",
 ]
 
 AX: str
@@ -52,9 +52,13 @@ class AxDataClientConfig:
     @property
     def funding_rate_poll_interval_mins(self) -> int: ...
     @property
+    def book_snapshot_timeout_secs(self) -> int: ...
+    @property
     def transport_backend(self) -> network.TransportBackend: ...
-    def __init__(
-        self,
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
         api_key: str | None = None,
         api_secret: str | None = None,
         environment: AxEnvironment | None = None,
@@ -71,13 +75,12 @@ class AxDataClientConfig:
         update_instruments_interval_mins: int | None = None,
         funding_rate_poll_interval_mins: int | None = None,
         transport_backend: network.TransportBackend | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
+        book_snapshot_timeout_secs: int | None = None,
+    ) -> AxDataClientConfig: ...
 
 @typing.final
 class AxDataClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> AxDataClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final
@@ -108,8 +111,10 @@ class AxExecutionClientConfig:
     def cancel_on_disconnect(self) -> bool: ...
     @property
     def transport_backend(self) -> network.TransportBackend: ...
-    def __init__(
-        self,
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
         account_id: model.AccountId | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -126,19 +131,21 @@ class AxExecutionClientConfig:
         recv_window_ms: int | None = None,
         cancel_on_disconnect: bool | None = None,
         transport_backend: network.TransportBackend | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
+    ) -> AxExecutionClientConfig: ...
 
 @typing.final
 class AxExecutionClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> AxExecutionClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final
 class AxHttpClient:
-    def __init__(
-        self,
+    @property
+    def base_url(self) -> str: ...
+    @property
+    def api_key_masked(self) -> str: ...
+    def __new__(
+        cls,
         base_url: str | None = None,
         orders_base_url: str | None = None,
         timeout_secs: int = 60,
@@ -146,7 +153,7 @@ class AxHttpClient:
         retry_delay_ms: int = 1000,
         retry_delay_max_ms: int = 10000,
         proxy_url: str | None = None,
-    ) -> None: ...
+    ) -> AxHttpClient: ...
     @staticmethod
     def with_credentials(
         api_key: str,
@@ -159,10 +166,6 @@ class AxHttpClient:
         retry_delay_max_ms: int = 10000,
         proxy_url: str | None = None,
     ) -> AxHttpClient: ...
-    @property
-    def base_url(self) -> str: ...
-    @property
-    def api_key_masked(self) -> str: ...
     def cancel_all_requests(self) -> None: ...
     def cancel_all_orders(self, instrument_id: model.InstrumentId) -> typing.Any: ...
     def cache_instrument(self, instrument: typing.Any) -> None: ...
@@ -170,10 +173,8 @@ class AxHttpClient:
         self, api_key: str, api_secret: str, expiration_seconds: int = 86400
     ) -> typing.Any: ...
     def authenticate_auto(self, expiration_seconds: int = 86400) -> typing.Any: ...
-    def request_instruments(
-        self, maker_fee: decimal.Decimal | None = None, taker_fee: decimal.Decimal | None = None
-    ) -> typing.Any: ...
-    def request_trade_ticks(
+    def request_instruments(self) -> typing.Any: ...
+    def request_trades(
         self,
         instrument_id: model.InstrumentId,
         limit: int | None = None,
@@ -242,3 +243,17 @@ class AxMarketDataLevel(enum.Enum):
     def value(self) -> int: ...
     @classmethod
     def from_str(cls, data: typing.Any) -> AxMarketDataLevel: ...
+
+@typing.final
+class AxSelfTradeBehavior(enum.Enum):
+    CANCEL_INCOMING = ...
+    CANCEL_RESTING = ...
+    CANCEL_BOTH = ...
+
+    @property
+    def name(self) -> str: ...
+    @property
+    def value(self) -> int: ...
+    def __hash__(self) -> int: ...
+    @classmethod
+    def from_str(cls, data: typing.Any) -> AxSelfTradeBehavior: ...

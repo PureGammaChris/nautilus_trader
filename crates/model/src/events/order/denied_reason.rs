@@ -33,7 +33,7 @@ use crate::{
 };
 
 /// The order price field being validated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum OrderPriceField {
     /// The order's `price` field.
@@ -60,7 +60,7 @@ pub enum OrderPriceField {
 /// Variants progress from direct field checks and required context through single-order,
 /// cumulative, policy, routing, and downstream validation failures. Declaration order does not
 /// define validation precedence.
-#[derive(Debug, Clone, PartialEq, Eq, Error, EnumDiscriminants)]
+#[derive(Clone, Debug, PartialEq, Eq, EnumDiscriminants, Error)]
 #[strum_discriminants(
     name(OrderDeniedCode),
     derive(Display, AsRefStr, EnumIter, EnumString),
@@ -327,6 +327,10 @@ pub enum OrderDeniedReason {
         instrument_id: InstrumentId,
     },
 
+    /// Market exit permits only reduce-only orders and orders tagged `MARKET_EXIT`.
+    #[error("MARKET_EXIT_IN_PROGRESS")]
+    MarketExitInProgress,
+
     /// The order submission rate limit was exceeded.
     #[error("RATE_LIMIT_EXCEEDED")]
     RateLimitExceeded,
@@ -397,6 +401,28 @@ pub enum OrderDeniedReason {
         order_type: OrderType,
     },
 
+    /// The execution client or venue does not support quote quantity for the order.
+    #[error(
+        "UNSUPPORTED_QUOTE_QUANTITY{}{}",
+        if .detail.as_deref().unwrap_or_default().is_empty() { "" } else { ": " },
+        .detail.as_deref().unwrap_or_default()
+    )]
+    UnsupportedQuoteQuantity {
+        /// Optional venue-specific diagnostic detail.
+        detail: Option<String>,
+    },
+
+    /// The execution client or venue does not support the requested post-only instruction.
+    #[error(
+        "UNSUPPORTED_POST_ONLY{}{}",
+        if .detail.as_deref().unwrap_or_default().is_empty() { "" } else { ": " },
+        .detail.as_deref().unwrap_or_default()
+    )]
+    UnsupportedPostOnly {
+        /// Optional venue-specific diagnostic detail.
+        detail: Option<String>,
+    },
+
     /// The execution client or venue does not support the requested reduce-only instruction.
     #[error("UNSUPPORTED_REDUCE_ONLY")]
     UnsupportedReduceOnly,
@@ -418,6 +444,36 @@ pub enum OrderDeniedReason {
         /// The validation failure detail.
         detail: String,
     },
+}
+
+impl OrderDeniedReason {
+    /// Creates an unsupported quote-quantity denial without diagnostic detail.
+    #[must_use]
+    pub const fn unsupported_quote_quantity() -> Self {
+        Self::UnsupportedQuoteQuantity { detail: None }
+    }
+
+    /// Creates an unsupported quote-quantity denial with diagnostic detail.
+    #[must_use]
+    pub fn unsupported_quote_quantity_with_detail(detail: impl Into<String>) -> Self {
+        Self::UnsupportedQuoteQuantity {
+            detail: Some(detail.into()),
+        }
+    }
+
+    /// Creates an unsupported post-only denial without diagnostic detail.
+    #[must_use]
+    pub const fn unsupported_post_only() -> Self {
+        Self::UnsupportedPostOnly { detail: None }
+    }
+
+    /// Creates an unsupported post-only denial with diagnostic detail.
+    #[must_use]
+    pub fn unsupported_post_only_with_detail(detail: impl Into<String>) -> Self {
+        Self::UnsupportedPostOnly {
+            detail: Some(detail.into()),
+        }
+    }
 }
 
 impl OrderDeniedCode {
@@ -459,6 +515,7 @@ impl OrderDeniedCode {
             Self::OrderListDenied => "The order was denied because its order list failed risk checks.",
             Self::TradingHalted => "Trading is halted; new submissions and modifications are denied.",
             Self::TradingStateReducing => "Trading is reducing; only eligible reduce-only submissions are permitted.",
+            Self::MarketExitInProgress => "Market exit permits only reduce-only orders and orders tagged `MARKET_EXIT`.",
             Self::RateLimitExceeded => "The order submission rate limit was exceeded.",
             Self::StreamReconciling => "The execution stream is unavailable or recovering; retry after recovery.",
             Self::NoExecutionClient => "No execution client was found for the routed command.",
@@ -468,6 +525,8 @@ impl OrderDeniedCode {
             Self::InvalidPositionId => "The supplied position ID is invalid for the order submission.",
             Self::UnsupportedOrderList => "The venue does not support the requested order list.",
             Self::UnsupportedOrderType => "The order type is not supported.",
+            Self::UnsupportedQuoteQuantity => "The execution client or venue does not support quote quantity for the order.",
+            Self::UnsupportedPostOnly => "The execution client or venue does not support the requested post-only instruction.",
             Self::UnsupportedReduceOnly => "The execution client or venue does not support the requested reduce-only instruction.",
             Self::UnsupportedTimeInForce => "The order's time in force is not supported.",
             Self::UnsupportedTpSl => "The venue does not support the requested take-profit/stop-loss parameters.",
@@ -496,10 +555,12 @@ mod tests {
             effective_quantity: Quantity::from("15"),
             max_quantity: Quantity::from("10"),
         };
+
         let below = OrderDeniedReason::QuantityBelowMinimum {
             effective_quantity: Quantity::from("1"),
             min_quantity: Quantity::from("5"),
         };
+
         let notional = OrderDeniedReason::NotionalBelowMinimum {
             min_notional: Money::from("1.00 USD"),
             notional: Money::from("0.90 USD"),
@@ -643,6 +704,7 @@ mod tests {
         let not_found = OrderDeniedReason::InstrumentNotFound {
             instrument_id: InstrumentId::from("AUD/USD.SIM"),
         };
+
         let reducing = OrderDeniedReason::TradingStateReducing {
             order_side: OrderSide::Buy,
             instrument_id: InstrumentId::from("AUD/USD.SIM"),
@@ -689,6 +751,14 @@ mod tests {
             "TRADING_HALTED"
         );
         assert_eq!(
+            OrderDeniedReason::MarketExitInProgress.to_string(),
+            "MARKET_EXIT_IN_PROGRESS"
+        );
+        assert_eq!(
+            "MARKET_EXIT_IN_PROGRESS".parse(),
+            Ok(OrderDeniedCode::MarketExitInProgress)
+        );
+        assert_eq!(
             OrderDeniedReason::RateLimitExceeded.to_string(),
             "RATE_LIMIT_EXCEEDED"
         );
@@ -704,14 +774,17 @@ mod tests {
             client_id: Some(ClientId::from("SIM")),
             routing_context: "venue=SIM".to_string(),
         };
+
         let mismatch = OrderDeniedReason::ClientVenueMismatch {
             client_id: ClientId::from("IB"),
             order_venue: Venue::from("XCME"),
             client_venue: Venue::from("IB"),
         };
+
         let submit_failed = OrderDeniedReason::SubmitFailed {
             detail: "transport closed".to_string(),
         };
+
         let invalid_position_id = OrderDeniedReason::InvalidPositionId {
             position_id: PositionId::from("P-1"),
             detail: "not valid for NETTING OMS".to_string(),
@@ -739,20 +812,70 @@ mod tests {
     }
 
     #[rstest]
+    #[case(
+        OrderDeniedReason::unsupported_quote_quantity(),
+        "UNSUPPORTED_QUOTE_QUANTITY",
+        "UNSUPPORTED_QUOTE_QUANTITY"
+    )]
+    #[case(
+        OrderDeniedReason::unsupported_quote_quantity_with_detail(String::new()),
+        "UNSUPPORTED_QUOTE_QUANTITY",
+        "UNSUPPORTED_QUOTE_QUANTITY"
+    )]
+    #[case(
+        OrderDeniedReason::unsupported_quote_quantity_with_detail(
+            "IB error 10244; use base quantity"
+        ),
+        "UNSUPPORTED_QUOTE_QUANTITY",
+        "UNSUPPORTED_QUOTE_QUANTITY: IB error 10244; use base quantity"
+    )]
+    #[case(
+        OrderDeniedReason::unsupported_post_only(),
+        "UNSUPPORTED_POST_ONLY",
+        "UNSUPPORTED_POST_ONLY"
+    )]
+    #[case(
+        OrderDeniedReason::unsupported_post_only_with_detail(String::new()),
+        "UNSUPPORTED_POST_ONLY",
+        "UNSUPPORTED_POST_ONLY"
+    )]
+    #[case(
+        OrderDeniedReason::unsupported_post_only_with_detail("IOC orders cannot be post-only"),
+        "UNSUPPORTED_POST_ONLY",
+        "UNSUPPORTED_POST_ONLY: IOC orders cannot be post-only"
+    )]
+    fn renders_unsupported_instruction(
+        #[case] reason: OrderDeniedReason,
+        #[case] expected_code: &str,
+        #[case] expected_message: &str,
+    ) {
+        let code = OrderDeniedCode::from(&reason);
+
+        assert_eq!(reason.to_string(), expected_message);
+        assert_eq!(code.to_string(), expected_code);
+        assert_eq!(expected_code.parse::<OrderDeniedCode>(), Ok(code));
+    }
+
+    #[rstest]
     fn renders_adapter_messages() {
         let invalid_client_order_id = OrderDeniedReason::InvalidClientOrderId {
             detail: "clOrdId must be alphanumeric".to_string(),
         };
+
         let unsupported_order_list = OrderDeniedReason::UnsupportedOrderList {
             detail: "spread instruments are not supported in order lists".to_string(),
         };
+
         let unsupported_order_type = OrderDeniedReason::UnsupportedOrderType {
             order_type: OrderType::TrailingStopMarket,
         };
+
         let unsupported_reduce_only = OrderDeniedReason::UnsupportedReduceOnly;
+
         let unsupported_tp_sl = OrderDeniedReason::UnsupportedTpSl {
             detail: "TP/SL trigger prices are not supported in demo mode".to_string(),
         };
+
         let validation_failed = OrderDeniedReason::ValidationFailed {
             detail: "`bbo_side_type` and `bbo_level` are only supported for linear products"
                 .to_string(),
@@ -793,6 +916,7 @@ mod tests {
     #[rstest]
     fn message_prefix_matches_code() {
         let usd = || Money::from("100.00 USD");
+
         let samples = [
             OrderDeniedReason::PricePrecisionExceedsMaximum {
                 field: OrderPriceField::Price,
@@ -901,6 +1025,7 @@ mod tests {
                 order_side: OrderSide::Buy,
                 instrument_id: InstrumentId::from("AUD/USD.SIM"),
             },
+            OrderDeniedReason::MarketExitInProgress,
             OrderDeniedReason::RateLimitExceeded,
             OrderDeniedReason::StreamReconciling,
             OrderDeniedReason::NoExecutionClient {
@@ -928,6 +1053,8 @@ mod tests {
             OrderDeniedReason::UnsupportedOrderType {
                 order_type: OrderType::TrailingStopMarket,
             },
+            OrderDeniedReason::unsupported_quote_quantity(),
+            OrderDeniedReason::unsupported_post_only(),
             OrderDeniedReason::UnsupportedReduceOnly,
             OrderDeniedReason::UnsupportedTimeInForce(TimeInForce::Gtd),
             OrderDeniedReason::UnsupportedTpSl {
@@ -939,6 +1066,7 @@ mod tests {
         ];
 
         assert_eq!(samples.len(), OrderDeniedCode::iter().count());
+
         for reason in samples {
             let code = OrderDeniedCode::from(&reason).to_string();
             assert!(
@@ -1003,6 +1131,7 @@ mod tests {
         for (code, desc) in rows {
             lines.push(format!("| {code:<code_w$} | {desc:<desc_w$} |"));
         }
+
         lines.join("\n")
     }
 }

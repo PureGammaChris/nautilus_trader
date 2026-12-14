@@ -16,6 +16,7 @@
 //! Parsing utilities that convert Betfair payloads into Nautilus domain models.
 
 use anyhow::Context;
+use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::NANOSECONDS_IN_MILLISECOND};
 use nautilus_model::{
@@ -134,20 +135,6 @@ pub fn make_customer_order_ref(client_order_id: &str) -> String {
     }
 }
 
-/// Legacy truncation that takes the first 32 characters.
-///
-/// Pre-existing orders may use this format. Register both truncations
-/// on reconnect to match orders regardless of which convention was used.
-#[must_use]
-pub fn make_customer_order_ref_legacy(client_order_id: &str) -> String {
-    let len = client_order_id.len();
-    if len <= BETFAIR_CUSTOMER_ORDER_REF_MAX_LEN {
-        client_order_id.to_string()
-    } else {
-        client_order_id[..BETFAIR_CUSTOMER_ORDER_REF_MAX_LEN].to_string()
-    }
-}
-
 /// Parses a Betfair [`MarketCatalogue`] into a vec of [`InstrumentAny`].
 ///
 /// Each runner in the catalog becomes a separate [`BettingInstrument`].
@@ -207,16 +194,14 @@ pub fn parse_market_catalogue(
         None => (0, Ustr::from(""), Ustr::from(""), UnixNanos::default()),
     };
 
-    let (betting_type, market_type, market_base_rate) = match &catalogue.description {
+    let (betting_type, market_type) = match &catalogue.description {
         Some(desc) => (
             Ustr::from(&format!("{}", desc.betting_type)),
             desc.market_type,
-            desc.market_base_rate,
         ),
         None => (
             Ustr::from(DEFAULT_BETTING_TYPE),
             Ustr::from(DEFAULT_MARKET_TYPE),
-            Decimal::ZERO,
         ),
     };
 
@@ -226,9 +211,6 @@ pub fn parse_market_catalogue(
         .as_deref()
         .and_then(|t| parse_betfair_timestamp(t).ok())
         .unwrap_or_default();
-
-    // Convert market base rate from percentage to decimal fraction
-    let fee_rate = market_base_rate / Decimal::ONE_HUNDRED;
 
     let tick = Decimal::new(1, 2); // 0.01
     let price_increment = parse_betfair_price(tick)?;
@@ -269,8 +251,6 @@ pub fn parse_market_catalogue(
             // margin_init (pre-funded)
             .margin_init(Decimal::ONE)
             .margin_maint(Decimal::ONE)
-            .maker_fee(fee_rate)
-            .taker_fee(fee_rate)
             .ts_event(ts_init)
             .ts_init(ts_init)
             .build()
@@ -350,11 +330,6 @@ pub fn parse_market_definition(
         .and_then(|t| parse_betfair_timestamp(t).ok())
         .unwrap_or_default();
 
-    let fee_rate = def
-        .market_base_rate
-        .map(|r| r / Decimal::ONE_HUNDRED)
-        .unwrap_or_default();
-
     let tick = Decimal::new(1, 2); // 0.01
     let price_increment = parse_betfair_price(tick)?;
     let size_increment = parse_betfair_quantity(tick)?;
@@ -397,8 +372,6 @@ pub fn parse_market_definition(
             .maybe_min_notional(min_notional)
             .margin_init(Decimal::ONE)
             .margin_maint(Decimal::ONE)
-            .maker_fee(fee_rate)
-            .taker_fee(fee_rate)
             .ts_event(ts_event)
             .ts_init(ts_init)
             .build()
@@ -433,7 +406,8 @@ pub fn parse_account_state(
 
     let balance = AccountBalance::from_total_and_locked(total, exposure, currency)?;
 
-    let mut info = Params::new();
+    let mut info = IndexMap::new();
+
     let mut push_decimal = |key: &str, val: Option<Decimal>| {
         if let Some(decimal) = val {
             info.insert(
@@ -460,7 +434,12 @@ pub fn parse_account_state(
             serde_json::Value::from(wallet.to_string()),
         );
     }
-    let info = if info.is_empty() { None } else { Some(info) };
+
+    let info = if info.is_empty() {
+        None
+    } else {
+        Some(Params::new(info))
+    };
 
     Ok(AccountState::new(
         account_id,
@@ -526,31 +505,32 @@ pub fn extract_selection_id(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use serde_json::Value;
 
     use super::*;
     use crate::{common::testing::load_test_json, stream::messages::StreamMessage};
 
     #[rstest]
     fn test_make_instrument_id_no_handicap() {
-        let id = make_instrument_id("1.180737206", 19248890, Decimal::ZERO);
+        let id = make_instrument_id("1.180737206", 19_248_890, Decimal::ZERO);
         assert_eq!(id.to_string(), "1.180737206-19248890.BETFAIR");
     }
 
     #[rstest]
     fn test_make_instrument_id_with_handicap() {
-        let id = make_instrument_id("1.180737206", 19248890, Decimal::new(15, 1));
+        let id = make_instrument_id("1.180737206", 19_248_890, Decimal::new(15, 1));
         assert_eq!(id.to_string(), "1.180737206-19248890-1.5.BETFAIR");
     }
 
     #[rstest]
     fn test_make_symbol_no_handicap() {
-        let sym = make_symbol("1.180737206", 19248890, Decimal::ZERO);
+        let sym = make_symbol("1.180737206", 19_248_890, Decimal::ZERO);
         assert_eq!(sym.to_string(), "1.180737206-19248890");
     }
 
     #[rstest]
     fn test_make_symbol_with_handicap() {
-        let sym = make_symbol("1.180737206", 19248890, Decimal::new(-5, 1));
+        let sym = make_symbol("1.180737206", 19_248_890, Decimal::new(-5, 1));
         assert_eq!(sym.to_string(), "1.180737206-19248890--0.5");
     }
 
@@ -652,7 +632,7 @@ mod tests {
         // Verify first instrument
         if let InstrumentAny::Betting(inst) = &instruments[0] {
             assert_eq!(inst.market_id, "1.221718403");
-            assert_eq!(inst.selection_id, 20075720);
+            assert_eq!(inst.selection_id, 20_075_720);
             assert_eq!(inst.selection_name, "1. Searover");
             assert_eq!(inst.event_type_name, "Horse Racing");
             assert_eq!(inst.event_name, "Globe Derby (AUS) 27th Nov");
@@ -680,6 +660,39 @@ mod tests {
             total += instruments.len();
         }
         assert!(total > 0);
+    }
+
+    #[rstest]
+    fn test_parse_market_catalogue_missing_runner_name() {
+        let data = load_test_json("rest/list_market_catalogue.json");
+        let mut catalogue: Value = serde_json::from_str(&data).unwrap();
+        catalogue["runners"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("runnerName")
+            .unwrap();
+
+        let catalogues: Vec<MarketCatalogue> =
+            serde_json::from_value(Value::Array(vec![catalogue])).unwrap();
+        let instruments =
+            parse_market_catalogue(&catalogues[0], Currency::GBP(), UnixNanos::default(), None)
+                .unwrap();
+
+        let [
+            InstrumentAny::Betting(first),
+            InstrumentAny::Betting(unnamed),
+            InstrumentAny::Betting(third),
+        ] = instruments.as_slice()
+        else {
+            panic!("expected three betting instruments");
+        };
+
+        assert_eq!(first.id.to_string(), "1.221718403-20075720.BETFAIR");
+        assert_eq!(first.selection_name, "1. Searover");
+        assert_eq!(unnamed.id.to_string(), "1.221718403-10733147.BETFAIR");
+        assert_eq!(unnamed.selection_name, "");
+        assert_eq!(third.id.to_string(), "1.221718403-38666189.BETFAIR");
+        assert_eq!(third.selection_name, "3. Roberts Delight");
     }
 
     #[rstest]
@@ -764,31 +777,31 @@ mod tests {
 
     #[rstest]
     fn test_extract_market_id_no_handicap() {
-        let instrument_id = make_instrument_id("1.180737206", 19248890, Decimal::ZERO);
+        let instrument_id = make_instrument_id("1.180737206", 19_248_890, Decimal::ZERO);
         let market_id = extract_market_id(&instrument_id).unwrap();
         assert_eq!(market_id, "1.180737206");
     }
 
     #[rstest]
     fn test_extract_market_id_with_handicap() {
-        let instrument_id = make_instrument_id("1.180737206", 19248890, Decimal::new(15, 1));
+        let instrument_id = make_instrument_id("1.180737206", 19_248_890, Decimal::new(15, 1));
         let market_id = extract_market_id(&instrument_id).unwrap();
         assert_eq!(market_id, "1.180737206");
     }
 
     #[rstest]
     fn test_extract_selection_id_no_handicap() {
-        let instrument_id = make_instrument_id("1.180737206", 19248890, Decimal::ZERO);
+        let instrument_id = make_instrument_id("1.180737206", 19_248_890, Decimal::ZERO);
         let (selection_id, handicap) = extract_selection_id(&instrument_id).unwrap();
-        assert_eq!(selection_id, 19248890);
+        assert_eq!(selection_id, 19_248_890);
         assert_eq!(handicap, Decimal::ZERO);
     }
 
     #[rstest]
     fn test_extract_selection_id_with_handicap() {
-        let instrument_id = make_instrument_id("1.180737206", 19248890, Decimal::new(15, 1));
+        let instrument_id = make_instrument_id("1.180737206", 19_248_890, Decimal::new(15, 1));
         let (selection_id, handicap) = extract_selection_id(&instrument_id).unwrap();
-        assert_eq!(selection_id, 19248890);
+        assert_eq!(selection_id, 19_248_890);
         assert_eq!(handicap, Decimal::new(15, 1));
     }
 
@@ -815,36 +828,5 @@ mod tests {
         assert_eq!(result.len(), 32);
         // Should keep the last 32 characters (high-entropy UUID tail)
         assert_eq!(result, &id[id.len() - 32..]);
-    }
-
-    #[rstest]
-    fn test_make_customer_order_ref_legacy_short_id() {
-        let result = make_customer_order_ref_legacy("O-20240101-001");
-        assert_eq!(result, "O-20240101-001");
-    }
-
-    #[rstest]
-    fn test_make_customer_order_ref_legacy_truncates_to_first_32() {
-        let id = "O-20240101-550e8400-e29b-41d4-a716-446655440000";
-        assert!(id.len() > 32);
-        let result = make_customer_order_ref_legacy(id);
-        assert_eq!(result.len(), 32);
-        assert_eq!(result, &id[..32]);
-    }
-
-    #[rstest]
-    fn test_legacy_and_current_differ_for_long_ids() {
-        let id = "O-20240101-550e8400-e29b-41d4-a716-446655440000";
-        let current = make_customer_order_ref(id);
-        let legacy = make_customer_order_ref_legacy(id);
-        assert_ne!(current, legacy);
-    }
-
-    #[rstest]
-    fn test_legacy_and_current_same_for_short_ids() {
-        let id = "O-20240101-001";
-        let current = make_customer_order_ref(id);
-        let legacy = make_customer_order_ref_legacy(id);
-        assert_eq!(current, legacy);
     }
 }

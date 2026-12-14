@@ -29,10 +29,28 @@ Orders routed to TWAP require these string-valued `exec_algorithm_params`:
 | `horizon_secs`  | Horizon used with the interval to determine the slices. |
 | `interval_secs` | Time between slices.                                    |
 
-Both values must parse as positive numbers, and `horizon_secs` must be at least
-`interval_secs`. The algorithm submits the first slice immediately and the remaining slices at
-the configured interval. TWAP denies the primary order before submission when the order type,
-instrument, or schedule is unsupported or invalid.
+Both values must parse as positive numbers, and `horizon_secs` must be at least `interval_secs`.
+The algorithm submits the first slice immediately and the remaining slices at the configured interval.
+
+TWAP divides the order quantity across `floor(horizon_secs / interval_secs)` slices and rounds each
+slice down to the instrument size increment:
+
+- **Remainder**: TWAP submits any remainder as an extra final slice. A remainder below the
+  instrument minimum quantity joins the last regular slice instead.
+- **Whole order**: When a slice would be smaller than the size increment or the minimum quantity,
+  TWAP submits the whole order at once.
+
+TWAP denies the primary order before submission when the order type, instrument, or schedule is
+unsupported or invalid. When TWAP slices the order, it also denies the order in these cases:
+
+- **Quantity**: The order quantity has more decimal places than the instrument size precision or
+  is off the size grid.
+- **Slice size**: A slice exceeds the instrument maximum quantity.
+- **Schedule capacity**: The interval count is too large to schedule.
+
+For quote-quantity orders, TWAP rounds each slice to the decimal places of the size increment
+instead of down to the increment. It skips the remainder merge and the size grid and maximum
+quantity denials, because those instrument limits apply to base quantities.
 
 ## Custom execution algorithms
 
@@ -57,10 +75,10 @@ class MyExecutionAlgorithm(ExecutionAlgorithm):
 Python execution algorithms provide cache and portfolio access, a clock for timers, signals, and
 methods for spawning orders.
 
-After registration, the message bus routes an order to the algorithm whose `ExecAlgorithmId`
-matches the order's `exec_algorithm_id`. The optional `exec_algorithm_params` field is a
-`Mapping[str, str]`. Override `on_order_list(...)` to handle a list as a unit; its default
-implementation passes each order to `on_order(...)`.
+After registration, the message bus routes an order to the algorithm whose `ExecAlgorithmId` matches the
+order's `exec_algorithm_id`. The optional `exec_algorithm_params` field is a `Mapping[str, str]`. Override
+`on_order_list(...)` to handle a list as a unit. Its default implementation passes each order to
+`on_order(...)`.
 
 Validate required `exec_algorithm_params` keys and parse their string values before executing an
 order. Call `deny_order(...)` with a standardized
@@ -84,30 +102,35 @@ When `reduce_primary=True`, the spawned quantity must not exceed the primary ord
 (remaining unfilled quantity).
 :::
 
-If a spawned order is denied, rejected, canceled, expired, or refused before submission, its
-unfilled proportion is restored in the primary order's quantity units while the primary remains
-local. This also applies when a venue converts a quote-quantity spawn to base quantity. Once primary
-submission is handed off, its quantity is committed and is not changed by a later spawn outcome. A
-late fill on a canceled spawn re-deducts the corresponding restored quantity while the primary
-remains locally mutable; if that quantity was already reused by a later spawn, the excess is netted
-from that spawn's own restoration instead.
+While the primary stays local, spawned-order outcomes affect its quantity as follows:
+
+- **Unfilled quantity**: a spawned order can be denied, rejected, canceled, expired, or refused before
+  submission. In these cases, its unfilled proportion is restored in the primary order's quantity units. This
+  also applies when a venue converts a quote-quantity spawn to base quantity.
+- **Late fill**: a late fill on a canceled spawn re-deducts the corresponding restored quantity while the
+  primary stays locally mutable. If that quantity was already reused by a later spawn, the excess is netted
+  from that spawn's own restoration instead.
+
+Once primary submission is handed off, its quantity is committed and is not changed by a later
+spawn outcome.
 
 Converted quote-quantity spawns calculate the remaining unfilled quantity from cumulative fills and
 round it down to the primary's quantity precision. The total deduction does not depend on how many
 fill events report the filled quantity.
 
-If a [fill is voided](../events/order_fill_voided.md) after any spawn's unfilled quantity was
-restored, the correction returns the additional unfilled quantity
-while the primary remains local. It first offsets any late-fill quantity that could not be deducted
-from the primary.
+If a [fill is voided](../events/order_fill_voided.md) after any spawn's unfilled quantity was restored, the
+correction returns the additional unfilled quantity while the primary stays local. It first offsets any
+late-fill quantity that could not be deducted from the primary.
 
 An execution algorithm can keep spawning orders, submit the remaining primary order, or do both.
 The built-in TWAP algorithm submits the remaining primary order on the final interval.
 
 ## Spawned orders
 
-Every spawned order sets `exec_spawn_id` to the primary order's `client_order_id`. Its own
-`client_order_id` follows this pattern:
+Each spawned order sets `exec_spawn_id` to the primary order's `client_order_id`.
+
+When hyphens are enabled (`use_hyphens_in_client_order_ids=True`), its own `client_order_id`
+follows this pattern:
 
 ```text
 {exec_spawn_id}-E{spawn_sequence}
@@ -115,6 +138,14 @@ Every spawned order sets `exec_spawn_id` to the primary order's `client_order_id
 
 For example, the first order spawned from `O-20230404-001-000` has the ID
 `O-20230404-001-000-E1`.
+
+When hyphens are disabled (`use_hyphens_in_client_order_ids=False`), the algorithm derives a
+32-character UUID from the full primary order ID and the spawn sequence. The same inputs produce
+the same child ID. The UUID contains only hexadecimal characters, which meets OKX's client order
+ID requirements.
+
+When the setting is omitted or `None`, the algorithm uses hyphens if the primary order ID contains
+one.
 
 :::note
 The primary and spawned terminology distinguishes execution slicing from parent and child

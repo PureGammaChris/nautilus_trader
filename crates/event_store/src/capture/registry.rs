@@ -95,10 +95,7 @@ where
     F: Fn(&T) -> Headers + Send + Sync,
 {
     fn extract(&self, message: &dyn Any) -> Headers {
-        message
-            .downcast_ref::<T>()
-            .map(&self.func)
-            .unwrap_or_default()
+        message.downcast_ref::<T>().map_or_default(&self.func)
     }
 }
 
@@ -347,8 +344,7 @@ impl EncoderRegistry {
     ///
     /// # Errors
     ///
-    /// Returns the encoder's [`EncodeError`] when an encoder is registered but rejects
-    /// the message.
+    /// Returns an error if an encoder is registered but rejects the message.
     pub fn encode<T: 'static>(
         &self,
         message: &T,
@@ -370,8 +366,7 @@ impl EncoderRegistry {
     ///
     /// # Errors
     ///
-    /// Returns the encoder's [`EncodeError`] when an encoder is registered for the
-    /// concrete type but rejects the message.
+    /// Returns an error if an encoder is registered for the concrete type but rejects the message.
     pub fn encode_any(
         &self,
         message: &dyn Any,
@@ -507,7 +502,7 @@ mod tests {
 
         registry.register_encoder::<Sample>(
             Ustr::from("Stateful"),
-            Arc::new(StatefulEncoder { prefix: 0xA5 }),
+            Arc::new(StatefulEncoder { prefix: 0xa5 }),
         );
         let sample = Sample(7);
         let (payload_type, encoded) = registry.encode(&sample).expect("encode").expect("hit");
@@ -518,7 +513,7 @@ mod tests {
         assert_eq!(payload_type.as_str(), "Stateful");
         assert_eq!(
             encoded,
-            EncodedPayload::without_indices(Bytes::from_static(&[0xA5, 7])),
+            EncodedPayload::without_indices(Bytes::from_static(&[0xa5, 7])),
         );
         assert_eq!(
             headers,

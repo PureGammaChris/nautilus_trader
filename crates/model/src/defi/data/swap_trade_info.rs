@@ -52,7 +52,7 @@ use crate::{
 /// - `execution_price`: Average realized price for this swap (from amount ratio)
 ///
 /// Both prices are in quote/base direction (e.g., USDC per WETH) and adjusted for token decimals.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwapTradeInfo {
     /// The direction of the trade from the base token perspective.
     pub order_side: OrderSide,
@@ -83,7 +83,7 @@ impl SwapTradeInfo {
     /// before to after the swap.
     ///
     /// # Returns
-    /// Price impact in basis points (10000 = 100%)
+    /// Price impact in basis points (10000 = 100%), saturating at `u32::MAX`
     ///
     /// # Errors
     ///
@@ -95,7 +95,7 @@ impl SwapTradeInfo {
             let price_impact =
                 (price_change.as_decimal() / spot_price_before.as_decimal()).abs() * dec!(10_000);
 
-            Ok(price_impact.round().to_u32().unwrap_or(0))
+            Ok(price_impact.round().to_u32().unwrap_or(u32::MAX))
         } else {
             anyhow::bail!("Cannot calculate price impact, the spot price before is not set");
         }
@@ -108,7 +108,7 @@ impl SwapTradeInfo {
     /// cost to the trader.
     ///
     /// # Returns
-    /// Total slippage in basis points (10000 = 100%)
+    /// Total slippage in basis points (10000 = 100%), saturating at `u32::MAX`
     ///
     /// # Errors
     ///
@@ -120,7 +120,7 @@ impl SwapTradeInfo {
             let slippage =
                 (price_change.as_decimal() / spot_price_before.as_decimal()).abs() * dec!(10_000);
 
-            Ok(slippage.round().to_u32().unwrap_or(0))
+            Ok(slippage.round().to_u32().unwrap_or(u32::MAX))
         } else {
             anyhow::bail!("Cannot calculate slippage, the spot price before is not set")
         }
@@ -165,9 +165,8 @@ impl PriceMetric {
 ///
 /// # Precision Handling
 ///
-/// For tokens with more than 16 decimals, quantities and prices are automatically
-/// scaled down to `MAX_FLOAT_PRECISION` (16) to ensure safe f64 conversion while
-/// maintaining reasonable precision for practical trading purposes.
+/// Quantities keep each token's decimals and return an error when those exceed the
+/// supported quantity precision. Prices always use `FIXED_PRECISION`.
 #[derive(Debug)]
 pub struct SwapTradeInfoCalculator<'a> {
     /// Reference to token0 from the pool.
@@ -187,6 +186,7 @@ impl<'a> SwapTradeInfoCalculator<'a> {
     #[must_use]
     pub fn new(token0: &'a Token, token1: &'a Token, raw_swap_data: RawSwapData) -> Self {
         let is_inverted = token0.get_token_priority() < token1.get_token_priority();
+
         Self {
             token0,
             token1,
@@ -394,7 +394,6 @@ impl<'a> SwapTradeInfoCalculator<'a> {
     fn execution_price(&self) -> anyhow::Result<Price> {
         let amount0 = self.raw_swap_data.amount0.unsigned_abs();
         let amount1 = self.raw_swap_data.amount1.unsigned_abs();
-
         if amount0.is_zero() || amount1.is_zero() {
             anyhow::bail!("Cannot calculate execution price with zero amounts");
         }
@@ -413,6 +412,7 @@ impl<'a> SwapTradeInfoCalculator<'a> {
 
         let exponent =
             i16::from(base_decimals) + i16::from(FIXED_PRECISION) - i16::from(quote_decimals);
+
         let price_raw_u256 = if exponent >= 0 {
             let exponent = u8::try_from(exponent)
                 .map_err(|_| anyhow::anyhow!("Decimal exponent {exponent} exceeds u8 range"))?;
@@ -505,6 +505,18 @@ mod tests {
     }
 
     #[rstest]
+    fn test_get_price_impact_and_slippage_bps_saturate_beyond_u32(
+        mut swap_trade_info: SwapTradeInfo,
+    ) {
+        let one = Price::from_raw(10_i128.pow(u32::from(FIXED_PRECISION)), FIXED_PRECISION);
+        swap_trade_info.spot_price = one;
+        swap_trade_info.execution_price = one;
+
+        assert_eq!(swap_trade_info.get_price_impact_bps().unwrap(), u32::MAX);
+        assert_eq!(swap_trade_info.get_slippage_bps().unwrap(), u32::MAX);
+    }
+
+    #[rstest]
     fn test_swap_trade_info_calculator_calculations_buy(weth: Token, usdc: Token) {
         // Real Arbitrum transaction: https://arbiscan.io/tx/0xb9af1fd5eefe82650a5e0f8ff10b3a5e1c7f05f44f255e1335360df97bd1645a
         let raw_data = RawSwapData::new(
@@ -581,6 +593,7 @@ mod tests {
             I256::from_str("5000000").unwrap(),
             Q96_U160,
         );
+
         let inverted_data = RawSwapData::new(
             I256::from_str("5000000").unwrap(),
             I256::from_str("-2000000000000000000").unwrap(),
@@ -603,9 +616,10 @@ mod tests {
     fn test_execution_price_scales_negative_net_exponent(mut weth: Token, mut usdc: Token) {
         weth.decimals = 0;
         usdc.decimals = 18;
+
         let raw_data = RawSwapData::new(
-            I256::from_str("1").unwrap(),
-            I256::from_str("-100").unwrap(),
+            I256::from_str("4").unwrap(),
+            I256::from_str("-400").unwrap(),
             Q96_U160,
         );
 
@@ -620,6 +634,7 @@ mod tests {
     fn test_execution_price_accepts_largest_decimal_exponent(mut weth: Token, mut usdc: Token) {
         weth.decimals = DECIMAL_EXPONENT_MAX;
         usdc.decimals = 0;
+
         let raw_data = RawSwapData::new(
             I256::from_raw(FullMath::pow10(76).unwrap()),
             I256::from_str("-1").unwrap(),
@@ -643,6 +658,7 @@ mod tests {
     ) {
         weth.decimals = DECIMAL_EXPONENT_MAX + 1;
         usdc.decimals = 0;
+
         let raw_data = RawSwapData::new(
             I256::from_str("1").unwrap(),
             I256::from_str("-1").unwrap(),

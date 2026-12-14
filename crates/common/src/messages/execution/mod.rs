@@ -29,7 +29,6 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
 };
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
-use strum::Display as StrumDisplay;
 
 pub use self::{
     cancel::{BatchCancelOrders, CancelAllOrders, CancelOrder},
@@ -64,12 +63,15 @@ impl Display for ExecutionReport {
             Self::Fill(report) => write!(f, "{report}"),
             Self::OrderWithFills(report, fills) => {
                 write!(f, "OrderWithFills(order={report}, fills=[")?;
+
                 for (index, fill) in fills.iter().enumerate() {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
+
                     write!(f, "{fill}")?;
                 }
+
                 f.write_str("])")
             }
             Self::Position(report) => write!(f, "{report}"),
@@ -83,7 +85,7 @@ impl Display for ExecutionReport {
 /// Serializes as the contained command object. Deserialization requires its string `type` field to
 /// select the variant.
 #[expect(clippy::large_enum_variant)]
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, StrumDisplay)]
+#[derive(Clone, Debug, PartialEq, Eq, strum::Display, Serialize)]
 #[serde(untagged)]
 pub enum TradingCommand {
     #[strum(transparent)]
@@ -272,6 +274,7 @@ mod tests {
         let ts_init = UnixNanos::from(1_000_000_000);
         let order_init = OrderInitialized::default();
         let client_order_id = order_init.client_order_id;
+
         let submit_order = SubmitOrder::new(
             trader_id,
             client_id,
@@ -286,6 +289,7 @@ mod tests {
             ts_init,
             None,
         );
+
         let order_list = OrderList::new(
             OrderListId::from("OL-001"),
             instrument_id,
@@ -293,6 +297,7 @@ mod tests {
             vec![client_order_id],
             ts_init,
         );
+
         let submit_order_list = SubmitOrderList::new(
             trader_id,
             client_id,
@@ -306,6 +311,7 @@ mod tests {
             ts_init,
             None,
         );
+
         let modify_order = ModifyOrder::new(
             trader_id,
             client_id,
@@ -321,6 +327,7 @@ mod tests {
             None,
             None,
         );
+
         let cancel_order = CancelOrder::new(
             trader_id,
             client_id,
@@ -498,5 +505,56 @@ mod tests {
              `ModifyOrder`, `BatchModifyOrders`, `CancelOrder`, `BatchCancelOrders`, \
              `CancelAllOrders`, `QueryOrder`, `QueryAccount`",
         );
+    }
+
+    #[rstest]
+    fn trading_command_accessors_report_the_inner_identity() {
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let strategy_id = StrategyId::from("STRATEGY-001");
+        let ts_init = UnixNanos::from(1_000_000_000);
+
+        for command in trading_commands() {
+            assert_eq!(command.client_id(), Some(ClientId::from("EXTERNAL")));
+            assert_eq!(command.ts_init(), ts_init);
+            assert_eq!(command.params(), None);
+
+            if matches!(command, TradingCommand::QueryAccount(_)) {
+                assert_eq!(command.strategy_id(), None);
+            } else {
+                assert_eq!(command.strategy_id(), Some(strategy_id));
+                assert_eq!(command.instrument_id(), instrument_id);
+            }
+        }
+    }
+
+    #[rstest]
+    fn trading_command_params_expose_the_inner_params() {
+        let params = Params::new([("reduce_only".into(), "true".into())].into());
+
+        let command = TradingCommand::QueryOrder(QueryOrder::new(
+            TraderId::from("TRADER-001"),
+            Some(ClientId::from("EXTERNAL")),
+            StrategyId::from("STRATEGY-001"),
+            InstrumentId::from("AUD/USD.SIM"),
+            OrderInitialized::default().client_order_id,
+            None,
+            UUID4::from("00000000-0000-4000-8000-000000000012"),
+            UnixNanos::from(1),
+            Some(params.clone()),
+            None,
+        ));
+
+        assert_eq!(command.params(), Some(&params));
+    }
+
+    #[rstest]
+    #[should_panic(expected = "No instrument ID for command")]
+    fn trading_command_instrument_id_panics_for_query_account() {
+        let command = trading_commands()
+            .into_iter()
+            .find(|command| matches!(command, TradingCommand::QueryAccount(_)))
+            .expect("query account command must be present");
+
+        let _ = command.instrument_id();
     }
 }

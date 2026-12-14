@@ -34,14 +34,15 @@
 use std::{cell::RefCell, fmt::Debug, rc::Rc};
 
 use nautilus_backtest::{
-    config::{BacktestDataConfig, BacktestRunConfig, BacktestVenueConfig, NautilusDataType},
+    config::{BacktestDataConfig, BacktestRunConfig, BacktestVenueConfig},
     node::BacktestNode,
 };
 use nautilus_common::actor::DataActor;
 use nautilus_core::UnixNanos;
+use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{
-        QuoteTick,
+        NautilusDataType, QuoteTick,
         greeks::OptionGreekValues,
         option_chain::{OptionChainSlice, OptionGreeks, StrikeRange},
     },
@@ -50,7 +51,9 @@ use nautilus_model::{
     instruments::{CryptoOption, Instrument, InstrumentAny},
     types::{Currency, Money, Price, Quantity},
 };
-use nautilus_persistence::backend::catalog::ParquetDataCatalog;
+use nautilus_persistence::{
+    backend::parquet::catalog::ParquetDataCatalog, config::DataCatalogConfig,
+};
 use nautilus_trading::{StrategyConfig, StrategyCore, nautilus_strategy};
 use rstest::*;
 use tempfile::TempDir;
@@ -80,11 +83,12 @@ fn make_btc_option(strike: &str, kind: OptionKind) -> InstrumentAny {
             .raw_symbol(Symbol::from(raw_symbol_str))
             .underlying(Currency::from("BTC"))
             .quote_currency(Currency::USD())
+            .strike_currency(Currency::USD())
             .settlement_currency(Currency::from("BTC"))
             .is_inverse(false)
             .option_kind(kind)
             .strike_price(Price::from(strike))
-            .activation_ns(UnixNanos::from(1_671_696_000_000_000_000u64))
+            .activation_ns(UnixNanos::from(1_671_696_000_000_000_000_u64))
             .expiration_ns(UnixNanos::from(EXPIRATION_NS))
             .price_precision(3)
             .size_precision(1)
@@ -109,12 +113,13 @@ fn deribit_venue_config() -> BacktestVenueConfig {
         .account_type(AccountType::Margin)
         .book_type(BookType::L1_MBP)
         .starting_balances(vec!["10 BTC".to_string()])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()))
         .build()
         .unwrap()
 }
 
 fn series_id() -> OptionSeriesId {
-    OptionSeriesId::new(
+    OptionSeriesId::new_derived(
         Venue::new("DERIBIT"),
         Ustr::from("BTC"),
         Ustr::from("BTC"),
@@ -202,7 +207,10 @@ fn build_catalog() -> (
 ) {
     let temp_dir = TempDir::new().unwrap();
     let catalog_path = temp_dir.path().to_str().unwrap().to_string();
-    let catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(temp_dir.path())
+        .build()
+        .unwrap();
 
     let call = make_btc_option(STRIKE, OptionKind::Call);
     let put = make_btc_option(STRIKE, OptionKind::Put);
@@ -285,7 +293,8 @@ impl DataActor for ChainSubscriber {
             self.snapshot_interval_ms,
             None,
             None,
-        );
+        )
+        .unwrap();
         Ok(())
     }
 
@@ -306,13 +315,13 @@ fn run_chain_backtest(
     let instrument_ids = vec![call_id, put_id];
     let quote_data = BacktestDataConfig::builder()
         .data_type(NautilusDataType::QuoteTick)
-        .catalog_path(catalog_path.to_string())
+        .catalog(DataCatalogConfig::new(catalog_path.to_string(), None, None))
         .instrument_ids(instrument_ids.clone())
         .build()
         .unwrap();
     let greeks_data = BacktestDataConfig::builder()
         .data_type(NautilusDataType::OptionGreeks)
-        .catalog_path(catalog_path.to_string())
+        .catalog(DataCatalogConfig::new(catalog_path.to_string(), None, None))
         .instrument_ids(instrument_ids)
         .build()
         .unwrap();

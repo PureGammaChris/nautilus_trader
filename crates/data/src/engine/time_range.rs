@@ -14,25 +14,28 @@
 // -------------------------------------------------------------------------------------------------
 
 use anyhow::Context;
+use indexmap::IndexMap;
 use nautilus_common::messages::data::{
-    BarsResponse, BookDeltasResponse, BookDepthResponse, DataResponse, FundingRatesResponse,
-    QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth, RequestCommand,
-    RequestFundingRates, RequestJoin, RequestQuotes, RequestTrades, TradesResponse,
+    BarsResponse, BookDeltasResponse, BookDepthResponse, DataResponse, DataResponseEnvelope,
+    FundingRatesResponse, QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth,
+    RequestCommand, RequestFundingRates, RequestJoin, RequestQuotes, RequestTrades, TradesResponse,
 };
 use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos, datetime::NANOSECONDS_IN_SECOND};
 use nautilus_model::identifiers::ClientId;
 use serde_json::Value;
 
+#[cfg(feature = "streaming")]
+use super::streaming::PARAM_FROM_DAY_START;
 use super::{
-    DataEngine, datetime_to_unix_nanos, log_if_empty_response,
+    DataEngine, datetime_to_unix_nanos,
     requests::{remove_request_bar_aggregation_params, request_params, response_params},
 };
 
-const TIME_RANGE_GENERATOR: &str = "time_range_generator";
+pub(super) const TIME_RANGE_GENERATOR: &str = "time_range_generator";
 const TIME_RANGE_DURATIONS_SECONDS: &str = "durations_seconds";
 const TIME_RANGE_POINT_DATA: &str = "point_data";
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct TimeRangePipelineState {
     parent: RequestCommand,
     generator: DefaultTimeRangeGenerator,
@@ -40,10 +43,11 @@ pub(super) struct TimeRangePipelineState {
     end_ns: UnixNanos,
     response_client_id: ClientId,
     data_count: u64,
+    child_data_count: u64,
     last_response: Option<DataResponse>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct DefaultTimeRangeGenerator {
     prev_request_end_ns: UnixNanos,
     last_end_ns: UnixNanos,
@@ -55,7 +59,7 @@ struct DefaultTimeRangeGenerator {
     stopped: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TimeRangeWindow {
     start_ns: UnixNanos,
     end_ns: UnixNanos,
@@ -103,6 +107,7 @@ impl DataEngine {
                 end_ns,
                 response_client_id,
                 data_count: 0,
+                child_data_count: 0,
                 last_response: None,
             },
         );
@@ -163,7 +168,13 @@ impl DataEngine {
             };
 
             state.generator.next_window(data_received).map(|window| {
-                time_range_child_request(&state.parent, window.start_ns, window.end_ns, ts_init)
+                time_range_child_request(
+                    &state.parent,
+                    window.start_ns,
+                    window.end_ns,
+                    ts_init,
+                    data_received.is_none(),
+                )
             })
         };
         let Some(child) = child else {
@@ -174,8 +185,8 @@ impl DataEngine {
         let child_id = *child.request_id();
         self.time_range_pipeline_parent_request_id
             .insert(child_id, parent_id);
-
-        if let Err(e) = self.execute_request(child) {
+        if let Err(e) = self.execute_request_inner(child) {
+            self.inflight_requests.remove(&child_id);
             self.time_range_pipeline_parent_request_id.remove(&child_id);
             return Err(e);
         }
@@ -189,16 +200,88 @@ impl DataEngine {
             .retain(|_, p_id| *p_id != parent_id);
     }
 
+    pub(super) fn is_later_time_range_join_window(&self, dated_join_id: &UUID4) -> bool {
+        self.parent_join_request_id
+            .get(dated_join_id)
+            .and_then(|join_id| self.time_range_pipeline_parent_request_id.get(join_id))
+            .and_then(|parent_id| self.time_range_pipeline_requests.get(parent_id))
+            .is_some_and(|state| state.generator.iteration_index > 0)
+    }
+
     pub(super) fn handle_time_range_pipeline_child_response(
         &mut self,
-        parent_id: UUID4,
-        resp: &DataResponse,
-    ) {
-        if !self.time_range_pipeline_requests.contains_key(&parent_id) {
-            log::error!("No active time-range pipeline for child response {parent_id}");
-            return;
+        envelope: &DataResponseEnvelope,
+    ) -> bool {
+        let Some(&parent_id) = self
+            .time_range_pipeline_parent_request_id
+            .get(envelope.correlation_id())
+        else {
+            return false;
+        };
+
+        if envelope.completed() && envelope.failure_reason().is_some() {
+            self.abort_time_range_pipeline(parent_id);
+            if let Some(response) = envelope.response() {
+                self.process_time_range_pipeline_aggregation_response(parent_id, response);
+            }
+
+            self.cleanup_request_bar_aggregators(&parent_id);
+            let failure = envelope.clone().with_correlation_id(parent_id);
+            self.process_response_envelope(failure);
+            return true;
         }
 
+        self.handle_time_range_pipeline_payload(parent_id, envelope);
+
+        if !envelope.completed() {
+            return true;
+        }
+
+        self.time_range_pipeline_parent_request_id
+            .remove(envelope.correlation_id());
+
+        let data_received = self
+            .time_range_pipeline_requests
+            .get_mut(&parent_id)
+            .is_some_and(|state| std::mem::take(&mut state.child_data_count) > 0);
+
+        #[cfg(feature = "streaming")]
+        if self.defer_backtest_time_range_request(parent_id, data_received) {
+            return true;
+        }
+
+        self.continue_time_range_pipeline_request(parent_id, data_received);
+        true
+    }
+
+    pub(super) fn continue_time_range_pipeline_request(
+        &mut self,
+        parent_id: UUID4,
+        data_received: bool,
+    ) {
+        if let Err(e) =
+            self.dispatch_next_time_range_pipeline_request(parent_id, Some(data_received))
+        {
+            log::error!("Error dispatching time-range pipeline child for {parent_id}: {e}");
+            self.abort_time_range_pipeline(parent_id);
+            self.cleanup_request_bar_aggregators(&parent_id);
+            self.process_response_envelope(DataResponseEnvelope::terminal(
+                parent_id,
+                Some(e.to_string()),
+            ));
+        }
+    }
+
+    fn handle_time_range_pipeline_payload(
+        &mut self,
+        parent_id: UUID4,
+        envelope: &DataResponseEnvelope,
+    ) {
+        let Some(resp) = envelope.response() else {
+            return;
+        };
+
+        self.response_count += 1;
         let data_count = response_params(resp)
             .and_then(|params| params.get("data_count"))
             .and_then(serde_json::Value::as_u64)
@@ -207,60 +290,37 @@ impl DataEngine {
 
         if let Some(state) = self.time_range_pipeline_requests.get_mut(&parent_id) {
             state.data_count += data_count;
+            state.child_data_count += data_count;
             state.last_response = Some(resp.clone());
         }
 
-        self.handle_time_range_pipeline_payload(parent_id, resp);
-
-        if let Err(e) =
-            self.dispatch_next_time_range_pipeline_request(parent_id, Some(data_count > 0))
-        {
-            log::error!("Error dispatching time-range pipeline child for {parent_id}: {e}");
-            self.emit_empty_time_range_pipeline_response(parent_id);
-        }
-    }
-
-    fn handle_time_range_pipeline_payload(&self, parent_id: UUID4, resp: &DataResponse) {
-        match resp {
-            DataResponse::Quotes(r) => {
-                if !log_if_empty_response(&r.data, &r.instrument_id, resp.correlation_id()) {
-                    self.handle_quotes(&r.data);
-                }
-            }
-            DataResponse::Trades(r) => {
-                if !log_if_empty_response(&r.data, &r.instrument_id, resp.correlation_id()) {
-                    self.handle_trades(&r.data);
-                }
-            }
-            DataResponse::FundingRates(r) => {
-                if !log_if_empty_response(&r.data, &r.instrument_id, resp.correlation_id()) {
-                    self.handle_funding_rates(&r.data);
-                }
-            }
-            DataResponse::Bars(r) => {
-                if !log_if_empty_response(&r.data, &r.bar_type, resp.correlation_id()) {
-                    self.handle_bars(&r.data);
-                }
-            }
-            DataResponse::BookDeltas(r) => {
-                if !log_if_empty_response(&r.data, &r.instrument_id, resp.correlation_id()) {
-                    self.handle_book_deltas_response(r);
-                }
-            }
-            DataResponse::BookDepth(r) => {
-                if !log_if_empty_response(&r.data, &r.instrument_id, resp.correlation_id()) {
-                    self.handle_book_depth_response(r);
-                }
-            }
-            _ => {
-                log::error!(
-                    "Time-range pipeline child response {parent_id} must contain a supported date-range variant"
-                );
-                return;
-            }
+        if !matches!(
+            resp,
+            DataResponse::Quotes(_)
+                | DataResponse::Trades(_)
+                | DataResponse::FundingRates(_)
+                | DataResponse::Bars(_)
+                | DataResponse::BookDeltas(_)
+                | DataResponse::BookDepth(_)
+        ) {
+            log::error!(
+                "Time-range pipeline child response {parent_id} must contain a supported date-range variant"
+            );
+            return;
         }
 
+        self.handle_response_payload(resp);
         self.process_time_range_pipeline_aggregation_response(parent_id, resp);
+
+        let mut intermediate =
+            DataResponseEnvelope::new(resp.clone(), false, Some(*envelope.correlation_id()))
+                .with_correlation_id(parent_id);
+
+        if self.handle_book_deltas_envelope(&mut intermediate)
+            && envelope.failure_reason().is_none()
+        {
+            nautilus_common::msgbus::send_response_envelope(&intermediate);
+        }
     }
 
     fn process_time_range_pipeline_aggregation_response(
@@ -274,17 +334,17 @@ impl DataEngine {
 
         match resp {
             DataResponse::Quotes(r) => {
-                for quote in &r.data {
+                for quote in r.data.iter() {
                     self.update_request_bar_aggregators_from_quote(&state, parent_id, *quote);
                 }
             }
             DataResponse::Trades(r) => {
-                for trade in &r.data {
+                for trade in r.data.iter() {
                     self.update_request_bar_aggregators_from_trade(&state, parent_id, *trade);
                 }
             }
             DataResponse::Bars(r) => {
-                for bar in &r.data {
+                for bar in r.data.iter() {
                     self.update_request_bar_aggregators_from_bar(&state, parent_id, *bar);
                 }
             }
@@ -298,8 +358,14 @@ impl DataEngine {
         };
         self.time_range_pipeline_parent_request_id
             .retain(|_, p_id| *p_id != parent_id);
+        if matches!(state.parent, RequestCommand::Join(_)) && state.last_response.is_none() {
+            self.process_response_envelope(DataResponseEnvelope::terminal(parent_id, None));
+            return;
+        }
 
-        let mut params = request_params(&state.parent).cloned().unwrap_or_default();
+        let mut params =
+            request_params(&state.parent).map_or_default(|params| IndexMap::clone(params));
+
         if state.data_count != 0 {
             params.insert(
                 "data_count".to_string(),
@@ -311,7 +377,7 @@ impl DataEngine {
             parent_id,
             &state,
             self.clock.borrow().timestamp_ns(),
-            Some(params),
+            Some(Params::new(params)),
         ) else {
             log::error!("Cannot emit empty time-range response for parent {parent_id}");
             return;
@@ -479,6 +545,7 @@ fn time_range_child_request(
     start_ns: UnixNanos,
     end_ns: UnixNanos,
     ts_init: UnixNanos,
+    first_window: bool,
 ) -> RequestCommand {
     let start = Some(start_ns.to_datetime_utc());
     let end = Some(end_ns.to_datetime_utc());
@@ -486,7 +553,7 @@ fn time_range_child_request(
 
     match parent {
         RequestCommand::Quotes(cmd) => RequestCommand::Quotes(RequestQuotes {
-            instrument_id: cmd.instrument_id,
+            instrument_ids: cmd.instrument_ids.clone(),
             start,
             end,
             limit: cmd.limit,
@@ -496,7 +563,7 @@ fn time_range_child_request(
             params: time_range_child_params(cmd.params.as_ref()),
         }),
         RequestCommand::Trades(cmd) => RequestCommand::Trades(RequestTrades {
-            instrument_id: cmd.instrument_id,
+            instrument_ids: cmd.instrument_ids.clone(),
             start,
             end,
             limit: cmd.limit,
@@ -506,7 +573,7 @@ fn time_range_child_request(
             params: time_range_child_params(cmd.params.as_ref()),
         }),
         RequestCommand::FundingRates(cmd) => RequestCommand::FundingRates(RequestFundingRates {
-            instrument_id: cmd.instrument_id,
+            instrument_ids: cmd.instrument_ids.clone(),
             start,
             end,
             limit: cmd.limit,
@@ -516,17 +583,17 @@ fn time_range_child_request(
             params: time_range_child_params(cmd.params.as_ref()),
         }),
         RequestCommand::BookDeltas(cmd) => RequestCommand::BookDeltas(RequestBookDeltas {
-            instrument_id: cmd.instrument_id,
+            instrument_ids: cmd.instrument_ids.clone(),
             start,
             end,
             limit: cmd.limit,
             client_id: cmd.client_id,
             request_id,
             ts_init,
-            params: time_range_child_params(cmd.params.as_ref()),
+            params: time_range_book_deltas_child_params(cmd.params.as_ref(), first_window),
         }),
         RequestCommand::BookDepth(cmd) => RequestCommand::BookDepth(RequestBookDepth {
-            instrument_id: cmd.instrument_id,
+            instrument_ids: cmd.instrument_ids.clone(),
             start,
             end,
             limit: cmd.limit,
@@ -537,7 +604,7 @@ fn time_range_child_request(
             params: time_range_child_params(cmd.params.as_ref()),
         }),
         RequestCommand::Bars(cmd) => RequestCommand::Bars(RequestBars {
-            bar_type: cmd.bar_type,
+            bar_types: cmd.bar_types.clone(),
             start,
             end,
             limit: cmd.limit,
@@ -560,9 +627,33 @@ fn time_range_child_request(
 }
 
 fn time_range_child_params(params: Option<&Params>) -> Option<Params> {
-    let mut params = params.cloned()?;
+    let mut params = IndexMap::clone(params?);
     params.shift_remove(TIME_RANGE_GENERATOR);
     remove_request_bar_aggregation_params(&mut params);
+    Some(Params::new(params))
+}
+
+// Only the first window replays the day-start snapshot, so later windows continue its deltas
+#[cfg_attr(
+    not(feature = "streaming"),
+    expect(
+        unused_variables,
+        reason = "only a catalog replays a day-start snapshot"
+    )
+)]
+fn time_range_book_deltas_child_params(
+    params: Option<&Params>,
+    first_window: bool,
+) -> Option<Params> {
+    let params = time_range_child_params(params)?;
+
+    #[cfg(feature = "streaming")]
+    if !first_window {
+        let mut params = IndexMap::clone(&params);
+        params.insert(PARAM_FROM_DAY_START.to_string(), Value::Bool(false));
+        return Some(Params::new(params));
+    }
+
     Some(params)
 }
 
@@ -579,7 +670,7 @@ fn empty_time_range_parent_response(
         RequestCommand::Quotes(cmd) => DataResponse::Quotes(QuotesResponse::new(
             parent_id,
             state.response_client_id,
-            cmd.instrument_id,
+            cmd.instrument_ids.clone(),
             Vec::new(),
             start,
             end,
@@ -589,7 +680,7 @@ fn empty_time_range_parent_response(
         RequestCommand::Trades(cmd) => DataResponse::Trades(TradesResponse::new(
             parent_id,
             state.response_client_id,
-            cmd.instrument_id,
+            cmd.instrument_ids.clone(),
             Vec::new(),
             start,
             end,
@@ -599,7 +690,7 @@ fn empty_time_range_parent_response(
         RequestCommand::FundingRates(cmd) => DataResponse::FundingRates(FundingRatesResponse::new(
             parent_id,
             state.response_client_id,
-            cmd.instrument_id,
+            cmd.single_instrument_id().ok()?,
             Vec::new(),
             start,
             end,
@@ -609,7 +700,7 @@ fn empty_time_range_parent_response(
         RequestCommand::Bars(cmd) => DataResponse::Bars(BarsResponse::new(
             parent_id,
             state.response_client_id,
-            cmd.bar_type,
+            cmd.single_bar_type().ok()?,
             Vec::new(),
             start,
             end,
@@ -619,7 +710,7 @@ fn empty_time_range_parent_response(
         RequestCommand::BookDeltas(cmd) => DataResponse::BookDeltas(BookDeltasResponse::new(
             parent_id,
             state.response_client_id,
-            cmd.instrument_id,
+            cmd.single_instrument_id().ok()?,
             Vec::new(),
             start,
             end,
@@ -629,7 +720,7 @@ fn empty_time_range_parent_response(
         RequestCommand::BookDepth(cmd) => DataResponse::BookDepth(BookDepthResponse::new(
             parent_id,
             state.response_client_id,
-            cmd.instrument_id,
+            cmd.single_instrument_id().ok()?,
             Vec::new(),
             start,
             end,
@@ -662,7 +753,7 @@ fn empty_time_range_response_from_template(
         DataResponse::Quotes(r) => Some(DataResponse::Quotes(QuotesResponse::new(
             parent_id,
             r.client_id,
-            r.instrument_id,
+            r.instrument_ids.clone(),
             Vec::new(),
             start,
             end,
@@ -672,7 +763,7 @@ fn empty_time_range_response_from_template(
         DataResponse::Trades(r) => Some(DataResponse::Trades(TradesResponse::new(
             parent_id,
             r.client_id,
-            r.instrument_id,
+            r.instrument_ids.clone(),
             Vec::new(),
             start,
             end,
@@ -825,19 +916,20 @@ mod tests {
             )),
             generator: DefaultTimeRangeGenerator::new(
                 None,
-                UnixNanos::from(0u64),
-                UnixNanos::from(1u64),
+                UnixNanos::from(0_u64),
+                UnixNanos::from(1_u64),
             )
             .unwrap(),
-            start_ns: UnixNanos::from(0u64),
-            end_ns: UnixNanos::from(1u64),
+            start_ns: UnixNanos::from(0_u64),
+            end_ns: UnixNanos::from(1_u64),
             response_client_id: ClientId::new("TEST"),
             data_count: 0,
+            child_data_count: 0,
             last_response: None,
         };
 
         let result =
-            empty_time_range_parent_response(UUID4::new(), &state, UnixNanos::from(2u64), None);
+            empty_time_range_parent_response(UUID4::new(), &state, UnixNanos::from(2_u64), None);
 
         assert!(result.is_none());
     }

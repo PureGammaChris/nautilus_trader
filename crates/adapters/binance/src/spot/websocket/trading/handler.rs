@@ -47,10 +47,10 @@ use super::{
     },
 };
 use crate::{
-    common::credential::{SigningCredential, canonical_ws_query_string},
+    common::credential::{SigningCredential, ws_signature_payload},
     spot::{
         enums::BinanceSpotUserDataEventType,
-        http::parse,
+        http::{models::BinanceCancelOpenOrdersResponse, parse},
         sbe::spot::{
             ReadBuf,
             error_response_codec::ErrorResponseDecoder,
@@ -144,7 +144,7 @@ impl BinanceSpotWsTradingHandler {
                         }
                         BinanceSpotWsTradingCommand::PlaceOrder { id, params } => {
                             if let Err(e) = self.handle_place_order(id.clone(), params).await {
-                                log::error!("Failed to handle place order command: {e}");
+                                log::debug!("Failed to handle place order command: {e}");
                                 self.pending_requests.remove(&id);
                                 self.emit(BinanceSpotWsTradingMessage::RequestFailed {
                                     request_id: id,
@@ -154,7 +154,7 @@ impl BinanceSpotWsTradingHandler {
                         }
                         BinanceSpotWsTradingCommand::CancelOrder { id, params } => {
                             if let Err(e) = self.handle_cancel_order(id.clone(), params).await {
-                                log::error!("Failed to handle cancel order command: {e}");
+                                log::debug!("Failed to handle cancel order command: {e}");
                                 self.pending_requests.remove(&id);
                                 self.emit(BinanceSpotWsTradingMessage::RequestFailed {
                                     request_id: id,
@@ -164,7 +164,7 @@ impl BinanceSpotWsTradingHandler {
                         }
                         BinanceSpotWsTradingCommand::CancelReplaceOrder { id, params } => {
                             if let Err(e) = self.handle_cancel_replace_order(id.clone(), params).await {
-                                log::error!("Failed to handle cancel replace command: {e}");
+                                log::debug!("Failed to handle cancel replace command: {e}");
                                 self.pending_requests.remove(&id);
                                 self.emit(BinanceSpotWsTradingMessage::RequestFailed {
                                     request_id: id,
@@ -174,7 +174,7 @@ impl BinanceSpotWsTradingHandler {
                         }
                         BinanceSpotWsTradingCommand::CancelAllOrders { id, symbol } => {
                             if let Err(e) = self.handle_cancel_all_orders(id.clone(), symbol).await {
-                                log::error!("Failed to handle cancel all command: {e}");
+                                log::debug!("Failed to handle cancel all command: {e}");
                                 self.pending_requests.remove(&id);
                                 self.emit(BinanceSpotWsTradingMessage::RequestFailed {
                                     request_id: id,
@@ -318,7 +318,7 @@ impl BinanceSpotWsTradingHandler {
         let params_json = serde_json::json!({});
         let signed_params = self.sign_params(params_json)?;
 
-        let request = BinanceSpotWsTradingRequest::new(&id, "session.logon", signed_params);
+        let request = BinanceSpotWsTradingRequest::new(&id, method::SESSION_LOGON, signed_params);
         self.pending_requests
             .insert(id, BinanceSpotWsTradingRequestMeta::SessionLogon);
         self.send_request(request).await
@@ -359,10 +359,7 @@ impl BinanceSpotWsTradingHandler {
             }
         }
 
-        // Sign over a key-sorted query string: Binance's WS API verifies the
-        // signature against the parameters sorted by key, which must not depend
-        // on serde_json's Map iteration order (issue #4410).
-        let query_string = canonical_ws_query_string(
+        let payload = ws_signature_payload(
             params
                 .as_object()
                 .into_iter()
@@ -370,7 +367,7 @@ impl BinanceSpotWsTradingHandler {
                 .map(|(k, v)| (k.as_str(), v)),
         )
         .map_err(|e| BinanceWsApiError::ClientError(e.to_string()))?;
-        let signature = self.credential.sign(&query_string);
+        let signature = self.credential.sign(&payload);
 
         if let Some(obj) = params.as_object_mut() {
             obj.insert("signature".to_string(), serde_json::json!(signature));
@@ -396,13 +393,27 @@ impl BinanceSpotWsTradingHandler {
             request.method
         );
 
-        // Apply rate limiting for order operations
-        client
-            .send_text(json, Some(BINANCE_WS_RATE_LIMIT_KEY_ORDER.as_slice()))
-            .await
-            .map_err(|e| {
-                BinanceWsApiError::ConnectionError(format!("Failed to send request: {e}"))
-            })?;
+        let keys = Some(BINANCE_WS_RATE_LIMIT_KEY_ORDER.as_slice());
+
+        let is_session_setup = matches!(
+            self.pending_requests.get(&request.id),
+            Some(
+                BinanceSpotWsTradingRequestMeta::SessionLogon
+                    | BinanceSpotWsTradingRequestMeta::SubscribeUserData
+            )
+        );
+
+        let result = if is_session_setup {
+            client
+                .send_text_on_connection(json, keys, client.connection_epoch())
+                .await
+        } else {
+            client.send_text(json, keys).await
+        };
+
+        result.map_err(|e| {
+            BinanceWsApiError::ConnectionError(format!("Failed to send request: {e}"))
+        })?;
 
         Ok(())
     }
@@ -513,8 +524,7 @@ impl BinanceSpotWsTradingHandler {
                         let subscription_id = json
                             .get("result")
                             .and_then(|r| r.get("subscriptionId"))
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
+                            .map_or_default(|v| v.to_string());
                         log::debug!("User data stream subscribed: id={subscription_id}");
                         self.emit(BinanceSpotWsTradingMessage::UserDataSubscribed {
                             subscription_id,
@@ -612,13 +622,12 @@ impl BinanceSpotWsTradingHandler {
                     }
                 }
                 606 => {
-                    log::debug!(
-                        "Received SBE ListStatusEvent ({} bytes), not yet decoded",
-                        data.len()
-                    );
-                    return Ok(BinanceSpotWsTradingMessage::Error(
-                        "SBE ListStatusEvent decoding not yet implemented".to_string(),
-                    ));
+                    return Ok(match super::decode_sbe::decode_list_status(data) {
+                        Ok(status) => BinanceSpotWsTradingMessage::ListStatus(status),
+                        Err(e) => BinanceSpotWsTradingMessage::Error(format!(
+                            "SBE ListStatusEvent decode failed: {e}"
+                        )),
+                    });
                 }
                 607 => {
                     log::debug!(
@@ -641,9 +650,6 @@ impl BinanceSpotWsTradingHandler {
                 }
                 610 => {
                     let event_time = parse_server_shutdown_event_time_ms(data);
-                    log::warn!(
-                        "Binance server shutdown notice (SBE, event_time={event_time}); disconnect expected within ~10 minutes",
-                    );
                     return Ok(BinanceSpotWsTradingMessage::ServerShutdown { event_time });
                 }
                 _ => {} // Fall through to WebSocketResponse parsing
@@ -680,11 +686,7 @@ impl BinanceSpotWsTradingHandler {
                 })
             }
             BinanceSpotWsTradingRequestMeta::CancelOrder => {
-                let response = parse::decode_cancel_order(&result_data)?;
-                Ok(BinanceSpotWsTradingMessage::OrderCanceled {
-                    request_id,
-                    response,
-                })
+                Self::decode_cancel_order(request_id, &result_data)
             }
             BinanceSpotWsTradingRequestMeta::CancelReplaceOrder => {
                 let (cancel_response, new_order_response) =
@@ -715,9 +717,29 @@ impl BinanceSpotWsTradingHandler {
         }
     }
 
-    /// Parses the WebSocketResponse SBE envelope.
+    fn decode_cancel_order(
+        request_id: String,
+        result_data: &[u8],
+    ) -> Result<BinanceSpotWsTradingMessage, BinanceWsApiError> {
+        match parse::decode_cancel_order_or_list(result_data)? {
+            BinanceCancelOpenOrdersResponse::Order(response) => {
+                Ok(BinanceSpotWsTradingMessage::OrderCanceled {
+                    request_id,
+                    response,
+                })
+            }
+            response @ BinanceCancelOpenOrdersResponse::OrderList(_) => {
+                Ok(BinanceSpotWsTradingMessage::AllOrdersCanceled {
+                    request_id,
+                    responses: vec![response],
+                })
+            }
+        }
+    }
+
+    /// Parses the `WebSocketResponse` SBE envelope.
     ///
-    /// Returns (request_id, status, result_payload).
+    /// Returns (`request_id`, status, `result_payload`).
     fn parse_envelope(&self, data: &[u8]) -> Result<(String, u16, Vec<u8>), BinanceWsApiError> {
         if data.len() < message_header_codec::ENCODED_LENGTH {
             return Err(BinanceWsApiError::DecodeError(
@@ -915,9 +937,6 @@ pub(crate) fn classify_user_data_event(
         }
         BinanceSpotUserDataEventType::ServerShutdown => {
             let event_time = event.get("E").and_then(|v| v.as_i64()).unwrap_or_default();
-            log::warn!(
-                "Binance server shutdown notice (event_time={event_time}); disconnect expected within ~10 minutes",
-            );
             Some(BinanceSpotWsTradingMessage::ServerShutdown { event_time })
         }
         BinanceSpotUserDataEventType::ListenKeyExpired
@@ -933,7 +952,7 @@ pub(crate) fn classify_user_data_event(
 /// Parses the `event_time` from an SBE `ServerShutdownEvent` (template 610) frame.
 ///
 /// The SBE field is microseconds; the trading message variant documents
-/// milliseconds (matching the JSON dispatch), so this divides by 1_000.
+/// milliseconds (matching the JSON dispatch), so this divides by `1_000`.
 /// Returns `0` when the buffer is too short to contain the field.
 pub(crate) fn parse_server_shutdown_event_time_ms(data: &[u8]) -> i64 {
     if data.len() < message_header_codec::ENCODED_LENGTH + 8 {
@@ -945,6 +964,14 @@ pub(crate) fn parse_server_shutdown_event_time_ms(data: &[u8]) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use futures_util::StreamExt;
+    use nautilus_common::testing::wait_until_async;
+    use nautilus_network::{
+        error::SendError,
+        websocket::{AuthTracker, WebSocketConfig},
+    };
     use rstest::rstest;
 
     use super::*;
@@ -953,6 +980,142 @@ mod tests {
         new_order_full_response_codec::NewOrderFullResponseDecoder,
         self_trade_prevention_mode::SelfTradePreventionMode,
     };
+
+    #[tokio::test]
+    async fn test_authentication_with_full_replay_buffer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (replayed_tx, replayed_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let _first = tokio_tungstenite::accept_async(first).await.unwrap();
+            let (replacement, _) = listener.accept().await.unwrap();
+            let mut replacement = tokio_tungstenite::accept_async(replacement).await.unwrap();
+            let auth = replacement.next().await.unwrap().unwrap();
+            let auth: serde_json::Value = serde_json::from_str(auth.to_text().unwrap()).unwrap();
+            assert_eq!(auth["method"], method::SESSION_LOGON);
+            assert_eq!(auth["id"], "ws-1000");
+            assert_eq!(auth["params"]["apiKey"], "api-key");
+            let subscribe = replacement.next().await.unwrap().unwrap();
+            let subscribe: serde_json::Value =
+                serde_json::from_str(subscribe.to_text().unwrap()).unwrap();
+            assert_eq!(subscribe["method"], "userDataStream.subscribe");
+            assert_eq!(subscribe["id"], "ws-1001");
+            assert_eq!(subscribe["params"], serde_json::json!({}));
+            assert_eq!(
+                replacement.next().await.unwrap().unwrap(),
+                Message::text("held")
+            );
+            replayed_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let tracker = AuthTracker::new();
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut handler = BinanceSpotWsTradingHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            cmd_rx,
+            raw_rx,
+            out_tx,
+            Arc::new(SigningCredential::new(
+                "api-key".to_string(),
+                "secret".to_string(),
+            )),
+        );
+        let config = WebSocketConfig::builder()
+            .url(format!("ws://{address}"))
+            .writer_capacity(1)
+            .reconnect_delay_initial_ms(1)
+            .reconnect_delay_max_ms(1)
+            .reconnect_jitter_ms(0)
+            .build()
+            .unwrap();
+        let client = WebSocketClient::builder()
+            .config(config)
+            .message_handler(Arc::new(|_| {}))
+            .connect()
+            .await
+            .unwrap();
+        client.set_auth_tracker(tracker.clone(), true);
+
+        // Enqueue and request reconnect without yielding so the writer retains this message
+        client.send_text("held".to_string(), None).await.unwrap();
+        assert!(client.request_reconnect());
+        wait_until_async(
+            || async { client.is_active() && client.connection_epoch() == 1 },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(matches!(
+            client.send_text("overflow".to_string(), None).await,
+            Err(SendError::BufferFull)
+        ));
+        handler.inner = Some(client);
+        tokio::time::timeout(Duration::from_secs(5), handler.handle_session_logon())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handler.handle_subscribe_user_data())
+            .await
+            .unwrap()
+            .unwrap();
+        tracker.succeed();
+        tokio::time::timeout(Duration::from_secs(5), replayed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        handler.inner.as_ref().unwrap().disconnect().await;
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::valid(false)]
+    #[case::malformed(true)]
+    fn test_list_status_routes_typed_message_or_controlled_error(#[case] malformed: bool) {
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut handler = BinanceSpotWsTradingHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            cmd_rx,
+            raw_rx,
+            out_tx,
+            Arc::new(SigningCredential::new(
+                "api-key".to_owned(),
+                "secret".to_owned(),
+            )),
+        );
+        let mut data = crate::common::testing::load_fixture_bytes(
+            "spot/user_data_sbe/list_status_executing.sbe",
+        );
+
+        if malformed {
+            data.pop();
+        }
+
+        let message = handler.decode_ws_api_response(&data).unwrap();
+        if malformed {
+            let BinanceSpotWsTradingMessage::Error(reason) = message else {
+                panic!("Expected controlled error");
+            };
+
+            assert!(reason.starts_with("SBE ListStatusEvent decode failed:"));
+        } else {
+            let BinanceSpotWsTradingMessage::ListStatus(status) = message else {
+                panic!("Expected typed list status");
+            };
+
+            assert_eq!(
+                status,
+                super::super::decode_sbe::decode_list_status(&data).unwrap()
+            );
+        }
+    }
 
     #[rstest]
     fn test_cancel_replace_response_decodes_both_orders() {
@@ -1113,14 +1276,14 @@ mod tests {
         #[case] event_time_us: i64,
         #[case] expected_ms: i64,
     ) {
-        let mut buf = vec![0u8; message_header_codec::ENCODED_LENGTH];
+        let mut buf = vec![0_u8; message_header_codec::ENCODED_LENGTH];
         buf.extend_from_slice(&event_time_us.to_le_bytes());
         assert_eq!(parse_server_shutdown_event_time_ms(&buf), expected_ms);
     }
 
     #[rstest]
     fn test_parse_server_shutdown_event_time_ms_short_buffer_returns_zero() {
-        let buf = vec![0u8; message_header_codec::ENCODED_LENGTH + 4];
+        let buf = vec![0_u8; message_header_codec::ENCODED_LENGTH + 4];
         assert_eq!(parse_server_shutdown_event_time_ms(&buf), 0);
     }
 
@@ -1172,25 +1335,23 @@ mod tests {
         )
         .with_recv_window(Some(45_000));
 
+        let symbol = "１２３４５６";
         let signed = handler
-            .sign_params(serde_json::json!({"symbol": "BTCUSDT"}))
+            .sign_params(serde_json::json!({"symbol": symbol}))
             .unwrap();
-        let mut unsigned = signed.clone();
-        let signature = unsigned
-            .as_object_mut()
-            .unwrap()
-            .remove("signature")
-            .unwrap();
-        let query = canonical_ws_query_string(
-            unsigned
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(key, value)| (key.as_str(), value)),
-        )
-        .unwrap();
+        let timestamp = signed["timestamp"].as_i64().unwrap();
+        let payload =
+            format!("apiKey=api-key&recvWindow=45000&symbol={symbol}&timestamp={timestamp}");
 
-        assert_eq!(signed["recvWindow"], 45_000);
-        assert_eq!(signature, credential.sign(&query));
+        assert_eq!(
+            signed,
+            serde_json::json!({
+                "apiKey": "api-key",
+                "recvWindow": 45_000,
+                "symbol": symbol,
+                "timestamp": timestamp,
+                "signature": credential.sign(&payload),
+            })
+        );
     }
 }

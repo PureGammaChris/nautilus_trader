@@ -33,19 +33,19 @@ ADAPTERS_ROOT = Path(__file__).resolve().parents[3] / "nautilus_trader" / "adapt
 ADAPTERS = sorted(p.name for p in ADAPTERS_ROOT.iterdir() if (p / "__init__.py").exists())
 
 # Venue adapters expose canonical <VENUE>, <VENUE>_CLIENT_ID, <VENUE>_VENUE constants.
-# Data providers (databento, tardis), the blockchain data client, the sandbox exec
-# client, and the multi-venue interactive_brokers broker intentionally omit them.
+# Data providers, the blockchain data client, the sandbox exec client, and the multi-venue
+# interactive_brokers broker intentionally omit them.
 VENUE_ADAPTERS = {
     "architect_ax": "AX",
     "betfair": "BETFAIR",
     "binance": "BINANCE",
-    "bitmex": "BITMEX",
     "bybit": "BYBIT",
     "coinbase": "COINBASE",
     "deribit": "DERIBIT",
     "derive": "DERIVE",
     "dydx": "DYDX",
     "hyperliquid": "HYPERLIQUID",
+    "kalshi": "KALSHI",
     "kraken": "KRAKEN",
     "lighter": "LIGHTER",
     "okx": "OKX",
@@ -56,7 +56,6 @@ NON_VENUE_ADAPTERS = sorted(set(ADAPTERS) - set(VENUE_ADAPTERS))
 
 REMOVED_PYTHON_WEBSOCKET_TYPES = {
     "architect_ax": ("AxMdWebSocketClient", "AxOrdersWebSocketClient"),
-    "bitmex": ("BitmexWebSocketClient",),
     "bybit": (
         "BybitWebSocketClient",
         "BybitWebSocketError",
@@ -83,12 +82,14 @@ FORBIDDEN_SUFFIXES = (
     "HTTP_URL",
     "WS_URL",
 )
+
 FORBIDDEN_NAMES = {"annotations"}
 
 
 def _is_forbidden(name: str) -> bool:
     if name in FORBIDDEN_NAMES:
         return True
+
     if name.endswith(FORBIDDEN_SUFFIXES):
         return True
     # Endpoint URL resolvers such as get_<adapter>_http_base_url / get_<adapter>_ws_url,
@@ -157,8 +158,9 @@ def test_facade_exposes_no_raw_clients_endpoints_or_url_resolvers(adapter: objec
     module = _import(adapter)
 
     leaked = [name for name in module.__all__ if _is_forbidden(name)]
+    expected = ["FinFeedHttpClient"] if adapter == "finfeed" else []
 
-    assert not leaked, f"{adapter} __all__ leaks private members: {leaked}"
+    assert leaked == expected, f"{adapter} __all__ has unexpected restricted exports: {leaked}"
 
 
 @pytest.mark.parametrize(
@@ -226,19 +228,22 @@ def test_known_adapter_set_is_complete() -> None:
     """
     # Guards against a new adapter landing without a deliberate facade decision.
     expected = {
+        "aperiodic",
         "architect_ax",
         "betfair",
         "binance",
-        "bitmex",
         "blockchain",
         "bybit",
+        "coinapi",
         "coinbase",
         "databento",
         "deribit",
         "derive",
         "dydx",
+        "finfeed",
         "hyperliquid",
         "interactive_brokers",
+        "kalshi",
         "kraken",
         "lighter",
         "okx",
@@ -246,4 +251,5 @@ def test_known_adapter_set_is_complete() -> None:
         "sandbox",
         "tardis",
     }
+
     assert set(ADAPTERS) == expected

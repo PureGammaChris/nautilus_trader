@@ -50,6 +50,8 @@ perf.data.old
 # Rust related
 *target/
 **/*.rs.bk
+/crates/pyo3-stubgen/src/derive/Cargo.lock
+/crates/pyo3-stubgen/src/metadata/Cargo.lock
 
 # Fuzz testing artifacts (cargo-fuzz)
 **/fuzz/**/corpus/
@@ -102,13 +104,11 @@ env/
 !scripts/ci/check-crates-io-trusted-publishing.sh
 !scripts/ci/check-workspace-test-coverage.sh
 !scripts/ci/check-github-action-shas.sh
-!scripts/ci/check-security-audit-result.sh
 !scripts/ci/docker-pull-retry.sh
 !scripts/ci/free-disk-space.sh
 !scripts/ci/install-cargo-nextest.sh
 !scripts/ci/install-nautilus-cli.sh
 !scripts/ci/install-prek.sh
-!scripts/ci/install-rust.sh
 !scripts/ci/osv-severity-gate.sh
 !scripts/ci/plan.sh
 !scripts/ci/publish-cargo-crates.sh
@@ -133,11 +133,9 @@ env/
 !scripts/crate-test-features.sh
 !scripts/curate-dataset.sh
 !scripts/doc-changed.sh
-!scripts/install-capnp.sh
 !scripts/install-osv-scanner.sh
 !scripts/package-version.sh
 !scripts/purge-orphan-dev-wheels.sh
-!scripts/regen-capnp.sh
 !scripts/rust-toolchain.sh
 !scripts/soak-network-turmoil.sh
 !scripts/tool-version.sh
@@ -196,5 +194,7 @@ tests/unit_tests/persistence/catalog/
 !/test_data/large/checksums.json
 !/test_data/large/*.metadata.json
 !/test_data/nautilus/*/**.parquet
+!/test_data/nautilus/catalog_1_231_0/**/
+!/test_data/nautilus/catalog_1_231_0/**/*.parquet
 !tests/integration_tests/adapters/betfair/responses/*.log
 !/nautilus_core/adapters/src/databento/test_data/*

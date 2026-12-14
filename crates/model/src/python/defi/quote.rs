@@ -17,8 +17,8 @@ use pyo3::prelude::*;
 
 use crate::defi::pool_analysis::quote::SwapQuote;
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl SwapQuote {
     #[getter]
     #[pyo3(name = "amount0")]
@@ -86,7 +86,8 @@ impl SwapQuote {
         self.crossed_ticks.len()
     }
 
-    /// Determines swap direction from amount signs.
+    /// Determines swap direction from amount signs, or from price movement when both amounts are
+    /// zero.
     ///
     /// Returns `true` if swapping token0 for token1 (`zero_for_one`).
     #[pyo3(name = "zero_for_one")]

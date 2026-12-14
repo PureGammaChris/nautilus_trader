@@ -35,7 +35,7 @@ pub const SYNTHETIC_VENUE: &str = "SYNTH";
 
 /// Represents a valid trading venue ID.
 #[repr(C)]
-#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -143,11 +143,12 @@ impl Venue {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The venue string is not in the format "chain:dex"
-    /// - The chain name is not recognized
-    /// - The DEX name is not recognized
+    /// - The venue string is not in the format "chain:dex".
+    /// - The chain name is not recognized.
+    /// - The DEX name is not recognized.
     pub fn parse_dex(&self) -> anyhow::Result<(Blockchain, DexType)> {
         let venue_str = self.as_str();
+
         let Some((chain_name, dex_id)) = venue_str.split_once(':') else {
             anyhow::bail!("Venue '{venue_str}' is not a DEX venue (expected format 'Chain:DexId')")
         };
@@ -155,6 +156,7 @@ impl Venue {
         let chain = Chain::from_chain_name(chain_name).ok_or_else(|| {
             anyhow::anyhow!("Invalid chain '{chain_name}' in venue '{venue_str}'")
         })?;
+
         let dex_type = DexType::from_dex_name(dex_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid DEX '{dex_id}' in venue '{venue_str}'"))?;
 
@@ -179,8 +181,8 @@ impl Display for Venue {
 /// # Errors
 ///
 /// Returns an error if:
-/// - Format is not "Chain:DexId" (missing colon or empty parts)
-/// - Chain or Dex is not recognized
+/// - Format is not "Chain:DexId" (missing colon or empty parts).
+/// - Chain or Dex is not recognized.
 #[cfg(feature = "defi")]
 pub fn validate_blockchain_venue(venue_part: &str) -> CorrectnessResult<()> {
     let invalid_format = || CorrectnessError::PredicateViolation {
@@ -314,6 +316,7 @@ mod tests {
             assert_eq!(venue.to_string(), venue_str);
         }
     }
+
     #[cfg(feature = "defi")]
     #[rstest]
     #[should_panic(

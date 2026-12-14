@@ -27,7 +27,7 @@
 //! - Handlers implement `Handler<T>`, receive `&T` directly.
 //! - No runtime type checking enables inlining and static dispatch.
 //! - Built-in routers: `QuoteTick`, `TradeTick`, `Bar`, `OrderBookDeltas`,
-//!   `OrderBookDepth10`, `OrderEventAny`, `PositionEvent`, `AccountState`.
+//!   `OrderBookDepth`, `OrderEventAny`, `PositionEvent`, `AccountState`.
 //!
 //! **Any-based routing** provides flexibility for extensibility:
 //! - `subscriptions`/`topics` maps with `ShareableMessageHandler`.
@@ -89,6 +89,7 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     hash::{Hash, Hasher},
+    ptr::eq,
     rc::Rc,
 };
 
@@ -98,7 +99,7 @@ use nautilus_core::UUID4;
 use nautilus_model::{
     data::{
         Bar, Data, FundingRateUpdate, GreeksData, IndexPriceUpdate, MarkPriceUpdate,
-        OrderBookDeltas, OrderBookDepth10, QuoteTick, TradeTick,
+        OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::{OptionChainSlice, OptionGreeks},
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, PositionEvent},
@@ -112,7 +113,7 @@ use smallvec::SmallVec;
 use ustr::Ustr;
 
 use super::{
-    HAS_EXTERNAL_EGRESS, ShareableMessageHandler,
+    HAS_EXTERNAL_DATA_INGRESS, HAS_EXTERNAL_EGRESS, ShareableMessageHandler, TypedHandler,
     backing::MessageBusExternalEgress,
     config::MessageBusConfig,
     matching::is_matching_backtracking,
@@ -120,13 +121,14 @@ use super::{
     mstr::{Endpoint, MStr, Pattern, Topic},
     set_message_bus,
     switchboard::MessagingSwitchboard,
+    try_get_message_bus,
     typed_endpoints::{EndpointMap, IntoEndpointMap},
     typed_router::TopicRouter,
 };
 use crate::{
     enums::SerializationEncoding,
     messages::{
-        data::{DataCommand, DataResponse},
+        data::{DataCommand, DataResponse, DataResponseEnvelope},
         execution::{ExecutionReport, TradingCommand},
     },
 };
@@ -236,12 +238,12 @@ pub struct MessageBus {
     pub(crate) subscriptions: AHashSet<Subscription>,
     pub(crate) topics: IndexMap<MStr<Topic>, Vec<Subscription>>,
     pub(crate) endpoints: IndexMap<MStr<Endpoint>, ShareableMessageHandler>,
-    pub(crate) correlation_index: AHashMap<UUID4, ShareableMessageHandler>,
+    pub(crate) correlation_index: AHashMap<UUID4, TypedHandler<DataResponseEnvelope>>,
     pub(crate) router_quotes: TopicRouter<QuoteTick>,
     pub(crate) router_trades: TopicRouter<TradeTick>,
     pub(crate) router_bars: TopicRouter<Bar>,
     pub(crate) router_deltas: TopicRouter<OrderBookDeltas>,
-    pub(crate) router_depth10: TopicRouter<OrderBookDepth10>,
+    pub(crate) router_depth: TopicRouter<OrderBookDepth>,
     pub(crate) router_book_snapshots: TopicRouter<OrderBook>,
     pub(crate) router_mark_prices: TopicRouter<MarkPriceUpdate>,
     pub(crate) router_index_prices: TopicRouter<IndexPriceUpdate>,
@@ -255,6 +257,7 @@ pub struct MessageBus {
     pub(crate) router_greeks: TopicRouter<GreeksData>,
     pub(crate) router_option_greeks: TopicRouter<OptionGreeks>,
     pub(crate) router_option_chain: TopicRouter<OptionChainSlice>,
+    pub(crate) option_chain_owners: AHashMap<UUID4, TypedHandler<OptionChainSlice>>,
     pub(crate) router_instruments: TopicRouter<InstrumentAny>,
     #[cfg(feature = "defi")]
     pub(crate) router_defi_blocks: TopicRouter<nautilus_model::defi::Block>, // nautilus-import-ok
@@ -288,9 +291,11 @@ pub struct MessageBus {
     pub_count: u64,
     external_egress: Option<Rc<RefCell<Box<dyn MessageBusExternalEgress>>>>,
     has_external_streams: bool,
+    has_external_data_ingress: bool,
     encoding: SerializationEncoding,
     encoding_market_data: Option<SerializationEncoding>,
     encoding_builtin: Option<SerializationEncoding>,
+    timestamps_as_iso8601: bool,
     types_filter: AHashSet<BusPayloadType>,
     streaming_types: AHashSet<BusPayloadType>,
 }
@@ -337,7 +342,7 @@ impl MessageBus {
             router_trades: TopicRouter::new(),
             router_bars: TopicRouter::new(),
             router_deltas: TopicRouter::new(),
-            router_depth10: TopicRouter::new(),
+            router_depth: TopicRouter::new(),
             router_book_snapshots: TopicRouter::new(),
             router_mark_prices: TopicRouter::new(),
             router_index_prices: TopicRouter::new(),
@@ -351,6 +356,7 @@ impl MessageBus {
             router_greeks: TopicRouter::new(),
             router_option_greeks: TopicRouter::new(),
             router_option_chain: TopicRouter::new(),
+            option_chain_owners: AHashMap::new(),
             router_instruments: TopicRouter::new(),
             #[cfg(feature = "defi")]
             router_defi_blocks: TopicRouter::new(),
@@ -384,9 +390,11 @@ impl MessageBus {
             pub_count: 0,
             external_egress: None,
             has_external_streams: false,
+            has_external_data_ingress: false,
             encoding: SerializationEncoding::Json,
             encoding_market_data: None,
             encoding_builtin: None,
+            timestamps_as_iso8601: false,
             types_filter: AHashSet::new(),
             streaming_types: AHashSet::new(),
         }
@@ -438,6 +446,7 @@ impl MessageBus {
         self.encoding = encoding;
         self.encoding_market_data = None;
         self.encoding_builtin = None;
+        self.timestamps_as_iso8601 = false;
         self.has_backing = true;
         HAS_EXTERNAL_EGRESS.with(|flag| flag.set(true));
     }
@@ -448,7 +457,7 @@ impl MessageBus {
     ///
     /// # Errors
     ///
-    /// Returns a [`crate::config::ConfigError`] if the config selects an unsupported encoding.
+    /// Returns an error if the config selects an unsupported encoding.
     pub fn set_external_egress_config(
         &mut self,
         external_egress: Box<dyn MessageBusExternalEgress>,
@@ -464,6 +473,7 @@ impl MessageBus {
         self.encoding = config.encoding;
         self.encoding_market_data = config.encoding_market_data;
         self.encoding_builtin = config.encoding_builtin;
+        self.timestamps_as_iso8601 = config.timestamps_as_iso8601;
         self.has_backing = true;
         HAS_EXTERNAL_EGRESS.with(|flag| flag.set(true));
 
@@ -513,6 +523,21 @@ impl MessageBus {
         self.has_external_streams
     }
 
+    /// Sets whether inbound market data can use the `DataEngine` process-data endpoint.
+    ///
+    /// `DataEngine` sets this when registering its message bus handlers. The active bus mirrors
+    /// this value in thread-local storage for a fast eligibility check.
+    pub fn set_external_data_ingress(&mut self, enabled: bool) {
+        self.has_external_data_ingress = enabled;
+        if try_get_message_bus().is_some_and(|bus| eq(bus.as_ptr(), self)) {
+            HAS_EXTERNAL_DATA_INGRESS.with(|flag| flag.set(enabled));
+        }
+    }
+
+    pub(super) fn has_external_data_ingress(&self) -> bool {
+        self.has_external_data_ingress
+    }
+
     pub(crate) fn external_egress(&self) -> Option<Rc<RefCell<Box<dyn MessageBusExternalEgress>>>> {
         self.external_egress.clone()
     }
@@ -523,6 +548,10 @@ impl MessageBus {
             BusPayloadCategory::BuiltIn => self.encoding_builtin.unwrap_or(self.encoding),
             BusPayloadCategory::Other => self.encoding,
         }
+    }
+
+    pub(crate) fn timestamps_as_iso8601(&self) -> bool {
+        self.timestamps_as_iso8601
     }
 
     pub(crate) fn types_filter(&self) -> &AHashSet<BusPayloadType> {
@@ -541,7 +570,7 @@ impl MessageBus {
         self.router_trades.clear();
         self.router_bars.clear();
         self.router_deltas.clear();
-        self.router_depth10.clear();
+        self.router_depth.clear();
         self.router_book_snapshots.clear();
         self.router_mark_prices.clear();
         self.router_index_prices.clear();
@@ -555,6 +584,7 @@ impl MessageBus {
         self.router_greeks.clear();
         self.router_option_greeks.clear();
         self.router_option_chain.clear();
+        self.option_chain_owners.clear();
         self.router_instruments.clear();
 
         #[cfg(feature = "defi")]
@@ -578,6 +608,7 @@ impl MessageBus {
         self.endpoints_exec_reports.clear();
         self.endpoints_order_events.clear();
         self.endpoints_data.clear();
+        self.set_external_data_ingress(false);
         self.routers_typed.clear();
         self.endpoints_typed.clear();
         self.clear_streaming_types();
@@ -589,6 +620,7 @@ impl MessageBus {
         if let Some(external_egress) = self.external_egress.take() {
             external_egress.borrow_mut().close();
         }
+
         self.has_external_streams = false;
         self.has_backing = false;
         HAS_EXTERNAL_EGRESS.with(|flag| flag.set(false));
@@ -677,10 +709,10 @@ impl MessageBus {
     /// Returns an error if the `topic` is not a valid topic string.
     pub fn subscriptions_count<T: AsRef<str>>(&self, topic: T) -> anyhow::Result<usize> {
         let topic = MStr::<Topic>::topic(topic)?;
-        Ok(self
-            .topics
-            .get(&topic)
-            .map_or_else(|| self.find_topic_matches(topic).len(), Vec::len))
+        Ok(self.topics.get(&topic).map_or_else(
+            || Self::find_topic_matches(&self.subscriptions, topic).count(),
+            Vec::len,
+        ))
     }
 
     /// Returns active subscriptions.
@@ -723,13 +755,16 @@ impl MessageBus {
 
     /// Close the message bus which will close the sender channel and join the thread.
     ///
-    /// # Errors
-    ///
-    /// This function never returns an error (TBD once backing database added).
+    /// This function does not return an error.
+    #[allow(
+        clippy::missing_errors_doc,
+        reason = "closing the in-memory message bus returns no errors"
+    )]
     pub fn close(&mut self) -> anyhow::Result<()> {
         if let Some(external_egress) = self.external_egress.take() {
             external_egress.borrow_mut().close();
         }
+
         self.has_external_streams = false;
         self.has_backing = false;
         HAS_EXTERNAL_EGRESS.with(|flag| flag.set(false));
@@ -744,46 +779,25 @@ impl MessageBus {
 
     /// Returns the handler for the `correlation_id`.
     #[must_use]
-    pub fn get_response_handler(&self, correlation_id: &UUID4) -> Option<&ShareableMessageHandler> {
+    pub fn get_response_handler(
+        &self,
+        correlation_id: &UUID4,
+    ) -> Option<&TypedHandler<DataResponseEnvelope>> {
         self.correlation_index.get(correlation_id)
     }
 
     /// Removes and returns the handler for the `correlation_id`.
-    pub(crate) fn take_response_handler(
+    pub fn take_response_handler(
         &mut self,
         correlation_id: &UUID4,
-    ) -> Option<ShareableMessageHandler> {
+    ) -> Option<TypedHandler<DataResponseEnvelope>> {
         self.correlation_index.remove(correlation_id)
     }
 
-    /// Finds the subscriptions with pattern matching the `topic`.
-    fn find_topic_matches(&self, topic: MStr<Topic>) -> Vec<Subscription> {
-        self.subscriptions
-            .iter()
-            .filter_map(|sub| {
-                if is_matching_backtracking(topic, sub.pattern) {
-                    Some(sub.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    /// Finds the subscriptions which match the `topic` and caches the
-    /// results in the `patterns` map.
+    /// Returns subscriptions matching the `topic` in delivery order, caching the result.
     #[must_use]
     pub fn matching_subscriptions<T: Into<MStr<Topic>>>(&mut self, topic: T) -> Vec<Subscription> {
-        self.inner_matching_subscriptions(topic.into())
-    }
-
-    fn inner_matching_subscriptions(&mut self, topic: MStr<Topic>) -> Vec<Subscription> {
-        self.topics.get(&topic).cloned().unwrap_or_else(|| {
-            let mut matches = self.find_topic_matches(topic);
-            matches.sort_by(Subscription::delivery_order);
-            self.topics.insert(topic, matches.clone());
-            matches
-        })
+        self.get_or_cache_topic_matches(topic.into()).to_vec()
     }
 
     /// Fills a buffer with handlers matching a topic.
@@ -792,20 +806,29 @@ impl MessageBus {
         topic: MStr<Topic>,
         buf: &mut SmallVec<[ShareableMessageHandler; 64]>,
     ) {
-        if let Some(subs) = self.topics.get(&topic) {
-            for sub in subs {
-                buf.push(sub.handler.clone());
-            }
-        } else {
-            let mut matches = self.find_topic_matches(topic);
-            matches.sort_by(Subscription::delivery_order);
-
-            for sub in &matches {
-                buf.push(sub.handler.clone());
-            }
-
-            self.topics.insert(topic, matches);
+        for sub in self.get_or_cache_topic_matches(topic) {
+            buf.push(sub.handler.clone());
         }
+    }
+
+    fn get_or_cache_topic_matches(&mut self, topic: MStr<Topic>) -> &[Subscription] {
+        let subscriptions = &self.subscriptions;
+        self.topics.entry(topic).or_insert_with(|| {
+            let mut matches: Vec<_> = Self::find_topic_matches(subscriptions, topic)
+                .cloned()
+                .collect();
+            matches.sort_by(Subscription::delivery_order);
+            matches
+        })
+    }
+
+    fn find_topic_matches(
+        subscriptions: &AHashSet<Subscription>,
+        topic: MStr<Topic>,
+    ) -> impl Iterator<Item = &Subscription> {
+        subscriptions
+            .iter()
+            .filter(move |sub| is_matching_backtracking(topic, sub.pattern))
     }
 
     /// Registers a response handler for a specific correlation ID.
@@ -816,7 +839,7 @@ impl MessageBus {
     pub fn register_response_handler(
         &mut self,
         correlation_id: &UUID4,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<()> {
         if self.correlation_index.contains_key(correlation_id) {
             anyhow::bail!("Correlation ID <{correlation_id}> already has a registered handler");
@@ -846,7 +869,6 @@ impl MessageBus {
             .retain(|s| !(s.pattern == pattern && s.handler_id == handler_id));
 
         let removed = self.subscriptions.len() < count_before;
-
         if removed {
             log::debug!("Handler for pattern '{pattern}' was removed");
         } else {
@@ -913,11 +935,13 @@ mod tests {
         let handler = get_stub_shareable_handler(Some(Ustr::from("handler-b")));
         let base = Subscription::new("pattern-b".into(), handler.clone(), Some(1));
         let different_priority = Subscription::new("pattern-b".into(), handler, Some(2));
+
         let different_pattern = Subscription::new(
             "pattern-a".into(),
             get_stub_shareable_handler(Some(Ustr::from("handler-b"))),
             Some(1),
         );
+
         let different_handler = Subscription::new(
             "pattern-b".into(),
             get_stub_shareable_handler(Some(Ustr::from("handler-a"))),
@@ -1132,7 +1156,7 @@ mod tests {
     fn test_get_response_handler_when_already_registered() {
         let msgbus = get_message_bus();
         let mut msgbus_ref = msgbus.borrow_mut();
-        let handler = get_stub_shareable_handler(None);
+        let handler = TypedHandler::from(|_: &DataResponseEnvelope| {});
 
         let request_id = UUID4::new();
         msgbus_ref
@@ -1147,22 +1171,23 @@ mod tests {
     fn test_get_response_handler_when_registered() {
         let msgbus = get_message_bus();
         let mut msgbus_ref = msgbus.borrow_mut();
-        let handler = get_stub_shareable_handler(None);
+        let handler = TypedHandler::from(|_: &DataResponseEnvelope| {});
 
+        let expected_id = handler.id();
         let request_id = UUID4::new();
         msgbus_ref
             .register_response_handler(&request_id, handler)
             .unwrap();
 
         let handler = msgbus_ref.get_response_handler(&request_id).unwrap();
-        assert_eq!(handler.id(), handler.id());
+        assert_eq!(handler.id(), expected_id);
     }
 
     #[rstest]
     fn test_take_response_handler_removes_registration_and_allows_reregistration() {
         let mut msgbus = MessageBus::default();
         let request_id = UUID4::new();
-        let handler = get_stub_shareable_handler(None);
+        let handler = TypedHandler::from(|_: &DataResponseEnvelope| {});
         let handler_id = handler.id();
         msgbus
             .register_response_handler(&request_id, handler)
@@ -1480,7 +1505,7 @@ mod tests {
         assert_eq!(msgbus.borrow().subscriptions().len(), 3);
 
         let topic = "data.quotes.BINANCE.ETHUSDT";
-        assert_eq!(msgbus.borrow().find_topic_matches(topic.into()).len(), 2);
+        assert_eq!(msgbus.borrow().subscriptions_count(topic).unwrap(), 2);
 
         let matches = msgbus.borrow_mut().matching_subscriptions(topic);
         assert_eq!(matches.len(), 2);
@@ -1575,6 +1600,7 @@ mod tests {
 
         fn unsubscribe(&mut self, pattern: &str, handler_id: &str) -> bool {
             let subscription = (pattern.to_string(), handler_id.to_string());
+
             if let Some(idx) = self.subscriptions.iter().position(|s| s == &subscription) {
                 self.subscriptions.remove(idx);
                 true
@@ -1590,7 +1616,6 @@ mod tests {
 
         fn matching_subscriptions(&self, topic: &str) -> Vec<(String, String)> {
             let topic = topic.into();
-
             self.subscriptions
                 .iter()
                 .filter(|(pat, _)| is_matching_backtracking(topic, pat.into()))
@@ -1628,7 +1653,6 @@ mod tests {
         let num_operations = 50_000;
         for op_num in 0..num_operations {
             let operation = rng.random_range(0..4);
-
             match operation {
                 // Subscribe
                 0 => {

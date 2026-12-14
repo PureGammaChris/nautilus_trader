@@ -25,7 +25,7 @@ use std::fmt::Display;
 use crate::{defi::PoolIdentifier, identifiers::InstrumentId};
 
 /// The kind of pool event being processed when an error was produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolEventKind {
     Initialize,
     Swap,
@@ -45,12 +45,13 @@ impl Display for PoolEventKind {
             Self::Collect => "Collect",
             Self::Flash => "Flash",
         };
+
         f.write_str(name)
     }
 }
 
 /// Identifies the source event for a [`PoolProfilerError`].
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PoolEventLocation {
     pub instrument_id: InstrumentId,
     pub pool_identifier: PoolIdentifier,
@@ -77,7 +78,7 @@ impl Display for PoolEventLocation {
 
 /// Low-level liquidity arithmetic error surfaced by
 /// [`try_liquidity_math_add`](crate::defi::tick_map::liquidity_math::try_liquidity_math_add).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LiquidityMathError {
     #[error("Liquidity addition overflow: current={current}, delta={delta}")]
     Overflow { current: u128, delta: u128 },
@@ -117,6 +118,19 @@ pub enum PoolProfilerError {
         calculated_tick: i32,
     },
 
+    #[error(
+        "Swap replay mismatch at {location}: simulated_tick={simulated_tick}, event_tick={event_tick}, simulated_liquidity={simulated_liquidity}, event_liquidity={event_liquidity}, simulated_crossed_tick_count={simulated_crossed_tick_count}, anchoring_crossed_tick={anchoring_crossed_tick:?}"
+    )]
+    SwapReplayMismatch {
+        location: PoolEventLocation,
+        simulated_tick: i32,
+        event_tick: i32,
+        simulated_liquidity: u128,
+        event_liquidity: u128,
+        simulated_crossed_tick_count: usize,
+        anchoring_crossed_tick: Option<i32>,
+    },
+
     #[error("Liquidity overflow at {location}: current={current}, delta={delta}")]
     LiquidityOverflow {
         location: PoolEventLocation,
@@ -146,7 +160,8 @@ impl PoolProfilerError {
     pub fn location(&self) -> Option<&PoolEventLocation> {
         match self {
             Self::LiquidityOverflow { location, .. }
-            | Self::LiquidityUnderflow { location, .. } => Some(location),
+            | Self::LiquidityUnderflow { location, .. }
+            | Self::SwapReplayMismatch { location, .. } => Some(location),
             _ => None,
         }
     }
@@ -250,6 +265,7 @@ mod tests {
             current: 1,
             delta: 2,
         };
+
         assert!(overflow.location().is_some());
 
         let underflow = PoolProfilerError::LiquidityUnderflow {
@@ -257,6 +273,7 @@ mod tests {
             current: 3,
             delta: 4,
         };
+
         assert!(underflow.location().is_some());
 
         let not_init = PoolProfilerError::NotInitialized {
@@ -268,6 +285,7 @@ mod tests {
             )),
             event_kind: PoolEventKind::Swap,
         };
+
         assert!(not_init.location().is_none());
     }
 
@@ -301,6 +319,7 @@ mod tests {
             current: 10,
             delta: 99,
         };
+
         let s = underflow.to_string();
         assert!(s.contains("0xBBf3209130dF7d19356d72Eb8a193e2D9Ec5c234"));
         assert!(s.contains("block=12345"));
@@ -315,6 +334,7 @@ mod tests {
             current: 100,
             delta: 200,
         };
+
         let s = overflow.to_string();
         assert!(s.contains("current=100"));
         assert!(s.contains("delta=200"));
@@ -328,6 +348,7 @@ mod tests {
             )),
             event_kind: PoolEventKind::Mint,
         };
+
         let s = not_init.to_string();
         assert!(s.contains("Arbitrum:UniswapV3"));
         assert!(s.contains("Mint"));
@@ -343,6 +364,7 @@ mod tests {
             initial_tick: -100,
             calculated_tick: 200,
         };
+
         let s = mismatch.to_string();
         assert!(s.contains("initial_tick=-100"));
         assert!(s.contains("computed_from_sqrt_price=200"));

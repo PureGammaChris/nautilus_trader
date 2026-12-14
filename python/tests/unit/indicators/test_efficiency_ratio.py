@@ -55,21 +55,21 @@ def test_er(er: EfficiencyRatio) -> None:
     assert er.name == "EfficiencyRatio"
 
 
-@pytest.mark.parametrize("period", [0, 1])
+@pytest.mark.parametrize("period", [0])
 def test_invalid_period_raises_value_error(period: int) -> None:
     """
     Test invalid period raises value error.
     """
-    with pytest.raises(ValueError, match="`period` must be at least 2"):
+    with pytest.raises(ValueError, match="`period` must be positive"):
         EfficiencyRatio(period)
 
 
-@pytest.mark.parametrize("period", [0, 1])
+@pytest.mark.parametrize("period", [0])
 def test_adaptive_moving_average_rejects_invalid_er_period(period: int) -> None:
     """
     Test adaptive moving average rejects invalid er period.
     """
-    with pytest.raises(ValueError, match="`period` must be at least 2"):
+    with pytest.raises(ValueError, match="`period` must be positive"):
         AdaptiveMovingAverage(period, 2, 30)
 
 
@@ -145,6 +145,7 @@ def test_handle_bar_rejects_price_above_float_precision(er: EfficiencyRatio) -> 
     """
     source = TestDataProviderPyo3.bar_5decimal()
     price = Price.from_raw(1_000_000_000_000_000_000, 18)
+
     bar = Bar(
         bar_type=source.bar_type,
         open=price,
@@ -291,7 +292,6 @@ def test_value_uses_period_deltas(prices: list[float], expected: float) -> None:
     Test value uses period deltas.
     """
     er = EfficiencyRatio(5)
-
     for price in prices:
         er.update_raw(price)
 

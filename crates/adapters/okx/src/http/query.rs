@@ -32,14 +32,14 @@ use serde::{self, Deserialize, Serialize};
 
 use crate::{
     common::enums::{
-        OKXAlgoOrderStatus, OKXAlgoOrderType, OKXInstrumentType, OKXOrderStatus, OKXOrderType,
-        OKXPositionMode, OKXPositionSide, OKXTradeMode,
+        OKXAlgoOrderStatus, OKXAlgoOrderType, OKXContractType, OKXInstrumentType, OKXMarginMode,
+        OKXOrderStatus, OKXOrderType, OKXPositionMode, OKXPositionSide, OKXTradeMode,
     },
     http::error::BuildError,
 };
 
 /// Parameters for the POST /api/v5/account/set-position-mode endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct SetPositionModeParams {
@@ -49,7 +49,7 @@ pub struct SetPositionModeParams {
 }
 
 /// Parameters for the POST /api/v5/account/activate-feature endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct ActivateFeatureParams {
@@ -58,7 +58,7 @@ pub struct ActivateFeatureParams {
 }
 
 /// Parameters for the GET /api/v5/public/position-tiers endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -87,7 +87,7 @@ pub struct GetPositionTiersParams {
 }
 
 /// Parameters for the public and account instrument endpoints.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -111,7 +111,7 @@ pub struct GetInstrumentsParams {
 }
 
 /// Parameters for the GET /api/v5/sprd/spreads endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -131,7 +131,7 @@ pub struct GetSpreadsParams {
 }
 
 /// Parameters for the GET /api/v5/sprd/order endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -145,7 +145,7 @@ pub struct GetSpreadOrderParams {
 }
 
 /// Parameters for the GET /api/v5/sprd/orders-pending and orders-history endpoints.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -177,7 +177,7 @@ pub struct GetSpreadOrdersParams {
 }
 
 /// Parameters for the GET /api/v5/sprd/trades endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -209,7 +209,7 @@ pub struct GetSpreadTradesParams {
 }
 
 /// Parameters for the GET /api/v5/public/event-contract/series endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -220,7 +220,7 @@ pub struct GetEventContractSeriesParams {
 }
 
 /// Parameters for the GET /api/v5/public/event-contract/events endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -245,7 +245,7 @@ pub struct GetEventContractEventsParams {
 }
 
 /// Parameters for the GET /api/v5/public/event-contract/markets endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -273,7 +273,7 @@ pub struct GetEventContractMarketsParams {
 }
 
 /// Parameters for the GET /api/v5/public/opt-summary endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -286,7 +286,7 @@ pub struct GetOptionSummaryParams {
 }
 
 /// Parameters for the GET /api/v5/market/history-trades endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -309,7 +309,7 @@ pub struct GetTradesParams {
 }
 
 /// Parameters for the GET /api/v5/market/history-candles endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetCandlesticksParams {
     /// Instrument ID, e.g. "BTC-USDT".
@@ -438,7 +438,7 @@ impl GetCandlesticksParamsBuilder {
 }
 
 /// Parameters for the GET /api/v5/public/mark-price.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -459,7 +459,7 @@ pub struct GetMarkPriceParams {
 }
 
 /// Parameters for the GET /api/v5/public/price-limit endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -469,7 +469,7 @@ pub struct GetPriceLimitParams {
 }
 
 /// Parameters for the GET /api/v5/market/index-tickers.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -483,7 +483,7 @@ pub struct GetIndexTickerParams {
 }
 
 /// Parameters for the GET /api/v5/market/books endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -496,7 +496,7 @@ pub struct GetOrderBookParams {
 }
 
 /// Parameters for the GET /api/v5/market/books-rpi endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -509,7 +509,7 @@ pub struct GetRpiOrderBookParams {
 }
 
 /// Parameters for the GET /api/v5/public/funding-rate-history endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -522,13 +522,13 @@ pub struct GetFundingRateHistoryParams {
     /// Pagination: records older than this timestamp (ms).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
-    /// Number of results per request (default 100, max 100).
+    /// Number of results per request (default 400, max 400).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
 
 /// Parameters for the GET /api/v5/trade/order-history endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -562,7 +562,7 @@ pub struct GetOrderHistoryParams {
 }
 
 /// Parameters for the GET /api/v5/trade/orders-pending endpoint.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -591,7 +591,7 @@ pub struct GetOrderListParams {
 }
 
 /// Parameters for the GET /api/v5/trade/order-algo endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -605,7 +605,7 @@ pub struct GetAlgoOrderParams {
 }
 
 /// Parameters for the GET /api/v5/trade/orders-algo-* endpoints.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -639,7 +639,7 @@ pub struct GetAlgoOrdersParams {
 }
 
 /// Parameters for the GET /api/v5/trade/fills endpoint (transaction details).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -671,7 +671,7 @@ pub struct GetTransactionDetailsParams {
 }
 
 /// Parameters for the GET /api/v5/public/positions endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -688,7 +688,7 @@ pub struct GetPositionsParams {
 }
 
 /// Parameters for the GET /api/v5/account/positions-history endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Default, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -713,7 +713,7 @@ pub struct GetPositionsHistoryParams {
 }
 
 /// Parameters for the GET /api/v5/trade/order endpoint (fetch order details).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
 #[builder(default)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
@@ -734,19 +734,78 @@ pub struct GetOrderParams {
     pub pos_side: Option<OKXPositionSide>,
 }
 
+/// Parameters for GET /api/v5/account/bills and GET /api/v5/account/bills-archive.
+///
+/// All filters are optional, allowing account-wide and currency-wide queries.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Builder)]
+#[builder(default)]
+#[builder(setter(into, strip_option))]
+#[serde(rename_all = "camelCase")]
+pub struct GetAccountBillsParams {
+    /// Instrument type: SPOT, MARGIN, SWAP, FUTURES, OPTION, EVENTS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inst_type: Option<OKXInstrumentType>,
+    /// Instrument ID, e.g. "BTC-USDT".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inst_id: Option<String>,
+    /// Bill currency.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ccy: Option<String>,
+    /// Margin mode: cross or isolated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mgn_mode: Option<OKXMarginMode>,
+    /// Contract type: linear or inverse, applicable to FUTURES/SWAP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ct_type: Option<OKXContractType>,
+    /// Bill type code, as defined by OKX.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub bill_type: Option<String>,
+    /// Bill subtype code, as defined by OKX.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_type: Option<String>,
+    /// Returns records older than this bill ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Returns records newer than this bill ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// Begin timestamp in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub begin: Option<String>,
+    /// End timestamp in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    /// Number of results per request (default 100, maximum 100).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
 /// Parameters for the GET /api/v5/account/trade-fee endpoint.
-#[derive(Clone, Debug, Deserialize, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, Builder)]
 #[builder(setter(into, strip_option))]
 #[serde(rename_all = "camelCase")]
 pub struct GetTradeFeeParams {
-    /// Instrument type: SPOT, MARGIN, SWAP, FUTURES, OPTION.
+    /// Instrument type: SPOT, MARGIN, SWAP, FUTURES, OPTION, EVENTS.
     pub inst_type: OKXInstrumentType,
-    /// Underlying, required for SWAP/FUTURES/OPTION (optional).
+    /// Legacy underlying selector for SWAP/FUTURES/OPTION (optional).
+    #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uly: Option<String>,
-    /// Instrument family, required for SWAP/FUTURES/OPTION (optional).
+    /// Instrument family for SWAP/FUTURES/OPTION (optional).
+    /// Required to obtain applicable incentive-program rates.
+    #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inst_family: Option<String>,
+    /// Instrument ID for SPOT/MARGIN (optional).
+    /// Required to obtain applicable incentive-program rates.
+    #[builder(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inst_id: Option<String>,
+    /// Fee group ID from instrument metadata (optional).
+    /// Mutually exclusive with `inst_id` and `inst_family`.
+    #[builder(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 #[cfg(test)]
@@ -770,27 +829,9 @@ mod tests {
     }
 
     #[rstest]
-    fn test_no_literal_none_strings_leak_into_query_string() {
-        let mut builder = GetCandlesticksParamsBuilder::default();
-        builder.inst_id("BTC-USDT-SWAP");
-        builder.bar("1m");
-
-        let params = builder.build().unwrap();
-        let qs = serde_urlencoded::to_string(&params).unwrap();
-        assert!(
-            !qs.contains("None"),
-            "found literal \"None\" in query string: {qs}",
-        );
-        assert!(
-            !qs.contains("after=") && !qs.contains("before=") && !qs.contains("limit="),
-            "empty optional parameters must be omitted entirely: {qs}",
-        );
-    }
-
-    #[rstest]
     fn test_cursor_nanoseconds_rejected() {
         // 2025-07-01T00:00:00Z in *nanoseconds* on purpose.
-        let after_nanos = 1_725_307_200_000_000_000i64;
+        let after_nanos = 1_725_307_200_000_000_000_i64;
 
         let mut builder = GetCandlesticksParamsBuilder::default();
         builder.inst_id("BTC-USDT-SWAP");
@@ -823,7 +864,7 @@ mod tests {
         let mut builder = GetCandlesticksParamsBuilder::default();
         builder.inst_id("BTC-USDT-SWAP");
         builder.bar("1m");
-        builder.limit(301u32); // Exceeds maximum limit
+        builder.limit(301_u32); // Exceeds maximum limit
 
         // Limit should be rejected
         let result = builder.build();

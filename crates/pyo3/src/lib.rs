@@ -32,14 +32,14 @@
 //! [maturin](https://github.com/PyO3/maturin) and therefore provides a broad set of feature flags
 //! to toggle bindings and optional dependencies:
 //!
+//! - `adapters` (default): Enables all adapter Python bindings except blockchain.
 //! - `arrow`: Enables Apache Arrow support in dependent crates.
-//! - `betfair`: Enables the Betfair adapter and its Python bindings.
 //! - `defi`: Enables DeFi (Decentralized Finance) support, including blockchain adapters.
 //! - `extension-module`: Builds as a Python extension module and is automatically enabled by
 //!   `maturin`.
 //! - `high-precision`: Uses 128-bit value types throughout the workspace.
-//! - `hypersync`: Enables [`hypersync-client`](https://crates.io/crates/hypersync-client)
-//!   support for the blockchain adapter.
+//! - `hypersync`: Enables HyperSync support for the blockchain adapter.
+//! - `interactive-brokers-gateway`: Enables the Interactive Brokers gateway bindings for the stub generator.
 //! - `mimalloc`: Sets [mimalloc](https://crates.io/crates/mimalloc) as Rust's global allocator.
 //! - `postgres`: Enables PostgreSQL (sqlx) back-ends in dependent crates.
 //! - `redis`: Enables Redis based infrastructure in dependent crates.
@@ -54,12 +54,12 @@
 #![deny(clippy::missing_panics_doc)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 #[cfg(feature = "mimalloc")]
 use mimalloc::MiMalloc;
 use nautilus_common::live::runtime::shutdown_runtime;
-use nautilus_system::{config::StreamingConfig, python::controller::PyController};
+use nautilus_system::python::controller::PyController;
 use pyo3::{prelude::*, pyfunction};
 
 #[cfg(feature = "mimalloc")]
@@ -71,6 +71,21 @@ const RUNTIME_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 #[pyfunction]
 fn _shutdown_nautilus_runtime() {
     shutdown_runtime(Duration::from_secs(RUNTIME_SHUTDOWN_TIMEOUT_SECS));
+}
+
+/// Registers the NautilusTrader bindings for an embedded Python interpreter.
+///
+/// The embedding binary calls this function before Python initializes, then imports `_libnautilus`
+/// after initialization, before importing `nautilus_trader` or any strategy module.
+/// This exposes `nautilus_trader._libnautilus`. The matching Python
+/// package must be on the import path. The bindings share the embedding binary's
+/// NautilusTrader types and runtime.
+///
+/// # Panics
+///
+/// Panics if Python has already been initialized.
+pub fn register_embedded_module() {
+    pyo3::append_to_inittab!(_libnautilus);
 }
 
 /// Adds each wrapped module to `sys.modules` so Python can import it as a submodule.
@@ -103,11 +118,6 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     let n = "common";
     let submodule = pyo3::wrap_pymodule!(nautilus_common::python::common);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
-
-    let n = "cryptography";
-    let submodule = pyo3::wrap_pymodule!(nautilus_cryptography::python::cryptography);
     m.add_wrapped(submodule)?;
     sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
 
@@ -149,9 +159,6 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let n = "persistence";
     let submodule = pyo3::wrap_pymodule!(nautilus_persistence::python::persistence);
     m.add_wrapped(submodule)?;
-    m.getattr(n)?
-        .cast::<PyModule>()?
-        .add_class::<StreamingConfig>()?;
     sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
 
     let n = "portfolio";
@@ -194,12 +201,23 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Adapters
     ////////////////////////////////////////////////////////////////////////////////
 
-    let n = "architect_ax";
-    let submodule = pyo3::wrap_pymodule!(nautilus_architect_ax::python::architect_ax);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "aperiodic";
+        let submodule = pyo3::wrap_pymodule!(nautilus_aperiodic::python::aperiodic);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    #[cfg(feature = "betfair")]
+    #[cfg(feature = "adapters")]
+    {
+        let n = "architect_ax";
+        let submodule = pyo3::wrap_pymodule!(nautilus_architect_ax::python::architect_ax);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
+
+    #[cfg(feature = "adapters")]
     {
         let n = "betfair";
         let submodule = pyo3::wrap_pymodule!(nautilus_betfair::python::betfair);
@@ -207,85 +225,150 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
     }
 
-    let n = "binance";
-    let submodule = pyo3::wrap_pymodule!(nautilus_binance::python::binance);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "binance";
+        let submodule = pyo3::wrap_pymodule!(nautilus_binance::python::binance);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "bitmex";
-    let submodule = pyo3::wrap_pymodule!(nautilus_bitmex::python::bitmex);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "bybit";
+        let submodule = pyo3::wrap_pymodule!(nautilus_bybit::python::bybit);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "bybit";
-    let submodule = pyo3::wrap_pymodule!(nautilus_bybit::python::bybit);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "coinapi";
+        let submodule = pyo3::wrap_pymodule!(nautilus_coinapi::python::coinapi);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "coinbase";
-    let submodule = pyo3::wrap_pymodule!(nautilus_coinbase::python::coinbase);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "coinbase";
+        let submodule = pyo3::wrap_pymodule!(nautilus_coinbase::python::coinbase);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "databento";
-    let submodule = pyo3::wrap_pymodule!(nautilus_databento::python::databento);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "databento";
+        let submodule = pyo3::wrap_pymodule!(nautilus_databento::python::databento);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "deribit";
-    let submodule = pyo3::wrap_pymodule!(nautilus_deribit::python::deribit);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "deribit";
+        let submodule = pyo3::wrap_pymodule!(nautilus_deribit::python::deribit);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "derive";
-    let submodule = pyo3::wrap_pymodule!(nautilus_derive::python::derive);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "derive";
+        let submodule = pyo3::wrap_pymodule!(nautilus_derive::python::derive);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "dydx";
-    let submodule = pyo3::wrap_pymodule!(nautilus_dydx::python::dydx);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "dydx";
+        let submodule = pyo3::wrap_pymodule!(nautilus_dydx::python::dydx);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "hyperliquid";
-    let submodule = pyo3::wrap_pymodule!(nautilus_hyperliquid::python::hyperliquid);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "finfeed";
+        let submodule = pyo3::wrap_pymodule!(nautilus_finfeed::python::finfeed);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "kraken";
-    let submodule = pyo3::wrap_pymodule!(nautilus_kraken::python::kraken);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "hyperliquid";
+        let submodule = pyo3::wrap_pymodule!(nautilus_hyperliquid::python::hyperliquid);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "lighter";
-    let submodule = pyo3::wrap_pymodule!(nautilus_lighter::python::lighter);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "kalshi";
+        let submodule = pyo3::wrap_pymodule!(nautilus_kalshi::python::kalshi);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "interactive_brokers";
-    let submodule = pyo3::wrap_pymodule!(nautilus_interactive_brokers::python::interactive_brokers);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "kraken";
+        let submodule = pyo3::wrap_pymodule!(nautilus_kraken::python::kraken);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "okx";
-    let submodule = pyo3::wrap_pymodule!(nautilus_okx::python::okx);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "lighter";
+        let submodule = pyo3::wrap_pymodule!(nautilus_lighter::python::lighter);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "polymarket";
-    let submodule = pyo3::wrap_pymodule!(nautilus_polymarket::python::polymarket);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "interactive_brokers";
+        let submodule =
+            pyo3::wrap_pymodule!(nautilus_interactive_brokers::python::interactive_brokers);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "sandbox";
-    let submodule = pyo3::wrap_pymodule!(nautilus_sandbox::python::sandbox);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "okx";
+        let submodule = pyo3::wrap_pymodule!(nautilus_okx::python::okx);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
-    let n = "tardis";
-    let submodule = pyo3::wrap_pymodule!(nautilus_tardis::python::tardis);
-    m.add_wrapped(submodule)?;
-    sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    #[cfg(feature = "adapters")]
+    {
+        let n = "polymarket";
+        let submodule = pyo3::wrap_pymodule!(nautilus_polymarket::python::polymarket);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
+
+    #[cfg(feature = "adapters")]
+    {
+        let n = "sandbox";
+        let submodule = pyo3::wrap_pymodule!(nautilus_sandbox::python::sandbox);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
+
+    #[cfg(feature = "adapters")]
+    {
+        let n = "tardis";
+        let submodule = pyo3::wrap_pymodule!(nautilus_tardis::python::tardis);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
 
     #[cfg(feature = "defi")]
     {
@@ -304,32 +387,4 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     atexit.call_method1("register", (shutdown_callable,))?;
 
     Ok(())
-}
-
-/// Generate Python type stub info for PyO3 bindings.
-///
-/// Assumes the pyproject.toml is located in the python/ directory relative to the workspace root.
-///
-/// # Panics
-///
-/// Panics if the path locating the pyproject.toml is incorrect.
-///
-/// # Errors
-///
-/// Returns an error if stub information generation fails.
-///
-/// # Reference
-///
-/// - <https://pyo3.rs/latest/python-typing-hints>
-/// - <https://crates.io/crates/pyo3-stub-gen>
-/// - <https://github.com/Jij-Inc/pyo3-stub-gen>
-pub fn stub_info() -> pyo3_stub_gen::Result<pyo3_stub_gen::StubInfo> {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let pyproject_path = workspace_root.join("python").join("pyproject.toml");
-
-    pyo3_stub_gen::StubInfo::from_pyproject_toml(&pyproject_path)
 }

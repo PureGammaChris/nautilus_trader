@@ -24,7 +24,7 @@ use nautilus_model::{
     accounts::{
         Account, AccountAny, BaseAccount, BettingAccount, CashAccount, MarginAccount, WalletAccount,
     },
-    enums::{AccountType, OrderSide, OrderType, PriceType},
+    enums::{AccountType, OptionPremiumStyle, OrderSide, OrderType, PriceType},
     events::{AccountState, OrderFilled},
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
@@ -62,18 +62,20 @@ impl AccountsManager {
     /// Updates the given account state based on a filled order.
     ///
     /// Mutations are applied to `account` in place so the caller can persist
-    /// the recalculated balances and commissions back to the cache.
+    /// the recalculated balances and commissions back to the cache. The account is
+    /// returned with its pre-fill balances when the update fails, alongside an error if
+    /// a cash, betting, or wallet account rejected the new balances, such as a balance
+    /// that would become negative without borrowing.
     ///
     /// # Panics
     ///
     /// Panics if the position list for the filled instrument is empty.
-    #[must_use]
     pub fn update_balances(
         &self,
         mut account: AccountAny,
         instrument: &InstrumentAny,
         fill: &OrderFilled,
-    ) -> (AccountAny, AccountState) {
+    ) -> (AccountAny, anyhow::Result<AccountState>) {
         // Snapshot only what the balance update can mutate: cloning the account would
         // deep-copy its event log, which grows by one entry per fill.
         let base = base_account(&account);
@@ -109,8 +111,7 @@ impl AccountsManager {
                     "Cannot update balances for fill {}: failed to calculate PnL: {e}",
                     fill.trade_id
                 );
-                let state = self.generate_account_state(&account, fill.ts_event);
-                return (account, state);
+                return (account, Err(e));
             }
         };
 
@@ -130,17 +131,34 @@ impl AccountsManager {
             }
         };
 
-        if !updated {
+        let updated = if let AccountAny::Margin(margin) = &mut account
+            && instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
+        {
+            updated.and_then(|posted| {
+                anyhow::ensure!(
+                    posted,
+                    "Cannot post fees for futures-style option fill {}",
+                    fill.trade_id
+                );
+                margin.record_option_variation_fill(instrument, fill)?;
+                Ok(true)
+            })
+        } else {
+            updated
+        };
+
+        if !matches!(updated, Ok(true)) {
             let base = base_account_mut(&mut account);
             base.balances = original_balances;
             base.commissions = original_commissions;
 
-            let state = self.generate_account_state(&account, fill.ts_event);
-            return (account, state);
+            if let Err(e) = updated {
+                return (account, Err(e));
+            }
         }
 
         let state = self.generate_account_state(&account, fill.ts_event);
-        (account, state)
+        (account, Ok(state))
     }
 
     /// Updates account balances based on open orders.
@@ -238,11 +256,7 @@ impl AccountsManager {
                     "Position not for instrument {}",
                     instrument.id()
                 );
-                (
-                    p.signed_decimal_qty(),
-                    Decimal::try_from(p.avg_px_open).unwrap_or(Decimal::ZERO),
-                    p.ts_opened.as_u64(),
-                )
+                (p.signed_decimal_qty(), p.avg_px_open, p.ts_opened.as_u64())
             })
             .collect();
 
@@ -254,19 +268,22 @@ impl AccountsManager {
 
         let mut total_margin_maint = Decimal::ZERO;
 
-        let net_qty =
-            match Quantity::from_decimal_dp(net_signed_qty.abs(), instrument.size_precision()) {
-                Ok(q) if q.is_zero() => None,
-                Ok(q) => Some(q),
-                Err(e) => {
-                    log::error!(
-                        "Cannot calculate maintenance (position) margin: net quantity \
+        let net_qty_precision = instrument.size_precision().max(
+            u8::try_from(net_signed_qty.normalize().scale()).expect("Decimal scale is at most 28"),
+        );
+
+        let net_qty = match Quantity::from_decimal_dp(net_signed_qty.abs(), net_qty_precision) {
+            Ok(q) if q.is_zero() => None,
+            Ok(q) => Some(q),
+            Err(e) => {
+                log::error!(
+                    "Cannot calculate maintenance (position) margin: net quantity \
                      conversion failed for {}: {e}",
-                        instrument.id()
-                    );
-                    return None;
-                }
-            };
+                    instrument.id()
+                );
+                return None;
+            }
+        };
 
         if let Some(quantity) = net_qty {
             let price = Price::from_decimal_dp(net_avg_px, instrument.price_precision()).ok()?;
@@ -385,11 +402,6 @@ impl AccountsManager {
         orders_open: &[&OrderAny],
         ts_event: UnixNanos,
     ) -> Option<AccountState> {
-        if orders_open.is_empty() {
-            account.clear_balance_locked(instrument.id());
-            return Some(self.generate_unleveraged_account_state(account, ts_event));
-        }
-
         let mut total_locked: AHashMap<Currency, Money> = AHashMap::new();
 
         for order in orders_open {
@@ -401,69 +413,36 @@ impl AccountsManager {
             );
             assert!(order.is_open(), "Order is not open");
 
-            if order.price().is_none() && order.trigger_price().is_none() {
+            let Some(price) = order.price().or_else(|| order.trigger_price()) else {
+                continue;
+            };
+
+            let cash_disposal = order.is_sell() && price.is_negative();
+            if order.is_reduce_only() && !cash_disposal {
                 continue;
             }
 
-            if order.is_reduce_only() {
-                continue; // Does not contribute to locked balance
-            }
-
-            let price = if order.price().is_some() {
-                order.price()
-            } else {
-                order.trigger_price()
-            };
-
-            let mut locked = match account.calculate_balance_locked(
-                instrument,
-                order.order_side(),
-                order.leaves_qty(),
-                price?,
-                None,
-            ) {
-                Ok(locked) => locked,
+            let amounts = match Self::cash_order_locks(account, instrument, order, price) {
+                Ok(amounts) => amounts,
                 Err(e) => {
                     log::error!("Cannot calculate balance locked: {e}");
                     return None;
                 }
             };
 
-            if let Some(base_curr) = account.base_currency() {
-                if let Some(xrate) = self.calculate_xrate_to_base(
-                    account.base_currency(),
-                    instrument,
-                    locked.currency,
-                    order.order_side(),
-                ) {
-                    locked = match Money::from_decimal(locked.as_decimal() * xrate, base_curr) {
-                        Ok(money) => money,
-                        Err(e) => {
-                            log::error!("Cannot calculate balance locked: {e}");
-                            return None;
-                        }
-                    };
-                } else {
-                    log::error!(
-                        "Cannot calculate balance locked: insufficient data for {}/{}",
-                        locked.currency,
-                        base_curr
-                    );
-                    return None;
-                }
-            }
-
-            if let Some(total) = total_locked.get_mut(&locked.currency) {
-                let Some(sum) = total.checked_add(locked) else {
+            for locked in amounts.into_iter().flatten() {
+                let locked =
+                    self.convert_balance_locked(account, instrument, order.order_side(), locked)?;
+                let total = total_locked
+                    .entry(locked.currency)
+                    .or_insert_with(|| Money::zero(locked.currency));
+                *total = total.checked_add(locked).or_else(|| {
                     log::error!(
                         "Cannot calculate balance locked: {} total exceeds Money bounds",
                         locked.currency
                     );
-                    return None;
-                };
-                *total = sum;
-            } else {
-                total_locked.insert(locked.currency, locked);
+                    None
+                })?;
             }
         }
 
@@ -522,6 +501,7 @@ impl AccountsManager {
 
             if order.is_pending_update() {
                 let source_currency = match order.order_side() {
+                    OrderSide::Buy if !instrument.is_inverse() => instrument.cost_currency(),
                     OrderSide::Buy => instrument.quote_currency(),
                     OrderSide::Sell => instrument
                         .base_currency()
@@ -687,74 +667,72 @@ impl AccountsManager {
                 instrument.id()
             );
 
-            if !order.is_open() || (order.price().is_none() && order.trigger_price().is_none()) {
+            if !order.is_open() {
                 continue;
             }
+
+            let Some(price) = order.price().or_else(|| order.trigger_price()) else {
+                continue;
+            };
 
             if order.is_reduce_only() {
                 continue; // Does not contribute to margin
             }
 
-            let price = if order.price().is_some() {
-                order.price()
-            } else {
-                order.trigger_price()
-            };
-
             let margin_init = match instrument {
                 InstrumentAny::Betting(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::BinaryOption(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::Cfd(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::Commodity(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::CryptoFuture(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::CryptoFuturesSpread(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::CryptoOption(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::CryptoOptionSpread(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::CryptoPerpetual(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::CurrencyPair(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::Equity(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::FuturesContract(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::FuturesSpread(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::IndexInstrument(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::OptionContract(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::OptionSpread(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::PerpetualContract(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::TokenizedAsset(i) => account
-                    .calculate_initial_margin(i, order.quantity(), price?, None)
+                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
             };
 
@@ -763,6 +741,7 @@ impl AccountsManager {
 
             if let Some(base_currency) = account.base_currency {
                 currency = base_currency;
+
                 if let Some(xrate) = self.calculate_xrate_to_base(
                     account.base_currency,
                     instrument,
@@ -845,25 +824,19 @@ impl AccountsManager {
             );
             assert!(order.is_open(), "Order is not open");
 
-            if order.price().is_none() && order.trigger_price().is_none() {
+            let Some(price) = order.price().or_else(|| order.trigger_price()) else {
                 continue;
-            }
+            };
 
             if order.is_reduce_only() {
                 continue;
             }
 
-            let price = if order.price().is_some() {
-                order.price()
-            } else {
-                order.trigger_price()
-            };
-
             let mut locked = match account.calculate_balance_locked(
                 instrument,
                 order.order_side(),
-                order.quantity(),
-                price?,
+                order.leaves_qty(),
+                price,
                 None,
             ) {
                 Ok(locked) => locked,
@@ -943,12 +916,12 @@ impl AccountsManager {
         account: &mut AccountAny,
         fill: &OrderFilled,
         mut pnl: Money,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         let base_currency = if let Some(currency) = account.base_currency() {
             currency
         } else {
             log::error!("Account has no base currency set");
-            return false;
+            return Ok(false);
         };
 
         let mut balances = Vec::new();
@@ -971,13 +944,14 @@ impl AccountsManager {
             if let Some(xrate) = xrate {
                 let Some(converted) = comm.as_decimal().checked_mul(xrate) else {
                     log::error!("Cannot calculate account state: commission conversion overflow");
-                    return false;
+                    return Ok(false);
                 };
-                *comm = match Money::from_decimal(converted, base_currency) {
+
+                *comm = match Money::from_decimal_native(converted, base_currency) {
                     Ok(money) => money,
                     Err(e) => {
                         log::error!("Cannot calculate account state: {e}");
-                        return false;
+                        return Ok(false);
                     }
                 };
             } else {
@@ -986,7 +960,7 @@ impl AccountsManager {
                     comm.currency,
                     base_currency
                 );
-                return false;
+                return Ok(false);
             }
         }
 
@@ -1005,13 +979,14 @@ impl AccountsManager {
             if let Some(xrate) = xrate {
                 let Some(converted) = pnl.as_decimal().checked_mul(xrate) else {
                     log::error!("Cannot calculate account state: PnL conversion overflow");
-                    return false;
+                    return Ok(false);
                 };
-                pnl = match Money::from_decimal(converted, base_currency) {
+
+                pnl = match Money::from_decimal_native(converted, base_currency) {
                     Ok(money) => money,
                     Err(e) => {
                         log::error!("Cannot calculate account state: {e}");
-                        return false;
+                        return Ok(false);
                     }
                 };
             } else {
@@ -1020,20 +995,23 @@ impl AccountsManager {
                     pnl.currency,
                     base_currency
                 );
-                return false;
+                return Ok(false);
             }
         }
 
         if let Some(comm) = commission {
             let Some(net_pnl) = pnl.checked_sub(comm) else {
                 log::error!("Cannot calculate account state: net PnL exceeds Money bounds");
-                return false;
+                return Ok(false);
             };
             pnl = net_pnl;
         }
 
         if pnl.is_zero() {
-            return true;
+            commission
+                .map(|fee| base_account_mut(account).try_update_commissions(fee))
+                .transpose()?;
+            return Ok(true);
         }
 
         let existing_balances = account.balances();
@@ -1044,25 +1022,22 @@ impl AccountsManager {
                 "Cannot complete transaction: no balance for {}",
                 pnl.currency
             );
-            return false;
+            return Ok(false);
         };
 
-        let Some(new_total) = balance.total.as_decimal().checked_add(pnl.as_decimal()) else {
+        let Some(new_total) = balance.total.checked_add(pnl) else {
             log::error!("Cannot update {} balance: total overflow", pnl.currency);
-            return false;
+            return Ok(false);
         };
 
-        let new_balance = match AccountBalance::from_total_and_locked(
-            new_total,
-            balance.locked.as_decimal(),
-            pnl.currency,
-        ) {
-            Ok(new_balance) => new_balance,
-            Err(e) => {
-                log::error!("Cannot update {} balance: {e}", pnl.currency);
-                return false;
-            }
-        };
+        let new_balance =
+            match AccountBalance::from_money_total_and_locked(new_total, balance.locked) {
+                Ok(new_balance) => new_balance,
+                Err(e) => {
+                    log::error!("Cannot update {} balance: {e}", pnl.currency);
+                    return Ok(false);
+                }
+            };
 
         balances.push(new_balance);
 
@@ -1074,50 +1049,56 @@ impl AccountsManager {
                     && let Err(e) = margin.try_update_commissions(comm)
                 {
                     log::error!("Cannot update margin account commissions: {e}");
-                    return false;
+                    return Ok(false);
                 }
             }
             AccountAny::Cash(cash) => {
                 if let Err(e) = cash.update_balances(&balances) {
-                    log::error!("Cannot update cash account balance: {e}");
-                    return false;
+                    anyhow::bail!(
+                        "Cannot update cash account balance for fill {}: {e}",
+                        fill.trade_id
+                    );
                 }
 
                 if let Some(comm) = commission
                     && let Err(e) = cash.try_update_commissions(comm)
                 {
                     log::error!("Cannot update cash account commissions: {e}");
-                    return false;
+                    return Ok(false);
                 }
             }
             AccountAny::Betting(betting) => {
                 if let Err(e) = betting.update_balances(&balances) {
-                    log::error!("Cannot update betting account balance: {e}");
-                    return false;
+                    anyhow::bail!(
+                        "Cannot update betting account balance for fill {}: {e}",
+                        fill.trade_id
+                    );
                 }
 
                 if let Some(comm) = commission
                     && let Err(e) = betting.try_update_commissions(comm)
                 {
                     log::error!("Cannot update betting account commissions: {e}");
-                    return false;
+                    return Ok(false);
                 }
             }
             AccountAny::Wallet(wallet) => {
                 if let Err(e) = wallet.update_balances(&balances) {
-                    log::error!("Cannot update wallet account balance: {e}");
-                    return false;
+                    anyhow::bail!(
+                        "Cannot update wallet account balance for fill {}: {e}",
+                        fill.trade_id
+                    );
                 }
 
                 if let Some(comm) = commission
                     && let Err(e) = wallet.try_update_commissions(comm)
                 {
                     log::error!("Cannot update wallet account commissions: {e}");
-                    return false;
+                    return Ok(false);
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     fn update_balance_multi_currency(
@@ -1125,7 +1106,7 @@ impl AccountsManager {
         account: &mut AccountAny,
         fill: &OrderFilled,
         pnls: &mut [Money],
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         let mut new_balances = Vec::new();
         let commission = fill.commission;
         let mut apply_commission = commission.is_some_and(|c| !c.is_zero());
@@ -1134,7 +1115,7 @@ impl AccountsManager {
             if apply_commission && pnl.currency == commission.unwrap().currency {
                 let Some(net_pnl) = pnl.checked_sub(commission.unwrap()) else {
                     log::error!("Cannot calculate account state: net PnL exceeds Money bounds");
-                    return false;
+                    return Ok(false);
                 };
                 *pnl = net_pnl;
                 apply_commission = false;
@@ -1148,33 +1129,31 @@ impl AccountsManager {
             let balances = account.balances();
 
             let new_balance = if let Some(balance) = balances.get(&currency) {
-                let Some(new_total) = balance.total.as_decimal().checked_add(pnl.as_decimal())
-                else {
+                let Some(new_total) = balance.total.checked_add(*pnl) else {
                     log::error!("Cannot update {currency} balance: total overflow");
-                    return false;
+                    return Ok(false);
                 };
-                let mut new_locked = balance.locked.as_decimal();
 
-                if pnl.as_decimal() < Decimal::ZERO
+                let mut new_locked = balance.locked;
+                if pnl.is_negative()
                     && fill.order_type != OrderType::Market
                     && !self.is_sports_betting_fill(fill.instrument_id)
                 {
-                    let Some(updated_locked) = new_locked.checked_add(pnl.as_decimal()) else {
+                    let Some(updated_locked) = new_locked.checked_add(*pnl) else {
                         log::error!("Cannot update {currency} balance: locked amount overflow");
-                        return false;
+                        return Ok(false);
                     };
                     new_locked = updated_locked;
-
-                    if new_locked < Decimal::ZERO {
-                        new_locked = Decimal::ZERO;
+                    if new_locked.is_negative() {
+                        new_locked = Money::zero(currency);
                     }
                 }
 
-                match AccountBalance::from_total_and_locked(new_total, new_locked, currency) {
+                match AccountBalance::from_money_total_and_locked(new_total, new_locked) {
                     Ok(new_balance) => new_balance,
                     Err(e) => {
                         log::error!("Cannot update {currency} balance: {e}");
-                        return false;
+                        return Ok(false);
                     }
                 }
             } else {
@@ -1185,11 +1164,11 @@ impl AccountsManager {
                 // `update_balances` enforce the borrowing policy, so the two
                 // branches are intentionally asymmetric until cross-currency
                 // equity tracking is implemented.
-                if pnl.as_decimal() < Decimal::ZERO {
+                if pnl.is_negative() {
                     log::error!(
                         "Cannot complete transaction: no {currency} to deduct a {pnl} realized PnL from"
                     );
-                    return false;
+                    return Ok(false);
                 }
                 AccountBalance::new(*pnl, Money::zero(currency), *pnl)
             };
@@ -1203,39 +1182,34 @@ impl AccountsManager {
             let balances = account.balances();
 
             let commission_balance = if let Some(balance) = balances.get(&currency) {
-                let Some(new_total) = balance
-                    .total
-                    .as_decimal()
-                    .checked_sub(commission.as_decimal())
-                else {
+                let Some(new_total) = balance.total.checked_sub(commission) else {
                     log::error!("Cannot deduct {currency} commission: total overflow");
-                    return false;
+                    return Ok(false);
                 };
 
-                match AccountBalance::from_total_and_locked(
-                    new_total,
-                    balance.locked.as_decimal(),
-                    currency,
-                ) {
+                match AccountBalance::from_money_total_and_locked(new_total, balance.locked) {
                     Ok(commission_balance) => commission_balance,
                     Err(e) => {
                         log::error!("Cannot deduct {currency} commission: {e}");
-                        return false;
+                        return Ok(false);
                     }
                 }
             } else {
-                if commission.as_decimal() > Decimal::ZERO {
+                if commission.is_positive() {
                     log::error!(
                         "Cannot complete transaction: no {currency} balance to deduct a {commission} commission from"
                     );
-                    return false;
+                    return Ok(false);
                 }
-                let rebate = -commission.as_decimal();
-                match AccountBalance::from_total_and_locked(rebate, Decimal::ZERO, currency) {
+
+                match AccountBalance::from_money_total_and_locked(
+                    -commission,
+                    Money::zero(currency),
+                ) {
                     Ok(commission_balance) => commission_balance,
                     Err(e) => {
                         log::error!("Cannot credit {currency} commission rebate: {e}");
-                        return false;
+                        return Ok(false);
                     }
                 }
             };
@@ -1243,7 +1217,10 @@ impl AccountsManager {
         }
 
         if new_balances.is_empty() {
-            return true;
+            commission
+                .map(|fee| base_account_mut(account).try_update_commissions(fee))
+                .transpose()?;
+            return Ok(true);
         }
 
         match account {
@@ -1254,50 +1231,56 @@ impl AccountsManager {
                     && let Err(e) = margin.try_update_commissions(commission)
                 {
                     log::error!("Cannot update margin account commissions: {e}");
-                    return false;
+                    return Ok(false);
                 }
             }
             AccountAny::Cash(cash) => {
                 if let Err(e) = cash.update_balances(&new_balances) {
-                    log::error!("Cannot update cash account balance: {e}");
-                    return false;
+                    anyhow::bail!(
+                        "Cannot update cash account balance for fill {}: {e}",
+                        fill.trade_id
+                    );
                 }
 
                 if let Some(commission) = commission
                     && let Err(e) = cash.try_update_commissions(commission)
                 {
                     log::error!("Cannot update cash account commissions: {e}");
-                    return false;
+                    return Ok(false);
                 }
             }
             AccountAny::Betting(betting) => {
                 if let Err(e) = betting.update_balances(&new_balances) {
-                    log::error!("Cannot update betting account balance: {e}");
-                    return false;
+                    anyhow::bail!(
+                        "Cannot update betting account balance for fill {}: {e}",
+                        fill.trade_id
+                    );
                 }
 
                 if let Some(commission) = commission
                     && let Err(e) = betting.try_update_commissions(commission)
                 {
                     log::error!("Cannot update betting account commissions: {e}");
-                    return false;
+                    return Ok(false);
                 }
             }
             AccountAny::Wallet(wallet) => {
                 if let Err(e) = wallet.update_balances(&new_balances) {
-                    log::error!("Cannot update wallet account balance: {e}");
-                    return false;
+                    anyhow::bail!(
+                        "Cannot update wallet account balance for fill {}: {e}",
+                        fill.trade_id
+                    );
                 }
 
                 if let Some(commission) = commission
                     && let Err(e) = wallet.try_update_commissions(commission)
                 {
                     log::error!("Cannot update wallet account commissions: {e}");
-                    return false;
+                    return Ok(false);
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     fn is_sports_betting_fill(&self, instrument_id: InstrumentId) -> bool {
@@ -1381,6 +1364,81 @@ impl AccountsManager {
             self.clock.borrow().timestamp_ns(),
             betting_account.base_currency(),
         )
+    }
+
+    fn cash_order_locks(
+        account: &CashAccount,
+        instrument: &InstrumentAny,
+        order: &OrderAny,
+        price: Price,
+    ) -> anyhow::Result<[Option<Money>; 2]> {
+        let locked = if order.is_reduce_only() {
+            None
+        } else {
+            Some(account.calculate_balance_locked(
+                instrument,
+                order.order_side(),
+                order.leaves_qty(),
+                price,
+                None,
+            )?)
+        };
+
+        let disposal = if order.is_sell()
+            && price.is_negative()
+            && (order.is_reduce_only() || instrument.base_currency().is_some())
+        {
+            Some(account.calculate_balance_locked(
+                instrument,
+                OrderSide::Buy,
+                order.leaves_qty(),
+                -price,
+                None,
+            )?)
+        } else {
+            None
+        };
+
+        Ok([locked, disposal])
+    }
+
+    fn convert_balance_locked(
+        &self,
+        account: &CashAccount,
+        instrument: &InstrumentAny,
+        side: OrderSide,
+        locked: Money,
+    ) -> Option<Money> {
+        let Some(base_curr) = account.base_currency() else {
+            return Some(locked);
+        };
+
+        let Some(xrate) = self.calculate_xrate_to_base(
+            account.base_currency(),
+            instrument,
+            locked.currency,
+            side,
+        ) else {
+            log::error!(
+                "Cannot calculate balance locked: insufficient data for {}/{}",
+                locked.currency,
+                base_curr
+            );
+            return None;
+        };
+
+        let amount = locked.as_decimal().checked_mul(xrate).or_else(|| {
+            log::error!("Cannot calculate balance locked: exchange-rate conversion overflow");
+            None
+        })?;
+
+        match Money::from_decimal_native(amount, base_curr) {
+            Ok(money) => Some(money),
+            Err(e) => {
+                log::error!("Cannot calculate balance locked: {e}");
+                None
+            }
+        }
     }
 
     fn calculate_xrate_to_base(
@@ -1488,9 +1546,9 @@ fn base_account_mut(account: &mut AccountAny) -> &mut BaseAccount {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-    use nautilus_common::{cache::Cache, clock::TestClock};
+    use nautilus_common::{cache::Cache, clock::VirtualClock};
     use nautilus_model::{
         accounts::{BettingAccount, CashAccount, MarginAccount},
         data::QuoteTick,
@@ -1509,7 +1567,8 @@ mod tests {
         instruments::{
             CryptoFuture, CurrencyPair, Instrument, InstrumentAny,
             stubs::{
-                audusd_sim, betting, currency_pair_btcusdt, currency_pair_ethusdt, default_fx_ccy,
+                audusd_sim, betting, commodity_gold, crypto_future_btcusdt, currency_pair_btcusdt,
+                currency_pair_ethusdt, default_fx_ccy, ethbtc_quanto,
             },
         },
         orders::{OrderAny, OrderTestBuilder},
@@ -1520,8 +1579,138 @@ mod tests {
         },
     };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
 
     use super::*;
+
+    #[rstest]
+    #[case::whole("1", "-6.00", dec!(6))]
+    #[case::fractional("0.3", "-0.02", dec!(0.006))]
+    #[case::subcurrency("0.3", "-0.00000001", dec!(0.000000003))]
+    fn test_update_orders_locks_negative_price_disposal(
+        #[case] quantity: &str,
+        #[case] price: &str,
+        #[case] expected: Decimal,
+        #[values(false, true)] base_asset: bool,
+        #[values(false, true)] reduce_only: bool,
+    ) {
+        let instrument = if base_asset {
+            InstrumentAny::CryptoFuture(crypto_future_btcusdt(
+                8,
+                6,
+                Price::from("0.00000001"),
+                Quantity::from("0.000001"),
+            ))
+        } else {
+            let mut commodity = commodity_gold();
+            commodity.price_precision = 8;
+            commodity.price_increment = Price::from("0.00000001");
+            commodity.size_precision = 1;
+            commodity.size_increment = Quantity::from("0.1");
+            InstrumentAny::Commodity(commodity)
+        };
+
+        let quantity = Quantity::from(quantity);
+        let quote = instrument.quote_currency();
+        let account_id = AccountId::from("SIM-001");
+        let quote_total = Money::from_decimal(dec!(1000), quote).unwrap();
+        let mut balances = vec![AccountBalance::new(
+            quote_total,
+            Money::zero(quote),
+            quote_total,
+        )];
+
+        if let Some(base) = instrument.base_currency() {
+            let total = Money::from_decimal(dec!(2), base).unwrap();
+            balances.push(AccountBalance::new(total, Money::zero(base), total));
+        }
+
+        let state = AccountState::new(
+            account_id,
+            AccountType::Cash,
+            balances,
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        let account = AccountAny::Cash(CashAccount::new(state, true, false));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let manager = AccountsManager::new(clock, cache);
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Sell)
+            .quantity(quantity)
+            .price(Price::from(price))
+            .reduce_only(reduce_only)
+            .build();
+        let submitted = OrderSubmittedSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(order.client_order_id())
+            .account_id(account_id)
+            .build();
+        order.apply(OrderEventAny::Submitted(submitted)).unwrap();
+        let accepted = OrderAcceptedSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(order.client_order_id())
+            .account_id(account_id)
+            .venue_order_id(VenueOrderId::from("V-001"))
+            .build();
+        order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+
+        let (account, state) = manager
+            .update_orders(&account, &instrument, &[&order], UnixNanos::default())
+            .unwrap();
+
+        let locked = Money::from_decimal_native(expected, quote).unwrap();
+        let free = quote_total - locked;
+        assert_eq!(account.balance_total(Some(quote)), Some(quote_total));
+        assert_eq!(account.balance_locked(Some(quote)), Some(locked));
+        assert_eq!(account.balance_free(Some(quote)), Some(free));
+        let quote_balance = state
+            .balances
+            .iter()
+            .find(|balance| balance.currency == quote)
+            .unwrap();
+        assert_eq!(
+            *quote_balance,
+            AccountBalance::new(quote_total, locked, free)
+        );
+        assert_eq!(state.balances.len(), if base_asset { 2 } else { 1 });
+
+        if let Some(base) = instrument.base_currency() {
+            let total = Money::from_decimal(dec!(2), base).unwrap();
+
+            let locked = Money::from_decimal(
+                if reduce_only {
+                    dec!(0)
+                } else {
+                    quantity.as_decimal()
+                },
+                base,
+            )
+            .unwrap();
+
+            let free = total - locked;
+            assert_eq!(account.balance_total(Some(base)), Some(total));
+            assert_eq!(account.balance_locked(Some(base)), Some(locked));
+            assert_eq!(account.balance_free(Some(base)), Some(free));
+            let balance = state
+                .balances
+                .iter()
+                .find(|balance| balance.currency == base)
+                .unwrap();
+            assert_eq!(*balance, AccountBalance::new(total, locked, free));
+        }
+    }
 
     #[rstest]
     fn test_update_balance_locked_with_base_currency_multiple_orders() {
@@ -1544,7 +1733,7 @@ mod tests {
 
         let account = CashAccount::new(account_state, true, false);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
@@ -1643,7 +1832,7 @@ mod tests {
             Some(usd),
         );
         let account = CashAccount::new(account_state, true, false);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
         let instrument = audusd_sim();
@@ -1744,7 +1933,7 @@ mod tests {
             .unwrap();
         let balances_before = cash.base.balances.clone();
         let locks_before = cash.balances_locked.clone();
-        let events_before = cash.base.events.clone();
+        let events_before = Arc::clone(&cash.base.events);
         instrument.quote_currency = Currency::new(
             "USD",
             usd.precision + 1,
@@ -1767,7 +1956,7 @@ mod tests {
                 VenueOrderId::new("1"),
             )))
             .unwrap();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
         let mut account = AccountAny::Cash(cash);
@@ -1803,7 +1992,7 @@ mod tests {
         );
         let balances_before = cash.base.balances.clone();
         let locks_before = cash.balances_locked.clone();
-        let events_before = cash.base.events.clone();
+        let events_before = Arc::clone(&cash.base.events);
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument_id)
             .side(OrderSide::Buy)
@@ -1819,7 +2008,7 @@ mod tests {
                 VenueOrderId::new("1"),
             )))
             .unwrap();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
         let mut account = AccountAny::Cash(cash);
@@ -1873,7 +2062,7 @@ mod tests {
         );
         let balances_before = betting_account.base.balances.clone();
         let locks_before = betting_account.balances_locked.clone();
-        let events_before = betting_account.base.events.clone();
+        let events_before = Arc::clone(&betting_account.base.events);
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument_id)
             .side(OrderSide::Sell)
@@ -1893,7 +2082,7 @@ mod tests {
                 AccountId::new("BETTING-001"),
             )))
             .unwrap();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
         let mut account = AccountAny::Betting(betting_account);
@@ -1915,7 +2104,15 @@ mod tests {
     }
 
     #[rstest]
-    fn test_update_orders_betting_account_uses_liability_for_locked_balance() {
+    #[case::limit(OrderType::Limit, "14.50 GBP", "985.50 GBP")]
+    #[case::trigger(OrderType::StopMarket, "17.00 GBP", "983.00 GBP")]
+    #[case::limit_before_trigger(OrderType::StopLimit, "14.50 GBP", "985.50 GBP")]
+    #[case::unpriced(OrderType::Market, "0.00 GBP", "1000.00 GBP")]
+    fn test_update_orders_betting_account_uses_liability_for_locked_balance(
+        #[case] order_type: OrderType,
+        #[case] expected_locked: &str,
+        #[case] expected_free: &str,
+    ) {
         let gbp = Currency::GBP();
         let account_state = AccountState::new(
             AccountId::new("BETTING-001"),
@@ -1935,7 +2132,7 @@ mod tests {
 
         let account = BettingAccount::new(account_state, true);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
@@ -1945,18 +2142,20 @@ mod tests {
         let manager = AccountsManager::new(clock, cache);
         let instrument = betting();
 
-        let mut back_order = OrderTestBuilder::new(OrderType::Limit)
+        let mut back_order = OrderTestBuilder::new(order_type)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("10"))
             .price(Price::from("1.25"))
+            .trigger_price(Price::from("1.50"))
             .build();
 
-        let mut lay_order = OrderTestBuilder::new(OrderType::Limit)
+        let mut lay_order = OrderTestBuilder::new(order_type)
             .instrument_id(instrument.id())
             .side(OrderSide::Sell)
             .quantity(Quantity::from("12"))
             .price(Price::from("3.00"))
+            .trigger_price(Price::from("4.00"))
             .build();
 
         let submitted_back =
@@ -2000,16 +2199,89 @@ mod tests {
         if let AccountAny::Betting(betting_account) = updated_account {
             assert_eq!(
                 betting_account.balance_locked(Some(gbp)),
-                Some(Money::new(14.5, gbp))
+                Some(Money::from(expected_locked))
             );
             assert_eq!(
                 betting_account.balance_free(Some(gbp)),
-                Some(Money::new(985.5, gbp))
+                Some(Money::from(expected_free))
             );
             assert_eq!(state.account_type, AccountType::Betting);
         } else {
             panic!("Expected BettingAccount");
         }
+    }
+
+    #[rstest]
+    fn test_update_orders_betting_after_partial_fill() {
+        let gbp = Currency::GBP();
+        let account_id = AccountId::new("BETTING-001");
+        let account_state = AccountState::new(
+            account_id,
+            AccountType::Betting,
+            vec![AccountBalance::new(
+                Money::new(1_000.0, gbp),
+                Money::zero(gbp),
+                Money::new(1_000.0, gbp),
+            )],
+            Vec::new(),
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            Some(gbp),
+        );
+        let account = BettingAccount::new(account_state, true);
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+        let manager = AccountsManager::new(clock, cache);
+        let instrument = betting();
+
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("12"))
+            .price(Price::from("3.00"))
+            .build();
+        order
+            .apply(OrderEventAny::Submitted(order_submitted_for_account(
+                &order, account_id,
+            )))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Accepted(order_accepted_for_account(
+                &order,
+                VenueOrderId::new("L1"),
+                account_id,
+            )))
+            .unwrap();
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .client_order_id(order.client_order_id())
+            .venue_order_id(VenueOrderId::new("L1"))
+            .account_id(account_id)
+            .order_side(OrderSide::Sell)
+            .order_type(OrderType::Limit)
+            .last_qty(Quantity::from("5"))
+            .last_px(Price::from("3.00"))
+            .position_id(PositionId::new("P-001"))
+            .build();
+        order.apply(OrderEventAny::Filled(fill)).unwrap();
+
+        let (account, _) = manager
+            .update_orders(
+                &AccountAny::Betting(account),
+                &InstrumentAny::Betting(instrument),
+                &[&order],
+                UnixNanos::default(),
+            )
+            .unwrap();
+
+        assert_eq!(order.leaves_qty(), Quantity::from("7"));
+        assert_eq!(
+            account.balance_locked(Some(gbp)),
+            Some(Money::new(7.0, gbp))
+        );
     }
 
     #[rstest]
@@ -2038,7 +2310,7 @@ mod tests {
             .unwrap();
         let balances_before = betting_account.base.balances.clone();
         let locks_before = betting_account.balances_locked.clone();
-        let events_before = betting_account.base.events.clone();
+        let events_before = Arc::clone(&betting_account.base.events);
         instrument.currency = Currency::new(
             "GBP",
             gbp.precision + 1,
@@ -2065,7 +2337,7 @@ mod tests {
                 AccountId::new("BETTING-001"),
             )))
             .unwrap();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
         let mut account = AccountAny::Betting(betting_account);
@@ -2107,7 +2379,7 @@ mod tests {
 
         let account = BettingAccount::new(account_state, true);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
@@ -2214,7 +2486,7 @@ mod tests {
 
         let account = CashAccount::new(account_state, true, false);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
@@ -2336,7 +2608,7 @@ mod tests {
 
         let account = WalletAccount::new(account_state, true);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
@@ -2400,7 +2672,7 @@ mod tests {
             .update_balance_locked(instrument.id(), Money::from("2 ETH"))
             .unwrap();
         let mut account = AccountAny::Wallet(wallet);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
         let mut order = OrderTestBuilder::new(OrderType::Market)
@@ -2446,9 +2718,9 @@ mod tests {
         );
         let balances_before = wallet.base.balances.clone();
         let locks_before = wallet.balances_locked.clone();
-        let events_before = wallet.events.clone();
+        let events_before = Arc::clone(&wallet.events);
         let mut account = AccountAny::Wallet(wallet);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
         let mut order = OrderTestBuilder::new(OrderType::Market)
@@ -2481,7 +2753,7 @@ mod tests {
         let account = WalletAccount::new(wallet_account_state(), true);
         let account_id = account.id;
         let eth = Currency::ETH();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
@@ -2541,6 +2813,78 @@ mod tests {
     }
 
     #[rstest]
+    fn test_update_orders_wallet_quanto_pending_update_locks_settlement_currency(
+        ethbtc_quanto: CryptoFuture,
+    ) {
+        let usdt = Currency::USDT();
+        let total = Money::from("100 USDT");
+        let account = WalletAccount::new(
+            AccountState::new(
+                AccountId::new("WALLET-001"),
+                AccountType::Wallet,
+                vec![AccountBalance::new(total, Money::zero(usdt), total)],
+                Vec::new(),
+                true,
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                None,
+            ),
+            true,
+        );
+        let account_id = account.id;
+        let manager = AccountsManager::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+        );
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(ethbtc_quanto.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("5.000"))
+            .price(Price::from("0.03600"))
+            .build();
+        order
+            .apply(OrderEventAny::Submitted(order_submitted_for_account(
+                &order, account_id,
+            )))
+            .unwrap();
+        let venue_order_id = VenueOrderId::new("1");
+        order
+            .apply(OrderEventAny::Accepted(order_accepted_for_account(
+                &order,
+                venue_order_id,
+                account_id,
+            )))
+            .unwrap();
+        let pending_update = OrderPendingUpdateSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(order.client_order_id())
+            .account_id(account_id)
+            .venue_order_id(venue_order_id)
+            .build();
+        order
+            .apply(OrderEventAny::PendingUpdate(pending_update))
+            .unwrap();
+
+        let (updated_account, _) = manager
+            .update_orders(
+                &AccountAny::Wallet(account),
+                &InstrumentAny::CryptoFuture(ethbtc_quanto),
+                &[&order],
+                UnixNanos::default(),
+            )
+            .unwrap();
+
+        assert_eq!(updated_account.balance_locked(Some(usdt)), Some(total));
+        assert_eq!(
+            updated_account.balance_free(Some(usdt)),
+            Some(Money::zero(usdt))
+        );
+    }
+
+    #[rstest]
     fn test_update_orders_wallet_preserves_dex_terms_at_observed_precision() {
         let Some((wallet, instrument, base, quote)) = wallet_precision_pair(18) else {
             return;
@@ -2569,7 +2913,7 @@ mod tests {
         buy_quote
             .apply(OrderEventAny::Submitted(order_submitted_for(&buy_quote)))
             .unwrap();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -2624,7 +2968,7 @@ mod tests {
         buy_quote
             .apply(OrderEventAny::Submitted(order_submitted_for(&buy_quote)))
             .unwrap();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
         let scale = money_raw(10_i128.pow(u32::from(FIXED_PRECISION)));
@@ -2679,7 +3023,7 @@ mod tests {
             .unwrap();
         let balances_before = wallet.base.balances.clone();
         let locks_before = wallet.balances_locked.clone();
-        let events_before = wallet.events.clone();
+        let events_before = Arc::clone(&wallet.events);
         let mut account = AccountAny::Wallet(wallet);
         #[allow(
             clippy::useless_conversion,
@@ -2701,7 +3045,7 @@ mod tests {
         order
             .apply(OrderEventAny::Submitted(order_submitted_for(&order)))
             .unwrap();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -2734,7 +3078,7 @@ mod tests {
             .unwrap();
         let balances_before = wallet.base.balances.clone();
         let locks_before = wallet.balances_locked.clone();
-        let events_before = wallet.events.clone();
+        let events_before = Arc::clone(&wallet.events);
         let mut account = AccountAny::Wallet(wallet);
         let quantity_raw = MONEY_RAW_MAX.try_into().unwrap();
         let mut first = OrderTestBuilder::new(OrderType::Market)
@@ -2755,7 +3099,7 @@ mod tests {
         second
             .apply(OrderEventAny::Submitted(order_submitted_for(&second)))
             .unwrap();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -2798,7 +3142,7 @@ mod tests {
         let prior_margin = Money::new(10.0, eur);
         account.update_initial_margin(instrument.id(), prior_margin);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -2834,7 +3178,157 @@ mod tests {
     }
 
     #[rstest]
-    fn test_update_balance_locked_base_xrate_uses_bid_for_buy_order() {
+    fn test_update_balance_locked_quanto_locks_settlement_balance(ethbtc_quanto: CryptoFuture) {
+        let usdt = Currency::USDT();
+        let account_state = AccountState::new(
+            AccountId::new("SIM-001"),
+            AccountType::Cash,
+            vec![AccountBalance::new(
+                Money::new(1_000.0, usdt),
+                Money::zero(usdt),
+                Money::new(1_000.0, usdt),
+            )],
+            Vec::new(),
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        let account = CashAccount::new(account_state, true, false);
+        let manager = AccountsManager::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+        );
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(ethbtc_quanto.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.000"))
+            .price(Price::from("0.05000"))
+            .build();
+        order
+            .apply(OrderEventAny::Submitted(order_submitted_for(&order)))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Accepted(order_accepted_for(
+                &order,
+                VenueOrderId::new("1"),
+            )))
+            .unwrap();
+
+        let (updated_account, _) = manager
+            .update_orders(
+                &AccountAny::Cash(account),
+                &InstrumentAny::CryptoFuture(ethbtc_quanto),
+                &[&order],
+                UnixNanos::default(),
+            )
+            .unwrap();
+
+        // notional = 100 * 0.05 = 5 USDT
+        assert_eq!(
+            updated_account.balance_locked(Some(usdt)),
+            Some(Money::new(5.0, usdt))
+        );
+        assert_eq!(
+            updated_account.balance_free(Some(usdt)),
+            Some(Money::new(995.0, usdt))
+        );
+    }
+
+    #[rstest]
+    fn test_cash_balance_preserves_native_increment_near_limit() {
+        let currency = Currency::USD();
+        let total = Money::from_raw(MONEY_RAW_MAX - 100, currency);
+        let mut cash = CashAccount::default();
+        cash.update_balances(&[AccountBalance::new(total, Money::zero(currency), total)])
+            .unwrap();
+        let mut account = AccountAny::Cash(cash);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+        let manager = AccountsManager::new(clock, cache);
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(audusd_sim().id())
+            .commission(Money::zero(currency))
+            .build();
+        let pnl = Money::from_raw(1, currency);
+
+        let updated = manager
+            .update_balance_single_currency(&mut account, &fill, pnl)
+            .unwrap();
+
+        let expected = Money::from_raw(MONEY_RAW_MAX - 99, currency);
+        assert!(updated);
+        assert_eq!(
+            account.balance(Some(currency)).copied(),
+            Some(AccountBalance::new(
+                expected,
+                Money::zero(currency),
+                expected
+            )),
+        );
+    }
+
+    #[rstest]
+    fn test_cash_conversion_preserves_native_precision() {
+        let currency = Currency::EUR();
+        let total = Money::from("1 EUR");
+
+        let state = AccountState::new(
+            AccountId::new("SIM-001"),
+            AccountType::Cash,
+            vec![AccountBalance::new(total, Money::zero(currency), total)],
+            Vec::new(),
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            Some(currency),
+        );
+        let account = CashAccount::new(state, true, false);
+        let mut account = AccountAny::Cash(account);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+        add_usdeur_quote(&cache, "0.90000", "1.10000");
+        let manager = AccountsManager::new(clock, cache);
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(audusd_sim().id())
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from("0.01"))
+            .last_px(Price::from("0.1234"))
+            .commission(Money::from_str_exact("0.000001 USD").unwrap())
+            .build();
+        let pnl = Money::from_str_exact("0.000002 USD").unwrap();
+
+        let updated = manager
+            .update_balance_single_currency(&mut account, &fill, pnl)
+            .unwrap();
+
+        let AccountAny::Cash(account) = account else {
+            panic!("Expected CashAccount");
+        };
+
+        let total = Money::from_str_exact("1.0000011 EUR").unwrap();
+        assert!(updated);
+        assert_eq!(
+            account.balance(Some(currency)).copied(),
+            Some(AccountBalance::new(total, Money::zero(currency), total)),
+        );
+        assert_eq!(
+            account.commission(&currency),
+            Some(Money::from_str_exact("0.0000011 EUR").unwrap()),
+        );
+    }
+
+    #[rstest]
+    #[case("100", "2.00000", "180 EUR", "820 EUR")]
+    #[case("0.01", "0.12340", "0.0011106 EUR", "999.9988894 EUR")]
+    fn test_update_balance_locked_base_xrate_uses_bid_for_buy_order(
+        #[case] qty: &str,
+        #[case] price: &str,
+        #[case] locked: &str,
+        #[case] free: &str,
+    ) {
         let eur = Currency::EUR();
         let account_state = AccountState::new(
             AccountId::new("SIM-001"),
@@ -2853,7 +3347,7 @@ mod tests {
         );
         let account = CashAccount::new(account_state, true, false);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         add_usdeur_quote(&cache, "0.90000", "1.10000");
         let manager = AccountsManager::new(clock, cache);
@@ -2862,8 +3356,8 @@ mod tests {
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
-            .quantity(Quantity::from("100"))
-            .price(Price::from("2.00000"))
+            .quantity(Quantity::from(qty))
+            .price(Price::from(price))
             .build();
 
         let submitted = order_submitted_for(&order);
@@ -2883,7 +3377,14 @@ mod tests {
 
         match updated_account {
             AccountAny::Cash(cash) => {
-                assert_eq!(cash.balance_locked(Some(eur)), Some(Money::new(180.0, eur)));
+                assert_eq!(
+                    cash.balance(Some(eur)).copied(),
+                    Some(AccountBalance::new(
+                        Money::from("1000 EUR"),
+                        Money::from_str_exact(locked).unwrap(),
+                        Money::from_str_exact(free).unwrap(),
+                    )),
+                );
             }
             _ => panic!("Expected CashAccount"),
         }
@@ -2908,7 +3409,7 @@ mod tests {
             Some(eur),
         );
         let account = CashAccount::new(account_state, true, false);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         add_usdeur_quote(&cache, "0.90000", "1.10000");
         let etheur = default_fx_ccy(Symbol::from("ETH/EUR"), Some(Venue::from("SIM")));
@@ -3019,7 +3520,7 @@ mod tests {
         let second = open_order(OrderSide::Buy, half_max, "2");
         let out_of_range = open_order(OrderSide::Sell, Quantity::new(MONEY_MAX + 1.0, 0), "3");
         let manager = AccountsManager::new(
-            Rc::new(RefCell::new(TestClock::new())),
+            Rc::new(RefCell::new(VirtualClock::new())),
             Rc::new(RefCell::new(Cache::new(None, None))),
         );
 
@@ -3087,7 +3588,7 @@ mod tests {
         let second = open_order(half_max, "2");
         let out_of_range = open_order(Quantity::new(MONEY_MAX + 1.0, 0), "3");
         let manager = AccountsManager::new(
-            Rc::new(RefCell::new(TestClock::new())),
+            Rc::new(RefCell::new(VirtualClock::new())),
             Rc::new(RefCell::new(Cache::new(None, None))),
         );
 
@@ -3140,7 +3641,7 @@ mod tests {
             base_currency,
         );
         let account = MarginAccount::new(account_state, true);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         add_usdeur_quote(&cache, "0.90000", "1.10000");
         let manager = AccountsManager::new(clock, cache);
@@ -3214,7 +3715,7 @@ mod tests {
         );
         let mut account = MarginAccount::new(account_state, true);
         let manager = AccountsManager::new(
-            Rc::new(RefCell::new(TestClock::new())),
+            Rc::new(RefCell::new(VirtualClock::new())),
             Rc::new(RefCell::new(Cache::new(None, None))),
         );
         let instrument_any = InstrumentAny::CryptoFuture(instrument.clone());
@@ -3258,7 +3759,187 @@ mod tests {
     }
 
     #[rstest]
-    fn test_update_margin_init_base_xrate_uses_ask_for_sell_order() {
+    fn test_update_margins_lock_quanto_settlement_balance(mut ethbtc_quanto: CryptoFuture) {
+        let usdt = Currency::USDT();
+        let account_state = AccountState::new(
+            AccountId::new("SIM-001"),
+            AccountType::Margin,
+            vec![AccountBalance::new(
+                Money::new(1_000.0, usdt),
+                Money::zero(usdt),
+                Money::new(1_000.0, usdt),
+            )],
+            Vec::new(),
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        let account = MarginAccount::new(account_state, true);
+        let manager = AccountsManager::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+        );
+        ethbtc_quanto.margin_init = Decimal::new(1, 1);
+        ethbtc_quanto.margin_maint = Decimal::new(5, 2);
+        let instrument_any = InstrumentAny::CryptoFuture(ethbtc_quanto.clone());
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(ethbtc_quanto.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.000"))
+            .price(Price::from("0.05000"))
+            .build();
+        order
+            .apply(OrderEventAny::Submitted(order_submitted_for(&order)))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Accepted(order_accepted_for(
+                &order,
+                VenueOrderId::new("1"),
+            )))
+            .unwrap();
+        let position =
+            build_hedging_position(&instrument_any, OrderSide::Buy, "100.000", "0.05000", "P");
+
+        let (updated_account, _) = manager
+            .update_orders(
+                &AccountAny::Margin(account),
+                &instrument_any,
+                &[&order],
+                UnixNanos::default(),
+            )
+            .unwrap();
+        let AccountAny::Margin(mut account) = updated_account else {
+            panic!("Expected MarginAccount");
+        };
+        manager
+            .update_positions_in_place(
+                &mut account,
+                &instrument_any,
+                vec![&position],
+                UnixNanos::default(),
+            )
+            .unwrap();
+
+        // notional = 100 * 0.05 = 5 USDT
+        assert_eq!(
+            account.balance_locked(Some(usdt)),
+            Some(Money::new(0.75, usdt))
+        );
+        assert_eq!(
+            account.balance_free(Some(usdt)),
+            Some(Money::new(999.25, usdt))
+        );
+        assert_eq!(
+            account.initial_margin(ethbtc_quanto.id()),
+            Money::new(0.5, usdt)
+        );
+        assert_eq!(
+            account.maintenance_margin(ethbtc_quanto.id()),
+            Money::new(0.25, usdt)
+        );
+    }
+
+    #[rstest]
+    fn test_update_margins_convert_quanto_settlement_to_base_currency(
+        mut ethbtc_quanto: CryptoFuture,
+    ) {
+        let usd = Currency::USD();
+        let account_state = AccountState::new(
+            AccountId::new("SIM-001"),
+            AccountType::Margin,
+            vec![AccountBalance::new(
+                Money::new(1_000.0, usd),
+                Money::zero(usd),
+                Money::new(1_000.0, usd),
+            )],
+            Vec::new(),
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            Some(usd),
+        );
+        let account = MarginAccount::new(account_state, true);
+        let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+        let usdtusd = default_fx_ccy(Symbol::from("USDT/USD"), Some(ethbtc_quanto.id().venue));
+        let quote = QuoteTick::new(
+            usdtusd.id(),
+            Price::from("0.99000"),
+            Price::from("1.01000"),
+            Quantity::from("1"),
+            Quantity::from("1"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(usdtusd))
+            .unwrap();
+        cache.borrow_mut().add_quote(quote).unwrap();
+        let manager = AccountsManager::new(Rc::new(RefCell::new(VirtualClock::new())), cache);
+        ethbtc_quanto.margin_init = Decimal::new(1, 1);
+        ethbtc_quanto.margin_maint = Decimal::new(4, 2);
+        let instrument_any = InstrumentAny::CryptoFuture(ethbtc_quanto.clone());
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(ethbtc_quanto.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1000.000"))
+            .price(Price::from("0.05000"))
+            .build();
+        order
+            .apply(OrderEventAny::Submitted(order_submitted_for(&order)))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Accepted(order_accepted_for(
+                &order,
+                VenueOrderId::new("1"),
+            )))
+            .unwrap();
+        let position =
+            build_hedging_position(&instrument_any, OrderSide::Buy, "1000.000", "0.05000", "P");
+
+        let (updated_account, _) = manager
+            .update_orders(
+                &AccountAny::Margin(account),
+                &instrument_any,
+                &[&order],
+                UnixNanos::default(),
+            )
+            .unwrap();
+        let AccountAny::Margin(mut account) = updated_account else {
+            panic!("Expected MarginAccount");
+        };
+        manager
+            .update_positions_in_place(
+                &mut account,
+                &instrument_any,
+                vec![&position],
+                UnixNanos::default(),
+            )
+            .unwrap();
+
+        // 5 USDT initial and 2 USDT maintenance, converted at the USDT/USD bid of 0.99
+        assert_eq!(
+            account.initial_margin(ethbtc_quanto.id()),
+            Money::new(4.95, usd)
+        );
+        assert_eq!(
+            account.maintenance_margin(ethbtc_quanto.id()),
+            Money::new(1.98, usd)
+        );
+    }
+
+    #[rstest]
+    #[case::limit(OrderType::Limit, Some("6.60 EUR"))]
+    #[case::trigger(OrderType::StopMarket, Some("9.90 EUR"))]
+    #[case::limit_before_trigger(OrderType::StopLimit, Some("6.60 EUR"))]
+    #[case::unpriced(OrderType::Market, None)]
+    fn test_update_margin_init_base_xrate_uses_ask_for_sell_order(
+        #[case] order_type: OrderType,
+        #[case] expected_margin: Option<&str>,
+    ) {
         let eur = Currency::EUR();
         let account_state = AccountState::new(
             AccountId::new("SIM-001"),
@@ -3277,17 +3958,18 @@ mod tests {
         );
         let account = MarginAccount::new(account_state, true);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         add_usdeur_quote(&cache, "0.90000", "1.10000");
         let manager = AccountsManager::new(clock, cache);
 
         let instrument = audusd_sim();
-        let mut order = OrderTestBuilder::new(OrderType::Limit)
+        let mut order = OrderTestBuilder::new(order_type)
             .instrument_id(instrument.id())
             .side(OrderSide::Sell)
             .quantity(Quantity::from("100"))
             .price(Price::from("2.00000"))
+            .trigger_price(Price::from("3.00000"))
             .build();
 
         let submitted = order_submitted_for(&order);
@@ -3308,8 +3990,8 @@ mod tests {
         match updated_account {
             AccountAny::Margin(margin) => {
                 assert_eq!(
-                    margin.initial_margin(instrument.id()),
-                    Money::new(6.60, eur)
+                    margin.margin(&instrument.id()).map(|margin| margin.initial),
+                    expected_margin.map(Money::from)
                 );
             }
             _ => panic!("Expected MarginAccount"),
@@ -3328,7 +4010,7 @@ mod tests {
             Some(instrument.id()),
         ));
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -3353,7 +4035,7 @@ mod tests {
             Some(instrument.id()),
         ));
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -3367,6 +4049,78 @@ mod tests {
         assert_eq!(margin.initial, Money::zero(usd));
         assert_eq!(margin.maintenance, maintenance);
         assert_eq!(state.margins, vec![margin]);
+    }
+
+    #[rstest]
+    fn test_update_margin_init_after_partial_fill() {
+        let usd = Currency::USD();
+        let mut account = build_margin_account_usd(1_000_000.0);
+        let instrument = audusd_sim();
+        account.set_leverage(instrument.id(), Decimal::ONE);
+        let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+        let manager = AccountsManager::new(clock, cache);
+
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100"))
+            .price(Price::from("1.00000"))
+            .build();
+        order
+            .apply(OrderEventAny::Submitted(order_submitted_for(&order)))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Accepted(order_accepted_for(
+                &order,
+                VenueOrderId::new("1"),
+            )))
+            .unwrap();
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .client_order_id(order.client_order_id())
+            .venue_order_id(VenueOrderId::new("1"))
+            .order_side(OrderSide::Buy)
+            .order_type(OrderType::Limit)
+            .last_qty(Quantity::from("40"))
+            .last_px(Price::from("1.00000"))
+            .position_id(PositionId::new("P-001"))
+            .build();
+        order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
+        let position = Position::new(&instrument_any, fill);
+
+        manager
+            .update_margin_init(
+                &mut account,
+                &instrument_any,
+                &[&order],
+                UnixNanos::default(),
+            )
+            .unwrap();
+        manager
+            .update_positions_in_place(
+                &mut account,
+                &instrument_any,
+                vec![&position],
+                UnixNanos::default(),
+            )
+            .unwrap();
+
+        assert_eq!(order.leaves_qty(), Quantity::from("60"));
+        assert_eq!(
+            account.maintenance_margin(instrument.id()),
+            Money::new(1.20, usd)
+        );
+        assert_eq!(
+            account.initial_margin(instrument.id()),
+            Money::new(1.80, usd)
+        );
+        assert_eq!(
+            account.balance_locked(Some(usd)),
+            Some(Money::new(3.00, usd))
+        );
     }
 
     #[rstest]
@@ -3405,7 +4159,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_manager_update_balances_skips_update_on_negative_balance_error() {
+    fn test_manager_update_balances_returns_error_on_negative_balance() {
         let usd = Currency::USD();
         let account_state = AccountState::new(
             AccountId::new("SIM-001"),
@@ -3426,14 +4180,14 @@ mod tests {
         let account = CashAccount::new(account_state, true, false);
         let initial_balance = account.balance_total(Some(usd)).unwrap();
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
             .add_account(AccountAny::Cash(account.clone()))
             .unwrap();
 
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
 
         let mut order = OrderTestBuilder::new(OrderType::Market)
@@ -3483,23 +4237,22 @@ mod tests {
             .position_id(PositionId::new("P-001"))
             .commission(Money::new(20.0, usd))
             .build();
-        let _state = manager.update_balances(
+        let (updated, result) = manager.update_balances(
             AccountAny::Cash(account),
             &InstrumentAny::CurrencyPair(instrument),
             &fill2,
         );
 
-        let account_after = cache
-            .borrow()
-            .account(&AccountId::new("SIM-001"))
-            .unwrap()
-            .clone();
-
-        if let AccountAny::Cash(cash) = account_after {
-            assert_eq!(cash.balance_total(Some(usd)), Some(initial_balance));
-        } else {
+        let AccountAny::Cash(cash) = updated else {
             panic!("Expected CashAccount");
-        }
+        };
+        assert_eq!(cash.balance_total(Some(usd)), Some(initial_balance));
+        assert!(cash.commissions().is_empty());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Cannot update cash account balance for fill 2: Cash account balance would \
+             become negative: -79920.00 USD (borrowing not allowed for SIM-001)"
+        );
     }
 
     #[rstest]
@@ -3524,7 +4277,7 @@ mod tests {
 
         let account = CashAccount::new(account_state, true, false);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
@@ -3627,7 +4380,7 @@ mod tests {
             None,
         ));
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -3682,14 +4435,14 @@ mod tests {
 
         let account = CashAccount::new(account_state, true, false);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
             .add_account(AccountAny::Cash(account.clone()))
             .unwrap();
 
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
 
         let mut order = OrderTestBuilder::new(OrderType::Market)
@@ -3731,6 +4484,7 @@ mod tests {
             &InstrumentAny::CurrencyPair(instrument),
             &fill,
         );
+        let state = state.unwrap();
 
         // Buy 100k at 0.80 → 80,000 USD cost, 20 USD commission, expect 919,980 USD
         let expected = Money::new(919_980.0, usd);
@@ -3772,9 +4526,9 @@ mod tests {
             None,
         );
         let account = CashAccount::new(account_state, true, false);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let mut instrument = currency_pair_btcusdt();
         instrument.size_increment = Quantity::from("0.005000");
         let instrument = InstrumentAny::CurrencyPair(instrument);
@@ -3798,6 +4552,7 @@ mod tests {
 
         let (updated, state) =
             manager.update_balances(AccountAny::Cash(account), &instrument, &fill);
+        let state = state.unwrap();
         let AccountAny::Cash(cash) = updated else {
             panic!("Expected CashAccount");
         };
@@ -3851,9 +4606,9 @@ mod tests {
         let original_balances = account.balances.clone();
         let original_commissions = account.commissions.clone();
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
         let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
 
@@ -3885,6 +4640,7 @@ mod tests {
 
         let (updated, state) =
             manager.update_balances(AccountAny::Margin(account), &instrument_any, &closing);
+        let state = state.unwrap();
 
         let AccountAny::Margin(margin) = updated else {
             panic!("Expected MarginAccount");
@@ -3894,6 +4650,115 @@ mod tests {
         assert_eq!(state.balances.len(), 1);
         assert_eq!(state.balances[0].total, Money::new(1_000_000.0, usd));
         assert_eq!(state.balances[0].free, Money::new(1_000_000.0, usd));
+    }
+
+    #[rstest]
+    #[case::long_fee(OrderSide::Buy, 1, false)]
+    #[case::short_fee(OrderSide::Sell, 1, false)]
+    #[case::long_rebate(OrderSide::Buy, -1, false)]
+    #[case::short_rebate(OrderSide::Sell, -1, false)]
+    #[case::long_increase_fee(OrderSide::Buy, 1, true)]
+    #[case::short_increase_rebate(OrderSide::Sell, -1, true)]
+    fn test_update_balances_matches_position_native_fee_rounding(
+        #[case] side: OrderSide,
+        #[case] fee_raw: i8,
+        #[case] increase: bool,
+        #[values(true, false)] single_currency: bool,
+    ) {
+        let usd = Currency::USD();
+        let initial = Money::from("100 USD");
+
+        let state = AccountState::new(
+            AccountId::new("SIM-001"),
+            AccountType::Margin,
+            vec![AccountBalance::new(initial, Money::zero(usd), initial)],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            single_currency.then_some(usd),
+        );
+        let mut account = AccountAny::Margin(MarginAccount::new(state, true));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let manager = AccountsManager::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+        );
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let scalar = Price::from("1").raw();
+        let precision = FIXED_PRECISION;
+        let opening_px = Price::from_raw(
+            scalar + if side == OrderSide::Buy { 1 } else { 2 },
+            precision,
+        );
+        let closing_px = Price::from_raw(
+            scalar + if side == OrderSide::Buy { 2 } else { 1 },
+            precision,
+        );
+        let opening = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(PositionId::new("P-NATIVE-FEE"))
+            .order_side(side)
+            .last_qty(Quantity::from(1))
+            .last_px(opening_px)
+            .commission(Money::zero(usd))
+            .build();
+        let mut position = Position::new(&instrument, opening.clone());
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+        let fee = Money::from_raw(fee_raw.into(), usd);
+        let mut fill = opening;
+        fill.last_qty = Quantity::from("0.5");
+        fill.last_px = closing_px;
+        fill.order_side = side.opposite();
+        fill.commission = Some(fee);
+        let mut balances = Vec::new();
+        let mut realized = Vec::new();
+
+        let mut legs = vec![(side.opposite(), Quantity::from("0.5"), fee)];
+        if increase {
+            legs.push((side, Quantity::from("0.5"), fee));
+        }
+
+        let closing_qty = if increase {
+            Quantity::from(1)
+        } else {
+            Quantity::from("0.5")
+        };
+
+        legs.push((side.opposite(), closing_qty, Money::zero(usd)));
+        for (index, (side, qty, commission)) in legs.into_iter().enumerate() {
+            fill.trade_id = TradeId::from(format!("T-NATIVE-FEE-{index}"));
+            fill.event_id = UUID4::new();
+            fill.order_side = side;
+            fill.last_qty = qty;
+            fill.commission = Some(commission);
+            let (updated, result) = manager.update_balances(account, &instrument, &fill);
+            result.unwrap();
+            account = updated;
+            position.try_apply(&fill).unwrap();
+            cache.borrow_mut().update_position(&position).unwrap();
+            balances.push(account.balance_total(Some(usd)).unwrap() - initial);
+            realized.push(position.realized_pnl.unwrap());
+        }
+
+        let gross = Money::from_raw(1, usd);
+
+        let total_fee = if increase { fee + fee } else { fee };
+        assert_eq!(balances, realized);
+        assert_eq!(balances.last(), Some(&(gross - total_fee)));
+
+        let AccountAny::Margin(account) = account else {
+            panic!("Expected MarginAccount");
+        };
+
+        assert_eq!(account.commission(&usd), Some(total_fee));
+        assert_eq!(position.quantity.as_decimal(), Decimal::ZERO);
+        assert_eq!(position.realized_pnl_remainder, Decimal::ZERO);
     }
 
     #[rstest]
@@ -3915,9 +4780,10 @@ mod tests {
             Some(usd),
         );
         let account = CashAccount::new(account_state, true, false);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let before = (account.balances(), account.commissions(), account.events());
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
         let fill = OrderFilledSpec::builder()
             .instrument_id(instrument.id())
@@ -3942,6 +4808,7 @@ mod tests {
             &InstrumentAny::CurrencyPair(instrument),
             &fill,
         );
+        assert!(state.is_err());
 
         let AccountAny::Cash(cash) = updated else {
             panic!("Expected CashAccount");
@@ -3951,7 +4818,7 @@ mod tests {
             Some(Money::new(1_000_000.0, usd))
         );
         assert!(cash.commissions().is_empty());
-        assert_eq!(state.balances[0].total, Money::new(1_000_000.0, usd));
+        assert_eq!((cash.balances(), cash.commissions(), cash.events()), before);
     }
 
     fn wallet_precision_pair(
@@ -4152,9 +5019,9 @@ mod tests {
     fn test_update_balance_multi_currency_market_debit_keeps_locked_balance() {
         let usd = Currency::USD();
         let account = multi_currency_cash_account_with_usd_locked(1_000.0, 200.0);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
         cache
             .borrow_mut()
@@ -4169,7 +5036,9 @@ mod tests {
         let mut account = AccountAny::Cash(account);
         let mut pnls = vec![Money::new(-100.0, usd)];
 
-        manager.update_balance_multi_currency(&mut account, &fill, &mut pnls);
+        manager
+            .update_balance_multi_currency(&mut account, &fill, &mut pnls)
+            .unwrap();
 
         match account {
             AccountAny::Cash(cash) => {
@@ -4186,9 +5055,9 @@ mod tests {
     fn test_update_balance_multi_currency_limit_debit_reduces_locked_balance() {
         let usd = Currency::USD();
         let account = multi_currency_cash_account_with_usd_locked(1_000.0, 200.0);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
         cache
             .borrow_mut()
@@ -4203,7 +5072,9 @@ mod tests {
         let mut account = AccountAny::Cash(account);
         let mut pnls = vec![Money::new(-100.0, usd)];
 
-        manager.update_balance_multi_currency(&mut account, &fill, &mut pnls);
+        manager
+            .update_balance_multi_currency(&mut account, &fill, &mut pnls)
+            .unwrap();
 
         match account {
             AccountAny::Cash(cash) => {
@@ -4220,9 +5091,9 @@ mod tests {
     fn test_update_balance_multi_currency_limit_debit_spills_from_locked_to_free() {
         let usd = Currency::USD();
         let account = multi_currency_cash_account_with_usd_locked(1_000.0, 50.0);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
         cache
             .borrow_mut()
@@ -4237,7 +5108,9 @@ mod tests {
         let mut account = AccountAny::Cash(account);
         let mut pnls = vec![Money::new(-100.0, usd)];
 
-        manager.update_balance_multi_currency(&mut account, &fill, &mut pnls);
+        manager
+            .update_balance_multi_currency(&mut account, &fill, &mut pnls)
+            .unwrap();
 
         match account {
             AccountAny::Cash(cash) => {
@@ -4254,9 +5127,9 @@ mod tests {
     fn test_update_balance_multi_currency_limit_debit_floors_locked_on_negative_total() {
         let usd = Currency::USD();
         let account = multi_currency_cash_account_with_usd_locked_and_borrowing(100.0, 50.0, true);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
         cache
             .borrow_mut()
@@ -4271,7 +5144,9 @@ mod tests {
         let mut account = AccountAny::Cash(account);
         let mut pnls = vec![Money::new(-200.0, usd)];
 
-        manager.update_balance_multi_currency(&mut account, &fill, &mut pnls);
+        manager
+            .update_balance_multi_currency(&mut account, &fill, &mut pnls)
+            .unwrap();
 
         match account {
             AccountAny::Cash(cash) => {
@@ -4288,9 +5163,9 @@ mod tests {
     fn test_update_balance_multi_currency_betting_limit_debit_keeps_locked_balance() {
         let gbp = Currency::GBP();
         let account = multi_currency_betting_account_with_gbp_locked(1_000.0, 200.0);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = betting();
         cache
             .borrow_mut()
@@ -4305,7 +5180,9 @@ mod tests {
         let mut account = AccountAny::Betting(account);
         let mut pnls = vec![Money::new(-100.0, gbp)];
 
-        manager.update_balance_multi_currency(&mut account, &fill, &mut pnls);
+        manager
+            .update_balance_multi_currency(&mut account, &fill, &mut pnls)
+            .unwrap();
 
         match account {
             AccountAny::Betting(betting_account) => {
@@ -4335,13 +5212,13 @@ mod tests {
         let aud = Currency::AUD();
         let usd = Currency::USD();
         let account = multi_currency_cash_account(true);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
             .add_account(AccountAny::Cash(account.clone()))
             .unwrap();
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
         let fill = buy_audusd_fill("10000", "0.80000", 20.0);
         let position = Position::new(
@@ -4379,13 +5256,13 @@ mod tests {
         let aud = Currency::AUD();
         let usd = Currency::USD();
         let account = multi_currency_cash_account(false);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
             .add_account(AccountAny::Cash(account.clone()))
             .unwrap();
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
         let fill = buy_audusd_fill("10000", "0.80000", 20.0);
         let position = Position::new(
@@ -4435,13 +5312,13 @@ mod tests {
             None,
         );
         let account = CashAccount::new(account_state, true, true);
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         cache
             .borrow_mut()
             .add_account(AccountAny::Cash(account.clone()))
             .unwrap();
-        let manager = AccountsManager::new(clock, cache.clone());
+        let manager = AccountsManager::new(clock, Rc::clone(&cache));
         let instrument = audusd_sim();
         // Buy AUD/USD on an AUD-only account: produces negative USD pnl on a missing currency,
         // which the documented Python-parity branch rejects even with `allow_borrowing=true`.
@@ -4510,7 +5387,7 @@ mod tests {
         // other, breaking `total == locked + free` and panicking `AccountBalance::new`.
         let usdt = Currency::USDT();
         let (mut account, total, locked) = large_locked_usdt_margin_account();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -4520,7 +5397,9 @@ mod tests {
         let pnl =
             Money::from_decimal(Decimal::from_str_exact("0.00000064").unwrap(), usdt).unwrap();
         let mut pnls = [pnl];
-        manager.update_balance_multi_currency(&mut account, &fill, &mut pnls);
+        manager
+            .update_balance_multi_currency(&mut account, &fill, &mut pnls)
+            .unwrap();
 
         let balances = account.balances();
         let balance = balances.get(&usdt).expect("USDT balance");
@@ -4538,7 +5417,7 @@ mod tests {
         // Regression for issue #4165: the commission branch had the same f64 round-trip drift.
         let usdt = Currency::USDT();
         let (mut account, total, locked) = large_locked_usdt_margin_account();
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -4550,7 +5429,9 @@ mod tests {
 
         // No PnL entries: only the commission branch runs.
         let mut pnls: [Money; 0] = [];
-        manager.update_balance_multi_currency(&mut account, &fill, &mut pnls);
+        manager
+            .update_balance_multi_currency(&mut account, &fill, &mut pnls)
+            .unwrap();
 
         let balances = account.balances();
         let balance = balances.get(&usdt).expect("USDT balance");
@@ -4582,7 +5463,7 @@ mod tests {
             None,
         );
         let mut account = AccountAny::Cash(CashAccount::new(account_state, true, false));
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -4590,7 +5471,9 @@ mod tests {
             .commission(Money::new(-1.0, usd))
             .build();
         let mut pnls: [Money; 0] = [];
-        manager.update_balance_multi_currency(&mut account, &fill, &mut pnls);
+        manager
+            .update_balance_multi_currency(&mut account, &fill, &mut pnls)
+            .unwrap();
 
         let AccountAny::Cash(cash) = account else {
             panic!("Expected CashAccount");
@@ -4684,7 +5567,7 @@ mod tests {
         account.set_leverage(instrument.id(), Decimal::ONE);
         let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -4728,6 +5611,49 @@ mod tests {
     }
 
     #[rstest]
+    #[case(OrderSide::Buy, "0.4", "1.20 USD")]
+    #[case(OrderSide::Sell, "0.4", "1.20 USD")]
+    #[case(OrderSide::Buy, "0.561", "1.68 USD")]
+    #[case(OrderSide::Sell, "0.561", "1.68 USD")]
+    fn test_update_positions_in_place_preserves_fractional_net_qty(
+        #[case] side: OrderSide,
+        #[case] qty: &str,
+        #[case] expected: &str,
+    ) {
+        let instrument = audusd_sim();
+        let instrument = InstrumentAny::CurrencyPair(instrument);
+        let mut account = build_margin_account_usd(1_000_000.0);
+        account.set_leverage(instrument.id(), Decimal::ONE);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+        let manager = AccountsManager::new(clock, cache);
+        let position = build_hedging_position(&instrument, side, qty, "100.00000", "P-MARGIN");
+        let state = manager
+            .update_positions_in_place(
+                &mut account,
+                &instrument,
+                vec![&position],
+                UnixNanos::default(),
+            )
+            .unwrap();
+        let expected = Money::from(expected);
+
+        assert_eq!(account.maintenance_margin(instrument.id()), expected);
+        assert_eq!(
+            account.balance_locked(Some(Currency::USD())),
+            Some(expected)
+        );
+        assert_eq!(
+            state.margins,
+            vec![MarginBalance::new(
+                Money::zero(Currency::USD()),
+                expected,
+                Some(instrument.id()),
+            )]
+        );
+    }
+
+    #[rstest]
     fn test_update_positions_in_place_net_zero_hedge_has_no_margin() {
         let usd = Currency::USD();
         let mut account = build_margin_account_usd(1_000_000.0);
@@ -4735,7 +5661,7 @@ mod tests {
         account.set_leverage(instrument.id(), Decimal::ONE);
         let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -4765,7 +5691,7 @@ mod tests {
         account.set_leverage(instrument.id(), Decimal::ONE);
         let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -4797,7 +5723,7 @@ mod tests {
         account.set_leverage(instrument.id(), Decimal::ONE);
         let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -4858,7 +5784,7 @@ mod tests {
         account.set_leverage(instrument.id(), Decimal::ONE);
         let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -4917,7 +5843,7 @@ mod tests {
             Some(instrument.id()),
         ));
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -4950,7 +5876,7 @@ mod tests {
         account.set_leverage(instrument.id(), Decimal::ONE);
         let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -5042,7 +5968,7 @@ mod tests {
             let mut account = build_margin_account_usd(1_000_000.0);
             account.set_leverage(instrument.id(), Decimal::ONE);
 
-            let clock = Rc::new(RefCell::new(TestClock::new()));
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
             let cache = Rc::new(RefCell::new(Cache::new(None, None)));
             let manager = AccountsManager::new(clock, cache);
 
@@ -5092,7 +6018,7 @@ mod tests {
         account.set_leverage(instrument.id(), Decimal::ONE);
         let instrument_any = InstrumentAny::CurrencyPair(instrument);
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 
@@ -5128,7 +6054,7 @@ mod tests {
         let instrument = audusd_sim();
         let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         add_usdeur_quote(&cache, "0.90000", "1.10000");
         let manager = AccountsManager::new(clock, cache);
@@ -5158,7 +6084,7 @@ mod tests {
         account.set_leverage(instrument.id(), Decimal::ONE);
         let instrument_any = InstrumentAny::CurrencyPair(instrument.clone());
 
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);
 

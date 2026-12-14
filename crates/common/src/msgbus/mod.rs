@@ -64,7 +64,7 @@ use nautilus_model::defi::{Block, Pool, PoolFeeCollect, PoolFlash, PoolLiquidity
 use nautilus_model::{
     data::{
         Bar, FundingRateUpdate, GreeksData, IndexPriceUpdate, MarkPriceUpdate, OrderBookDeltas,
-        OrderBookDepth10, QuoteTick, TradeTick,
+        OrderBookDepth, QuoteTick, TradeTick,
         option_chain::{OptionChainSlice, OptionGreeks},
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, PositionEvent},
@@ -85,7 +85,8 @@ pub use self::{
     },
     config::MessageBusConfig,
     core::{MessageBus, Subscription},
-    message::{BusMessage, BusPayloadCategory, BusPayloadType},
+    external::{current_external_source, republish_pending_external_response},
+    message::{BusMessage, BusMessageSource, BusPayloadCategory, BusPayloadType},
     mstr::{Endpoint, MStr, Pattern, Topic},
     switchboard::MessagingSwitchboard,
     typed_endpoints::{EndpointMap, IntoEndpointMap},
@@ -111,6 +112,7 @@ pub(super) const HANDLER_BUFFER_CAP: usize = 64;
 thread_local! {
     pub(super) static MESSAGE_BUS: RefCell<Option<Rc<RefCell<MessageBus>>>> = const { RefCell::new(None) };
     pub(super) static HAS_EXTERNAL_EGRESS: Cell<bool> = const { Cell::new(false) };
+    pub(super) static HAS_EXTERNAL_DATA_INGRESS: Cell<bool> = const { Cell::new(false) };
     pub(super) static SUPPRESS_EXTERNAL_DEPTH: Cell<u32> = const { Cell::new(0) };
 
     pub(super) static ANY_HANDLERS: RefCell<SmallVec<[ShareableMessageHandler; HANDLER_BUFFER_CAP]>> =
@@ -118,7 +120,7 @@ thread_local! {
 
     pub(super) static DELTAS_HANDLERS: RefCell<SmallVec<[TypedHandler<OrderBookDeltas>; HANDLER_BUFFER_CAP]>> =
         RefCell::new(SmallVec::new());
-    pub(super) static DEPTH10_HANDLERS: RefCell<SmallVec<[TypedHandler<OrderBookDepth10>; HANDLER_BUFFER_CAP]>> =
+    pub(super) static DEPTH_HANDLERS: RefCell<SmallVec<[TypedHandler<OrderBookDepth>; HANDLER_BUFFER_CAP]>> =
         RefCell::new(SmallVec::new());
     pub(super) static BOOK_HANDLERS: RefCell<SmallVec<[TypedHandler<OrderBook>; HANDLER_BUFFER_CAP]>> =
         RefCell::new(SmallVec::new());
@@ -198,6 +200,7 @@ impl Drop for SuppressExternalGuard {
 /// Sets the thread-local message bus, replacing any existing one.
 pub fn set_message_bus(msgbus: Rc<RefCell<MessageBus>>) {
     HAS_EXTERNAL_EGRESS.with(|flag| flag.set(msgbus.borrow().has_external_egress()));
+    HAS_EXTERNAL_DATA_INGRESS.with(|flag| flag.set(msgbus.borrow().has_external_data_ingress()));
     MESSAGE_BUS.with(|bus| {
         *bus.borrow_mut() = Some(msgbus);
     });

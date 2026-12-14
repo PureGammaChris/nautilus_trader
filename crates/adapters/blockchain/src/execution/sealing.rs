@@ -42,7 +42,7 @@ pub(crate) const MAX_SIGNED_TRANSACTION_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_SEALED_TRANSACTION_BYTES: usize =
     ENVELOPE_HEADER_LEN + MAX_SIGNED_TRANSACTION_BYTES + TAG_LEN;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PayloadContext {
     pub deployment_id: String,
     pub chain_id: u32,
@@ -52,7 +52,7 @@ pub(crate) struct PayloadContext {
     pub transaction_hash: B256,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PayloadPolicy {
     pub chain_id: u32,
     pub signer: Address,
@@ -115,6 +115,10 @@ impl PayloadKeySet {
         Self::from_key_bytes(active, retired, deployment_id.to_string()).map(Some)
     }
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "owns the active key so its bytes are zeroized before returning"
+    )]
     fn from_key_bytes(
         active: Zeroizing<[u8; 32]>,
         retired: Vec<Zeroizing<[u8; 32]>>,
@@ -415,7 +419,7 @@ fn parse_envelope(envelope: &[u8]) -> anyhow::Result<ParsedEnvelope<'_>> {
         envelope[0]
     );
 
-    let key_id = envelope[1..1 + KEY_ID_LEN]
+    let key_id = envelope[1..=KEY_ID_LEN]
         .try_into()
         .expect("fixed key ID slice length");
     let nonce_start = 1 + KEY_ID_LEN;

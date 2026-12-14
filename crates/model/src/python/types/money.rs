@@ -31,10 +31,13 @@ use super::fixed::{
 };
 use crate::types::{Currency, Money, fixed::raw_scale, money::MoneyRaw};
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl Money {
     /// Represents an amount of money in a specified currency denomination.
+    ///
+    /// The currency precision supplies default rounding and minimum display precision.
+    /// Exact constructors and raw construction retain finer native fixed-point amounts.
     ///
     /// - `MONEY_MAX` - Maximum representable money amount
     /// - `MONEY_MIN` - Minimum representable money amount
@@ -62,6 +65,7 @@ impl Money {
                     self.currency.code, other_money.currency.code
                 )));
             }
+
             let result = match op {
                 CompareOp::Eq => self.eq(&other_money),
                 CompareOp::Ne => self.ne(&other_money),
@@ -70,6 +74,7 @@ impl Money {
                 CompareOp::Le => self.le(&other_money),
                 CompareOp::Lt => self.lt(&other_money),
             };
+
             result.into_py_any(py)
         } else {
             Ok(py.NotImplemented())
@@ -390,8 +395,8 @@ impl Money {
         self.raw() / scale
     }
 
-    fn __float__(&self) -> f64 {
-        self.as_f64()
+    fn __float__(&self) -> PyResult<f64> {
+        self.as_f64_checked()
     }
 
     #[pyo3(signature = (ndigits=None))]
@@ -466,6 +471,43 @@ impl Money {
         Self::from_str(value).map_err(to_pyvalue_err)
     }
 
+    /// Creates money without rounding to the currency precision.
+    ///
+    /// The native fixed-point scale limits the amount precision. The currency
+    /// identity and its default precision remain unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the currency precision is invalid, the amount loses precision at the
+    /// native scale, or the amount exceeds money bounds.
+    #[staticmethod]
+    #[pyo3(name = "from_decimal_exact")]
+    fn py_from_decimal_exact(
+        #[gen_stub(override_type(type_repr = "decimal.Decimal", imports = ("decimal",)))]
+        value: &Bound<'_, PyAny>,
+        currency: Currency,
+    ) -> PyResult<Self> {
+        let decimal_type = value.py().import("decimal")?.getattr("Decimal")?;
+        if !value.is_instance(&decimal_type)? {
+            return Err(to_pytype_err("value must be a Decimal"));
+        }
+
+        let amount = value.str()?;
+        Self::from_decimal_str_exact(&amount.to_cow()?, currency).map_err(to_pyvalue_err)
+    }
+
+    /// Parses an amount and currency without rounding to the currency precision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the input is invalid, its currency is unknown, or its amount
+    /// is not exactly representable at the native scale within money bounds.
+    #[staticmethod]
+    #[pyo3(name = "from_str_exact")]
+    fn py_from_str_exact(value: &str) -> PyResult<Self> {
+        Self::from_str_exact(value).map_err(to_pyvalue_err)
+    }
+
     /// Returns `true` if the value of this instance is zero.
     #[pyo3(name = "is_zero")]
     fn py_is_zero(&self) -> bool {
@@ -479,14 +521,17 @@ impl Money {
     }
 
     /// Returns the value of this instance as a `Decimal`.
+    ///
+    /// Preserves stored fractional digits beyond the currency precision. Values whose
+    /// significant digits exceed the 96-bit mantissa of Rust `Decimal` can lose scale during conversion.
     #[pyo3(name = "as_decimal")]
     fn py_as_decimal(&self) -> Decimal {
         self.as_decimal()
     }
 
     #[pyo3(name = "as_double")]
-    fn py_as_double(&self) -> f64 {
-        self.as_f64()
+    fn py_as_double(&self) -> PyResult<f64> {
+        self.as_f64_checked()
     }
 
     #[pyo3(name = "to_formatted_str")]
@@ -506,6 +551,7 @@ impl Money {
                 other.currency.code, self.currency.code
             )));
         }
+
         Ok(self.checked_add(other))
     }
 
@@ -521,6 +567,7 @@ impl Money {
                 other.currency.code, self.currency.code
             )));
         }
+
         Ok(self.checked_sub(other))
     }
 }
@@ -532,6 +579,7 @@ fn check_money_currency(lhs: &Money, rhs: &Money) -> PyResult<()> {
             lhs.currency.code, rhs.currency.code
         )));
     }
+
     Ok(())
 }
 
@@ -574,11 +622,13 @@ mod tests {
             "Test fixed precision",
             CurrencyType::Crypto,
         );
+
         let expected_max: MoneyRaw = if cfg!(feature = "high-precision") {
             17_014_118_346_046
         } else {
             9_223_372_036
         };
+
         let expected_min = -expected_max;
 
         assert_eq!(
@@ -601,6 +651,7 @@ mod tests {
             "Test 18dp",
             CurrencyType::Crypto,
         );
+
         let money = Money::from_raw(1_999_999_999_999_999_999, currency);
 
         assert_eq!(money.__int__(), 1);
@@ -638,11 +689,13 @@ mod tests {
                 "Test currency",
                 CurrencyType::Crypto,
             );
+
             let money = Money::py_zero(currency).unwrap();
             let invalid_precision = max_precision + 1;
             let mut invalid_currency = currency;
             invalid_currency.precision = invalid_precision;
             let precision_error = Money::py_zero(invalid_currency).unwrap_err();
+
             let precision_name = if cfg!(feature = "defi") {
                 "WEI_PRECISION"
             } else {

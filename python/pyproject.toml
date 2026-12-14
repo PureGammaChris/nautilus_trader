@@ -1,15 +1,15 @@
 [project]
 name = "nautilus-trader"
-version = "2.0.0rc6"
+version = "2.0.0rc11"
 description = "Production-grade Rust-native trading engine with deterministic event-driven architecture"
 authors = [{ name = "Nautech Systems", email = "info@nautechsystems.io" }]
 classifiers = [
   "Operating System :: OS Independent",
-  "Development Status :: 4 - Beta",
+  "Development Status :: 5 - Production/Stable",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Programming Language :: Rust",
   "Topic :: Software Development :: Libraries",
   "Topic :: Scientific/Engineering",
@@ -22,15 +22,15 @@ classifiers = [
 license = "LGPL-3.0-only"
 license-files = ["LICENSE"]
 readme = "../README.md"
-requires-python = ">=3.12,<3.15"
+requires-python = ">=3.13,<3.16"
 dependencies = []
 
 [project.optional-dependencies]
 visualization = [
   "pandas>=2.3.3,<4.0.0",
-  "plotly>=7.0.0,<8.0.0",
-  "kaleido>=1.4.0,<2.0.0",
-  "simplejson>=4.1.2,<5.0.0",
+  "plotly>=7.2.0,<8.0.0",
+  "kaleido>=1.5.2,<2.0.0",
+  "simplejson>=4.3.0,<5.0.0",
 ]
 
 [project.urls]
@@ -40,7 +40,7 @@ docs = "https://nautilustrader.io/docs"
 
 [build-system]
 # Keep the maturin pin exact; scripts/maturin-version.bash uses it for CI wheel builds.
-requires = ["maturin==1.15.0", "patchelf"]
+requires = ["maturin==1.16.0", "patchelf"]
 build-backend = "maturin"
 
 [tool.maturin]
@@ -50,9 +50,8 @@ python-source = "."
 features = [
   "extension-module",
   "arrow",
-  "betfair",
   "high-precision",
-  "mimalloc",
+  "nautilus-pyo3/mimalloc",
   "redis",
   "postgres",
   "defi",
@@ -64,10 +63,13 @@ strip = false
 include = ["**/*.pyi"]
 
 [tool.uv]
-required-version = ">=0.12,<0.13"
-environments = ["sys_platform != 'win32' or platform_machine == 'AMD64'"]
+required-version = ">=0.13,<0.14"
+environments = [
+  "sys_platform == 'linux'",
+  "sys_platform == 'darwin'",
+  "sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
 exclude-newer = "7 days"
-exclude-newer-package = { ruff = "2026-09-11T00:00:00Z" }
 # Block sdist builds for every third-party package in python/uv.lock so
 # unexpected loss of wheel publishing fails `uv lock` instead of silently
 # building from source. Kept in sync with python/uv.lock by
@@ -105,13 +107,15 @@ no-build-package = [
   "myst-parser",
   "narwhals",
   "numpy",
-  "orjson",
   "packaging",
   "pandas",
   "platformdirs",
   "plotly",
   "pluggy",
+  "polars",
+  "polars-runtime-32",
   "psutil",
+  "pyarrow",
   "pygments",
   "pytest",
   "pytest-asyncio",
@@ -125,7 +129,6 @@ no-build-package = [
   "roman-numerals",
   "ruff",
   "simplejson",
-  "six",
   "snowballstemmer",
   "soupsieve",
   "sphinx",
@@ -147,25 +150,27 @@ no-build-package = [
 ]
 
 [dependency-groups]
-dev = ["maturin==1.15.0", "ruff>=0.16.7", "ty>=0.0.79"]
+dev = ["maturin==1.16.0", "ruff>=0.17.6", "ty>=0.0.115"]
 test = [
-  "pytest>=9.1.1",
-  "pytest-asyncio>=1.4.0",
+  "pyarrow>=26.0.1",
+  "polars",
+  "pytest>=9.2.0",
+  "pytest-asyncio>=1.5.0",
   "pytest-cov>=7.1.0",
   "pytest-memray>=1.10.0; sys_platform == 'darwin' or sys_platform == 'linux'",
   "pytest-xdist[psutil]>=3.8.0",
-  "uvicorn>=0.52.4",
-  "uvloop>=0.22.1; sys_platform != 'win32'",
+  "uvicorn>=0.55.0",
+  "uvloop>=0.23.0; sys_platform != 'win32'",
 ]
 docs = [
   "furo==2025.12.19",
   "linkify-it-py>=2.1.0,<3.0.0",
-  "myst-parser>=5.1.0,<6.0.0",
+  "myst-parser>=5.2.0,<6.0.0",
   "sphinx-comments>=0.0.3,<1.0.0",
 ]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py313"
 line-length = 100
 exclude = [
   "stubs/**",
@@ -183,7 +188,15 @@ exclude = [
 preview = true
 explicit-preview-rules = true
 select = ["ALL"]
-extend-select = ["PLW1514"]
+extend-select = [
+  "E301", # Blank lines between methods
+  "E302", # Blank lines before top-level definitions
+  "E303", # Consecutive blank lines
+  "E304", # Decorators stay attached to definitions
+  "E305", # Blank lines after top-level definitions
+  "E306", # Blank lines before nested definitions
+  "PLW1514",
+]
 
 ignore = [
   "COM812", # Ruff formatter controls trailing commas
@@ -208,6 +221,54 @@ unfixable = ["E4", "E501", "UP006", "UP035"]
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 
 [tool.ruff.lint.per-file-ignores]
+"python/nautilus_trader/model/custom.py" = [
+  "ANN001",
+  "ANN002",
+  "ANN003",
+  "ANN201",
+  "ANN202",
+  "ANN401",
+  "ARG001",
+  "D100",
+  "N807",
+  "PLC0415",
+  "PLR0915",
+]
+"nautilus_trader/model/custom.py" = [
+  "ANN001",
+  "ANN002",
+  "ANN003",
+  "ANN201",
+  "ANN202",
+  "ANN401",
+  "ARG001",
+  "D100",
+  "N807",
+  "PLC0415",
+  "PLR0915",
+]
+"python/nautilus_trader/persistence/catalog_to_df.py" = [
+  "ANN401",
+  "D101",
+  "D105",
+  "D107",
+  "FBT001",
+  "FBT002",
+  "PLC0415",
+  "PLR0913",
+  "PLR0917",
+]
+"nautilus_trader/persistence/catalog_to_df.py" = [
+  "ANN401",
+  "D101",
+  "D105",
+  "D107",
+  "FBT001",
+  "FBT002",
+  "PLC0415",
+  "PLR0913",
+  "PLR0917",
+]
 "nautilus_trader/**/*.pyi" = [
   "A002",
   "ANN401",
@@ -215,11 +276,12 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
   "D",
   "E501",
   "F401",
+  "ICN001",
   "N802",
   "PYI011",
   "RUF002",
   "RUF100",
-] # Generated stubs mirror Rust API names and types; E501 stays in the generator header too
+] # Generated stubs mirror Rust API names, types, and imports; E501 stays in the generator header too
 "nautilus_trader/adapters/*/__init__.py" = [
   "F405",
 ] # Adapter facades re-export star-imported names in __all__
@@ -230,6 +292,7 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
   "D",
   "E501",
   "F401",
+  "ICN001",
   "N802",
   "PYI011",
   "RUF002",
@@ -251,17 +314,17 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
   "S101",
   "T20",
 ] # TODO: Remove Jupytext exemptions as these guides are updated
-"docs/tutorials/**/*.py" = [
+# Jupytext prose replaces module headers; standalone lessons are not packages
+"docs/tutorials/**/*.py" = ["CPY001", "D100", "INP001"]
+"docs/tutorials/{assets/**/*.py,backtest_fx_bars.py,backtest_orderbook_binance.py,backtest_orderbook_bybit.py,ema_cross.py,orderbook_data.py}" = [
   "ANN001",
   "B018",
-  "CPY001",
   "D",
   "E402",
   "E501",
   "ERA001",
   "FBT002",
   "I001",
-  "INP001",
   "N806",
   "PLR0913",
   "PLR0917",
@@ -270,7 +333,7 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
   "S101",
   "T20",
   "TC003",
-] # TODO: Remove Jupytext exemptions as these tutorials are updated
+] # TODO: Remove legacy exemptions as these tutorials are updated
 "docs/how_to/**/*.py" = [
   "B018",
   "CPY001",
@@ -323,6 +386,9 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
   "TD003",
 ] # Optional timer demo is left commented on purpose
 "examples/live/interactive_brokers/_common.py" = ["S603"]
+"examples/live/interactive_brokers/notebooks/**/*.py" = [
+  "ERA001",
+] # Jupytext notebook headers are not commented-out code
 "examples/live/polymarket/updown_smoke_tester.py" = ["TRY004"]
 "tests/**/*.py" = [
   "A002",
@@ -427,8 +493,10 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 ".pre-commit-hooks/check_pyo3_names.py" = ["PLR0912", "PLR0915", "S603", "T201"]
 "scripts/check-example-imports.py" = ["T201"]
 "scripts/check-markdown-tables.py" = ["INP001"]
+"scripts/update-clippy-allowances.py" = ["INP001"]
 "scripts/extract-doc-links.py" = ["INP001"]
 "scripts/security-audit.py" = ["INP001"]
+"test_data/nautilus/catalog_1_231_0/generate.py" = ["INP001", "S101", "T201"]
 "scripts/ci/check_commit_message.py" = ["S603", "T201"]
 "scripts/ci/test_*.py" = [
   "S101",
@@ -437,7 +505,7 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
   "S603",
   "T201",
 ] # Tests can use asserts and mock credentials
-"crates/adapters/*/tests/oracle-py/generate_oracle.py" = [
+"scripts/oracle-py/*/generate_oracle.py" = [
   "PLR0913",
   "PLR0917",
   "SLF001",

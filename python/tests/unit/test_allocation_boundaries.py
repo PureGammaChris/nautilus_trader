@@ -22,13 +22,10 @@ from pathlib import Path
 
 import pytest
 
-from nautilus_trader.adapters.bitmex import BitmexExecutionClientConfig
-from nautilus_trader.adapters.bitmex import CancelBroadcaster
-from nautilus_trader.adapters.bitmex import SubmitBroadcaster
 from nautilus_trader.adapters.tardis import stream_tardis_batched_deltas
 from nautilus_trader.adapters.tardis import stream_tardis_deltas
-from nautilus_trader.adapters.tardis import stream_tardis_depth10_from_snapshot5
-from nautilus_trader.adapters.tardis import stream_tardis_depth10_from_snapshot25
+from nautilus_trader.adapters.tardis import stream_tardis_depth_from_snapshot5
+from nautilus_trader.adapters.tardis import stream_tardis_depth_from_snapshot25
 from nautilus_trader.adapters.tardis import stream_tardis_funding_rates
 from nautilus_trader.adapters.tardis import stream_tardis_options_chain
 from nautilus_trader.adapters.tardis import stream_tardis_quotes
@@ -48,7 +45,6 @@ from tests.providers import TestInstrumentProvider
 
 PRICE_LIST_TICKS_MAX = 100_000
 TARDIS_CHUNK_SIZE_MAX = 1_000_000
-BITMEX_POOL_SIZE_MAX = 16
 BACKTEST_CHUNK_SIZE_MAX = 1_000_000
 CACHE_DATA_CAPACITY_MAX = 1_000_000
 HURST_VPIN_WINDOW_MAX = 16_384
@@ -60,8 +56,8 @@ TARDIS_STREAM_FUNCTIONS = (
     stream_tardis_quotes,
     stream_tardis_options_chain,
     stream_tardis_trades,
-    stream_tardis_depth10_from_snapshot5,
-    stream_tardis_depth10_from_snapshot25,
+    stream_tardis_depth_from_snapshot5,
+    stream_tardis_depth_from_snapshot25,
     stream_tardis_funding_rates,
 )
 
@@ -74,6 +70,7 @@ def _backtest_config(chunk_size: int) -> BacktestRunConfig:
         book_type=BookType.L1_MBP,
         starting_balances=["1_000_000 USD"],
     )
+
     return BacktestRunConfig(venues=[venue], data=[], chunk_size=chunk_size)
 
 
@@ -101,9 +98,11 @@ def test_price_list_boundaries(method_name: str) -> None:
     assert method(1.0, 0) == []
     assert len(method(1.0, 100)) == 100
     assert len(method(1.0, PRICE_LIST_TICKS_MAX)) == PRICE_LIST_TICKS_MAX
+
     for value in (PRICE_LIST_TICKS_MAX + 1, sys.maxsize, USIZE_MAX):
         with pytest.raises(ValueError, match="num_ticks"):
             method(1.0, value)
+
     for value in (-1, USIZE_MAX + 1):
         with pytest.raises(OverflowError):
             method(1.0, value)
@@ -117,6 +116,7 @@ def test_tardis_stream_rejects_invalid_chunk_sizes(stream_function: object) -> N
     for value in (0, TARDIS_CHUNK_SIZE_MAX + 1, sys.maxsize, USIZE_MAX):
         with pytest.raises(ValueError, match="chunk_size"):
             stream_function("missing.csv", chunk_size=value)
+
     for value in (-1, USIZE_MAX + 1):
         with pytest.raises(OverflowError):
             stream_function("missing.csv", chunk_size=value)
@@ -139,56 +139,6 @@ def test_tardis_quote_stream_accepts_supported_chunk_sizes(tmp_path: Path, chunk
     assert len(next(stream)) == 1
 
 
-@pytest.mark.parametrize("broadcaster", [SubmitBroadcaster, CancelBroadcaster])
-def test_bitmex_broadcaster_pool_boundaries(broadcaster: type) -> None:
-    """
-    Test direct BitMEX broadcaster pool boundaries.
-    """
-    minimum = broadcaster(1, api_key="test", api_secret="test")
-    normal = broadcaster(8, api_key="test", api_secret="test")
-    maximum = broadcaster(BITMEX_POOL_SIZE_MAX, api_key="test", api_secret="test")
-
-    assert minimum.get_metrics()["total_clients"] == 1
-    assert normal.get_metrics()["total_clients"] == 8
-    assert maximum.get_metrics()["total_clients"] == BITMEX_POOL_SIZE_MAX
-    for value in (0, BITMEX_POOL_SIZE_MAX + 1, sys.maxsize, USIZE_MAX):
-        with pytest.raises(ValueError, match="pool_size"):
-            broadcaster(value)
-    for value in (-1, USIZE_MAX + 1):
-        with pytest.raises(OverflowError):
-            broadcaster(value)
-
-
-def test_bitmex_execution_pool_boundaries() -> None:
-    """
-    Test BitMEX execution broadcaster pool boundaries.
-    """
-    for submitter_pool_size, canceller_pool_size in (
-        (1, 1),
-        (8, 8),
-        (BITMEX_POOL_SIZE_MAX - 1, 1),
-        (1, BITMEX_POOL_SIZE_MAX - 1),
-    ):
-        config = BitmexExecutionClientConfig(
-            submitter_pool_size=submitter_pool_size,
-            canceller_pool_size=canceller_pool_size,
-        )
-        assert config.submitter_pool_size == submitter_pool_size
-        assert config.canceller_pool_size == canceller_pool_size
-    for field in ("submitter_pool_size", "canceller_pool_size"):
-        for value in (0, BITMEX_POOL_SIZE_MAX + 1, sys.maxsize, USIZE_MAX):
-            with pytest.raises(ValueError, match=field):
-                BitmexExecutionClientConfig(**{field: value})
-        for value in (-1, USIZE_MAX + 1):
-            with pytest.raises(OverflowError):
-                BitmexExecutionClientConfig(**{field: value})
-    with pytest.raises(ValueError, match="combined_pool_size"):
-        BitmexExecutionClientConfig(
-            submitter_pool_size=BITMEX_POOL_SIZE_MAX,
-            canceller_pool_size=1,
-        )
-
-
 def test_backtest_chunk_size_boundaries() -> None:
     """
     Test backtest streaming chunk size boundaries.
@@ -196,18 +146,20 @@ def test_backtest_chunk_size_boundaries() -> None:
     assert _backtest_config(1).chunk_size == 1
     assert _backtest_config(100_000).chunk_size == 100_000
     assert _backtest_config(BACKTEST_CHUNK_SIZE_MAX).chunk_size == BACKTEST_CHUNK_SIZE_MAX
+
     for value in (0, BACKTEST_CHUNK_SIZE_MAX + 1, sys.maxsize, USIZE_MAX):
         with pytest.raises(ValueError, match="chunk_size"):
             _backtest_config(value)
+
     for value in (-1, USIZE_MAX + 1):
         with pytest.raises(OverflowError):
             _backtest_config(value)
 
 
-@pytest.mark.parametrize("field", ["tick_capacity", "bar_capacity"])
+@pytest.mark.parametrize("field", ["data_capacity", "bar_capacity"])
 def test_cache_capacity_boundaries(field: str) -> None:
     """
-    Test cache tick and bar capacity boundaries.
+    Test cache data and bar capacity boundaries.
     """
     assert getattr(CacheConfig(**{field: 1}), field) == 1
     assert getattr(CacheConfig(**{field: 200_000}), field) == 200_000
@@ -218,6 +170,7 @@ def test_cache_capacity_boundaries(field: str) -> None:
     for value in (0, CACHE_DATA_CAPACITY_MAX + 1, sys.maxsize, USIZE_MAX):
         with pytest.raises(ValueError, match=field):
             CacheConfig(**{field: value})
+
     for value in (-1, USIZE_MAX + 1):
         with pytest.raises(OverflowError):
             CacheConfig(**{field: value})
@@ -238,6 +191,7 @@ def test_hurst_vpin_window_boundaries(field: str) -> None:
     for value in (0, HURST_VPIN_WINDOW_MAX + 1, sys.maxsize, USIZE_MAX):
         with pytest.raises(ValueError, match=field):
             _hurst_vpin_config(**{field: value})
+
     for value in (-1, USIZE_MAX + 1):
         with pytest.raises(OverflowError):
             _hurst_vpin_config(**{field: value})
@@ -249,7 +203,6 @@ def test_invalid_allocation_sizes_do_not_abort_subprocess() -> None:
     """
     code = """
 import sys
-from nautilus_trader.adapters.bitmex import BitmexExecutionClientConfig
 from nautilus_trader.adapters.tardis import stream_tardis_quotes
 from nautilus_trader.config import BacktestRunConfig, CacheConfig
 from nautilus_trader.model import BarType, InstrumentId, Quantity
@@ -259,9 +212,8 @@ from nautilus_trader.trading import HurstVpinDirectionalConfig
 calls = (
     lambda: TestInstrumentProvider.audusd_sim().next_bid_prices(1.0, sys.maxsize),
     lambda: stream_tardis_quotes('missing.csv', chunk_size=sys.maxsize),
-    lambda: BitmexExecutionClientConfig(submitter_pool_size=sys.maxsize),
     lambda: BacktestRunConfig(venues=[], data=[], chunk_size=sys.maxsize),
-    lambda: CacheConfig(tick_capacity=sys.maxsize),
+    lambda: CacheConfig(data_capacity=sys.maxsize),
     lambda: HurstVpinDirectionalConfig(
         instrument_id=InstrumentId.from_str('BTCUSDT.BINANCE'),
         bar_type=BarType.from_str('BTCUSDT.BINANCE-1-MINUTE-LAST-EXTERNAL'),

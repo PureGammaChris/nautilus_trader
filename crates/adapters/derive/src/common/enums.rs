@@ -25,8 +25,12 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
 
 /// Derive network selector. Drives REST/WS URLs and per-network protocol
 /// constants (`DOMAIN_SEPARATOR`, module addresses).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.derive")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -37,10 +41,6 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.derive")
 )]
 pub enum DeriveEnvironment {
     /// Production environment.
@@ -57,22 +57,22 @@ impl DeriveEnvironment {
     }
 }
 
-/// Wire-level instrument type returned by `public/get_instruments` and used as
+/// Wire-level instrument type returned by `public/get_all_instruments` and used as
 /// the `instrument_type` filter on listing endpoints and WS channel names like
 /// `trades.{instrument_type}.{currency}`.
 #[derive(
-    Debug,
     Clone,
     Copy,
+    Debug,
     PartialEq,
     Eq,
     Hash,
+    AsRefStr,
+    Display,
+    EnumIter,
+    EnumString,
     Serialize,
     Deserialize,
-    Display,
-    EnumString,
-    AsRefStr,
-    EnumIter,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -93,7 +93,7 @@ pub enum DeriveInstrumentType {
 /// `private/get_collaterals`). The variants line up byte-for-byte with
 /// [`DeriveInstrumentType`] but the venue treats it as a distinct field.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, EnumIter,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Display, EnumIter, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -111,7 +111,7 @@ pub enum DeriveAssetType {
 
 /// Order side (`direction` field on the venue API).
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -120,9 +120,9 @@ pub enum DeriveOrderSide {
     Sell,
 }
 
-/// Order type accepted by `private/order` and `private/trigger_order`.
+/// Order type accepted by `private/order`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -134,9 +134,9 @@ pub enum DeriveOrderType {
     Unknown,
 }
 
-/// Trigger side accepted by `private/trigger_order`.
+/// Trigger side accepted by `private/order`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -150,9 +150,9 @@ pub enum DeriveTriggerType {
     Unknown,
 }
 
-/// Trigger price source accepted by `private/trigger_order`.
+/// Trigger price source accepted by `private/order`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -169,7 +169,7 @@ pub enum DeriveTriggerPriceType {
 /// Order lifecycle status reported by `private/get_orders`,
 /// `private/get_order_history`, and the WS `{subaccount_id}.orders` channel.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -188,11 +188,14 @@ pub enum DeriveOrderStatus {
     Untriggered,
     /// Algorithmic parent order active on the venue.
     AlgoActive,
+    /// Unmodeled response status; domain conversion rejects it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Time-in-force flag accepted by `private/order`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -212,7 +215,7 @@ pub enum DeriveTimeInForce {
 
 /// Option kind parsed from the `instrument_name` suffix (e.g. `-C` or `-P`).
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 pub enum DeriveOptionKind {
     /// Call option.
@@ -231,7 +234,7 @@ pub enum DeriveOptionKind {
 /// `ValidationFailed` is present in the SDK enum but absent from the public
 /// JSON schema; included here for round-trip fidelity against SDK responses.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 pub enum DeriveOrderCancelReason {
     /// No cancel reason (open or finished without cancellation).
@@ -301,7 +304,7 @@ pub enum DeriveOrderCancelReason {
 /// [`DeriveOrderCancelReason`] but emits `rfq_no_longer_open` instead of
 /// `ioc_or_market_partial_fill`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 pub enum DeriveRfqCancelReason {
     /// No cancel reason.
@@ -348,7 +351,7 @@ pub enum DeriveRfqCancelReason {
 
 /// Role of the user in a trade (`liquidity_role` field).
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -362,36 +365,10 @@ pub enum DeriveLiquidityRole {
     Unknown,
 }
 
-/// Blockchain transaction lifecycle status (`tx_status` field on trades,
-/// deposits, withdrawals, transfers, and liquidation history).
-///
-/// Deliberately strict (no `Unknown` fallback): settlement status gates fill
-/// emission, and a new reverted-class status decoded as a catch-all would
-/// emit a fill for a trade that never settled. An unknown status fails the
-/// row, which trade-history salvage degrades to a logged skip.
+/// Known Derive margin model labels. Subaccount snapshots preserve the
+/// returned margin type as an open string.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
-)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
-pub enum DeriveTxStatus {
-    /// Transaction queued, not yet broadcast.
-    Requested,
-    /// Broadcast on-chain, awaiting confirmation.
-    Pending,
-    /// Confirmed and applied.
-    Settled,
-    /// Reverted on-chain.
-    Reverted,
-    /// Superseded or dropped without being applied.
-    Ignored,
-}
-
-/// Subaccount margining mode. Returned by `private/get_subaccount`. Subaccount
-/// creation accepts only [`Sm`](Self::Sm) and [`Pm`](Self::Pm); `Pm2` appears
-/// only as a read value when an account has migrated to PMRM v2.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 pub enum DeriveMarginType {
     /// Standard Margin.
@@ -402,7 +379,7 @@ pub enum DeriveMarginType {
     #[serde(rename = "PM")]
     #[strum(serialize = "PM")]
     Pm,
-    /// Portfolio Margin v2 (PMRM_2); read-only on `private/get_subaccount`.
+    /// Portfolio Margin v2 (`PMRM_2`).
     #[serde(rename = "PM2")]
     #[strum(serialize = "PM2")]
     Pm2,
@@ -414,7 +391,7 @@ pub enum DeriveMarginType {
 
 /// Liquidation auction type returned by `private/get_liquidation_history`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -427,7 +404,7 @@ pub enum DeriveAuctionType {
 
 /// Liquidation auction state.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -441,7 +418,7 @@ pub enum DeriveAuctionState {
 /// Notification acknowledgement state on `private/get_notifications` and
 /// `private/update_notifications`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -458,7 +435,7 @@ pub enum DeriveNotificationStatus {
 /// codegen and surfaces in the wire enum; treat it as a generic placeholder
 /// rather than a meaningful category.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -482,7 +459,7 @@ pub enum DeriveNotificationType {
 /// Cause of a balance row update on the WS `{subaccount_id}.balances`
 /// channel.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -517,7 +494,7 @@ pub enum DeriveBalanceUpdateType {
 
 /// Compliance status returned by `public/change_compliance_status`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -531,7 +508,7 @@ pub enum DeriveComplianceStatus {
 /// Discrete depth values allowed in the WS subscription channel name
 /// `orderbook.{instrument_name}.{group}.{depth}`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 pub enum DeriveOrderbookDepth {
     /// Top 1 level per side.
@@ -554,7 +531,7 @@ pub enum DeriveOrderbookDepth {
 
 /// Discrete price-grouping values for `orderbook.{instrument_name}.{group}.{depth}`.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 pub enum DeriveOrderbookGroup {
     /// No grouping.
@@ -574,7 +551,7 @@ pub enum DeriveOrderbookGroup {
 /// Discrete ticker push intervals (milliseconds) for the WS
 /// `ticker_slim.{instrument_name}.{interval}` channel.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString, AsRefStr,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 pub enum DeriveTickerInterval {
     /// 100ms ticker updates.
@@ -804,9 +781,6 @@ mod tests {
             serde_json::from_str::<DeriveMarginType>("\"PM3\"").unwrap(),
             DeriveMarginType::Unknown,
         );
-
-        // Pins the deliberate strictness documented on DeriveTxStatus.
-        assert!(serde_json::from_str::<DeriveTxStatus>("\"bridging\"").is_err());
     }
 
     #[rstest]
@@ -827,17 +801,6 @@ mod tests {
     ) {
         assert_eq!(variant.to_string(), expected);
         assert_eq!(DeriveLiquidityRole::from_str(expected).unwrap(), variant);
-    }
-
-    #[rstest]
-    #[case(DeriveTxStatus::Requested, "requested")]
-    #[case(DeriveTxStatus::Pending, "pending")]
-    #[case(DeriveTxStatus::Settled, "settled")]
-    #[case(DeriveTxStatus::Reverted, "reverted")]
-    #[case(DeriveTxStatus::Ignored, "ignored")]
-    fn test_tx_status_wire_strings(#[case] variant: DeriveTxStatus, #[case] expected: &str) {
-        assert_eq!(variant.to_string(), expected);
-        assert_eq!(DeriveTxStatus::from_str(expected).unwrap(), variant);
     }
 
     #[rstest]

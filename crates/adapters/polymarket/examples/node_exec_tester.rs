@@ -16,13 +16,13 @@
 //! Example demonstrating live execution testing with the Polymarket adapter.
 //!
 //! Uses an event-scoped instrument provider to load only the configured event (avoiding
-//! loading all 71K+ instruments) and `SignatureType::PolyGnosisSafe` for Gnosis
+//! loading all 71K+ instruments) and `PolymarketSignatureType::PolyGnosisSafe` for Gnosis
 //! Safe proxy wallet authentication.
 //!
 //! Edit the constants below to change the target event, market token, and order size.
 //!
 //! Run with: `cargo run --example polymarket-exec-tester --package nautilus-polymarket --features examples`
-//! The example opens a quote-denominated market BUY and closes its position on stop.
+//! Set `DRY_RUN` to `false` to open a quote-denominated market BUY and close its position on stop.
 //!
 //! Required credential environment variables:
 //! - `POLYMARKET_PK` (EOA signer private key)
@@ -38,7 +38,7 @@ use nautilus_model::{
     types::Quantity,
 };
 use nautilus_polymarket::{
-    common::{consts::POLYMARKET_CLIENT_ID, enums::SignatureType},
+    common::{consts::POLYMARKET_CLIENT_ID, enums::PolymarketSignatureType},
     config::{
         PolymarketDataClientConfig, PolymarketExecutionClientConfig,
         PolymarketInstrumentProviderConfig,
@@ -49,18 +49,18 @@ use nautilus_testkit::testers::{ExecTester, ExecTesterConfig};
 use nautilus_trading::strategy::StrategyConfig;
 
 // WARNING: With `DRY_RUN = false`, this tester submits orders to the configured
-// environment and may use real funds. Set `DRY_RUN = true` to connect without
+// environment and may use real funds. Keep `DRY_RUN = true` to connect without
 // submitting orders or sending shutdown cancel/close commands.
-const DRY_RUN: bool = false;
+const DRY_RUN: bool = true;
 const TRADER_ID: &str = "TESTER-001";
 const ACCOUNT_ID: &str = "POLYMARKET-001";
 const NODE_NAME: &str = "POLYMARKET-EXEC-TESTER-001";
 const STRATEGY_ID: &str = "EXEC_TESTER-001";
-const EVENT_SLUG: &str = "fed-decision-in-september-762";
+const EVENT_SLUG: &str = "presidential-election-winner-2028";
 
-// Fed Decision in September (No)
-// https://polymarket.com/event/fed-decision-in-september-762
-const INSTRUMENT_ID: &str = "0xac02cbb049e46d6a3627c0fdf52fa554982a9025d45968207b362acb6ca4b830-28239418772633645184924651434956000849078365566842629564562475378531350731731.POLYMARKET";
+// 2028 US presidential election winner (JD Vance, Yes).
+// https://polymarket.com/event/presidential-election-winner-2028
+const INSTRUMENT_ID: &str = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
 const ORDER_QTY: &str = "5"; // Polymarket min_qty = 5 shares
 
 #[tokio::main]
@@ -79,25 +79,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         load_ids: Some(vec![instrument_id]),
         ..Default::default()
     };
+
     let data_config = PolymarketDataClientConfig {
         instrument_config: Some(instrument_config.clone()),
         ..Default::default()
     };
+
     let data_factory = PolymarketDataClientFactory;
 
     // PolyGnosisSafe: POLYMARKET_PK is the EOA signer, POLYMARKET_FUNDER is the Gnosis Safe proxy
     let exec_config = PolymarketExecutionClientConfig {
         account_id,
-        signature_type: SignatureType::PolyGnosisSafe,
+        signature_type: PolymarketSignatureType::PolyGnosisSafe,
         instrument_config: Some(instrument_config),
         ..Default::default()
     };
+
     let exec_factory = PolymarketExecutionClientFactory;
 
     let log_config = LoggerConfig {
         stdout_level: LevelFilter::Info,
         ..Default::default()
     };
+
     let exec_engine_config = LiveExecutionEngineConfig {
         reconciliation_instrument_ids: Some(vec![instrument_id.to_string()]),
         open_check_interval_secs: Some(10.0),
@@ -113,7 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_exec_client(None, Box::new(exec_factory), Box::new(exec_config))?
         .with_reconciliation(true)
         .with_reconciliation_lookback_mins(120)
-        .with_timeout_reconciliation(60)
+        .with_timeout_reconciliation_secs(60)
         .with_timeout_disconnection_secs(30)
         .with_delay_post_stop_secs(30)
         .build()?;

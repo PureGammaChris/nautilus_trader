@@ -40,7 +40,9 @@ use alloy::{
     sol_types::eip712_domain,
 };
 use alloy_primitives::{Address, B256, keccak256};
-use nautilus_network::http::{HttpClient, Method};
+use nautilus_network::http::{
+    HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -61,7 +63,7 @@ use crate::{
 const ZERO_FEE_RATE: &str = "0%";
 
 /// Result of a builder fee approval request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BuilderFeeApprovalResult {
     /// Whether the request was successful.
     pub success: bool,
@@ -83,9 +85,14 @@ pub struct BuilderFeeApprovalResult {
 /// - Testnet: `HYPERLIQUID_TESTNET_PK`
 /// - Mainnet: `HYPERLIQUID_PK`
 ///
-/// Set `HYPERLIQUID_TESTNET=true` to use testnet.
+/// Set `HYPERLIQUID_TESTNET` to `true` or `1` for testnet, or `false` or `0`
+/// for mainnet (the default when unset). Boolean words are case-insensitive.
+/// Returns `false` without submitting a request if the value is invalid, including empty strings.
 pub async fn approve_from_env(non_interactive: bool) -> bool {
-    let is_testnet = testnet_from_env();
+    let Some(is_testnet) = testnet_from_env() else {
+        return false;
+    };
+
     let Some(private_key) = private_key_from_env(is_testnet) else {
         return false;
     };
@@ -120,9 +127,14 @@ pub async fn approve_from_env(non_interactive: bool) -> bool {
 /// - Testnet: `HYPERLIQUID_TESTNET_PK`
 /// - Mainnet: `HYPERLIQUID_PK`
 ///
-/// Set `HYPERLIQUID_TESTNET=true` to use testnet.
+/// Set `HYPERLIQUID_TESTNET` to `true` or `1` for testnet, or `false` or `0`
+/// for mainnet (the default when unset). Boolean words are case-insensitive.
+/// Returns `false` without submitting a request if the value is invalid, including empty strings.
 pub async fn revoke_from_env(non_interactive: bool) -> bool {
-    let is_testnet = testnet_from_env();
+    let Some(is_testnet) = testnet_from_env() else {
+        return false;
+    };
+
     let Some(private_key) = private_key_from_env(is_testnet) else {
         return false;
     };
@@ -180,8 +192,16 @@ pub async fn revoke_builder_fee(
     submit_builder_fee_update(private_key, is_testnet).await
 }
 
-fn testnet_from_env() -> bool {
-    env::var("HYPERLIQUID_TESTNET").is_ok_and(|v| v.to_lowercase() == "true" || v == "1")
+fn testnet_from_env() -> Option<bool> {
+    match env::var("HYPERLIQUID_TESTNET") {
+        Ok(value) if value.eq_ignore_ascii_case("true") || value == "1" => Some(true),
+        Ok(value) if value.eq_ignore_ascii_case("false") || value == "0" => Some(false),
+        Err(env::VarError::NotPresent) => Some(false),
+        Ok(_) | Err(env::VarError::NotUnicode(_)) => {
+            println!("Error: HYPERLIQUID_TESTNET must be true, false, 1, or 0");
+            None
+        }
+    }
 }
 
 fn private_key_from_env(is_testnet: bool) -> Option<String> {
@@ -260,6 +280,7 @@ async fn submit_builder_fee_update(
     let limiter = shared_rest_limiter(environment, url, None);
 
     let client = HttpClient::builder()
+        .redirect_policy(HttpRedirectPolicy::Reject)
         .rate_limiters(Vec::new())
         .timeout_secs(60)
         .build()
@@ -268,7 +289,9 @@ async fn submit_builder_fee_update(
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|e| Error::transport(format!("Failed to serialize: {e}")))?;
 
-    let headers = HashMap::from([("Content-Type".to_string(), "application/json".to_string())]);
+    let mut headers: HashMap<String, String> =
+        create_standard_nautilus_headers().into_iter().collect();
+    headers.insert("Content-Type".to_string(), "application/json".to_string());
     limiter.acquire(exchange_weight_for_batch(0)).await;
     let response = client
         .request(
@@ -362,7 +385,8 @@ fn sign_approve_builder_fee(
 
     let r = format!("0x{:064x}", signature.r());
     let s = format!("0x{:064x}", signature.s());
-    let v = if signature.v() { 28u64 } else { 27u64 };
+
+    let v = if signature.v() { 28_u64 } else { 27_u64 };
 
     Ok(HyperliquidSignature::new(r, s, v))
 }
@@ -395,12 +419,12 @@ fn approval_signing_hash(is_testnet: bool, nonce: u64, fee_rate: &str) -> Result
     struct_data.extend_from_slice(fee_rate_hash.as_slice());
 
     // Address left-padded to 32 bytes
-    let mut addr_bytes = [0u8; 32];
+    let mut addr_bytes = [0_u8; 32];
     addr_bytes[12..].copy_from_slice(builder_addr.as_slice());
     struct_data.extend_from_slice(&addr_bytes);
 
     // Nonce as uint64, left-padded to 32 bytes
-    let mut nonce_bytes = [0u8; 32];
+    let mut nonce_bytes = [0_u8; 32];
     nonce_bytes[24..].copy_from_slice(&nonce.to_be_bytes());
     struct_data.extend_from_slice(&nonce_bytes);
 

@@ -26,6 +26,7 @@ use nautilus_backtest::{
 };
 use nautilus_common::throttler::RateLimit;
 use nautilus_core::DurationNanos;
+use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{Data, OrderBookDelta},
     enums::{AccountType, BookType, OmsType},
@@ -34,7 +35,7 @@ use nautilus_model::{
     orderbook::OrderBook,
     types::{Currency, Money, Quantity},
 };
-use nautilus_persistence::backend::catalog::ParquetDataCatalog;
+use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 use nautilus_risk::engine::config::RiskEngineConfig;
 use nautilus_testkit::common::{itch_aapl_equity, load_itch_aapl_deltas};
 use nautilus_trading::examples::strategies::{GridMarketMaker, GridMarketMakerConfig};
@@ -66,6 +67,7 @@ fn create_engine(instrument: &InstrumentAny) -> BacktestEngine {
                 .book_type(BookType::L1_MBP)
                 .starting_balances(vec![Money::from("1_000_000 USD")])
                 .base_currency(Currency::from("USD"))
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
                 .build()
                 .unwrap(),
         )
@@ -118,20 +120,21 @@ fn test_grid_mm_itch_catalog_load() {
 
     // Write deltas to a temp catalog then query back
     let temp_dir = TempDir::new().unwrap();
-    let catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(temp_dir.path())
+        .build()
+        .unwrap();
     catalog.write_to_parquet(&deltas, None, None, None).unwrap();
     catalog.write_instruments(vec![instrument.clone()]).unwrap();
 
-    let mut catalog = ParquetDataCatalog::new(temp_dir.path(), None, None, None, None);
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(temp_dir.path())
+        .build()
+        .unwrap();
     let loaded_deltas: Vec<OrderBookDelta> = catalog
-        .query_typed_data(
-            Some(vec![instrument_id.to_string()]),
-            None,
-            None,
-            None,
-            None,
-            true,
-        )
+        .query()
+        .identifiers(vec![instrument_id.to_string()])
+        .execute()
         .unwrap();
 
     assert_eq!(loaded_deltas.len(), deltas.len());

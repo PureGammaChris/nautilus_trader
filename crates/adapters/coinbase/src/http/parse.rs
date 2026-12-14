@@ -103,11 +103,14 @@ pub fn precision_from_increment(increment: &str) -> u8 {
     }
 }
 
-/// Converts a Coinbase order side to a Nautilus aggressor side.
+/// Converts a Coinbase market trade side to a Nautilus aggressor side.
+///
+/// Coinbase reports the maker side on public market trades, so the aggressor is the
+/// opposite side.
 pub fn coinbase_side_to_aggressor(side: &CoinbaseOrderSide) -> AggressorSide {
     match side {
-        CoinbaseOrderSide::Buy => AggressorSide::Buy,
-        CoinbaseOrderSide::Sell => AggressorSide::Sell,
+        CoinbaseOrderSide::Buy => AggressorSide::Sell,
+        CoinbaseOrderSide::Sell => AggressorSide::Buy,
         CoinbaseOrderSide::Unknown => AggressorSide::NoAggressor,
     }
 }
@@ -413,8 +416,7 @@ pub fn parse_product_book_snapshot(
     }
     deltas.push(clear);
 
-    let mut processed = 0usize;
-
+    let mut processed = 0_usize;
     for level in &book.bids {
         processed += 1;
         let delta = parse_book_delta(
@@ -493,7 +495,7 @@ pub fn parse_order_side_optional(side: &CoinbaseOrderSide) -> Option<OrderSide> 
 ///
 /// # Errors
 ///
-/// Returns an error when Coinbase supplies an unknown side.
+/// Returns an error if Coinbase supplies an unknown side.
 pub fn parse_order_side(side: &CoinbaseOrderSide) -> anyhow::Result<OrderSide> {
     match side {
         CoinbaseOrderSide::Buy => Ok(OrderSide::Buy),
@@ -574,8 +576,7 @@ pub fn parse_order_type(order_type: CoinbaseOrderType) -> OrderType {
 ///
 /// # Errors
 ///
-/// Returns an error when any numeric field cannot be parsed against the
-/// instrument precision.
+/// Returns an error if any numeric field cannot be parsed against the instrument precision.
 pub fn parse_order_status_report(
     order: &Order,
     instrument: &InstrumentAny,
@@ -683,14 +684,14 @@ pub fn parse_order_status_report(
 
 /// Parses a Coinbase [`Fill`] into a [`FillReport`].
 ///
-/// Commission currency defaults to the instrument's quote currency, which
-/// matches how Coinbase reports fees for spot products. Negates the fee sign
-/// to follow the Nautilus convention where commissions are positive when
-/// paid by the taker.
+/// Commission currency defaults to the instrument's quote currency, as reported for spot products.
+/// Quote-sized fills are converted to base quantity using the fill price. Commissions are positive
+/// when paid.
 ///
 /// # Errors
 ///
-/// Returns an error when the price or size cannot be parsed, or the commission cannot be converted to `Money`.
+/// Returns an error if the order side or trade time is invalid, if the price, size, or commission
+/// cannot be parsed or converted, or if a quote-sized fill has a non-positive price.
 pub fn parse_fill_report(
     fill: &Fill,
     instrument: &InstrumentAny,
@@ -705,7 +706,17 @@ pub fn parse_fill_report(
     let trade_id = TradeId::new(&fill.trade_id);
     let order_side = parse_order_side(&fill.side)?;
     let last_px = parse_price(&fill.price, price_precision)?;
-    let last_qty = parse_quantity(&fill.size, size_precision)?;
+    let last_qty = if fill.size_in_quote {
+        let size = Decimal::from_str(&fill.size).context("failed to parse quote fill size")?;
+        let price = Decimal::from_str(&fill.price).context("failed to parse quote fill price")?;
+        anyhow::ensure!(price > Decimal::ZERO, "quote fill price must be positive");
+        let quantity = size
+            .checked_div(price)
+            .context("failed to convert quote fill size to base quantity")?;
+        Quantity::from_decimal_dp(quantity, size_precision)?
+    } else {
+        parse_quantity(&fill.size, size_precision)?
+    };
 
     let commission_currency = instrument.quote_currency();
     let commission = Money::from_decimal(fill.commission, commission_currency)
@@ -742,8 +753,8 @@ pub fn parse_fill_report(
 ///
 /// # Errors
 ///
-/// Returns an error when building a balance fails after all accounts have
-/// been exhausted (i.e. every entry was malformed).
+/// Returns an error if building a balance fails after all accounts have been exhausted (i.e. every
+/// entry was malformed).
 pub fn parse_account_state(
     accounts: &[Account],
     account_id: AccountId,
@@ -864,7 +875,7 @@ fn warn_if_liquidation_buffer_low(account_id: AccountId, buffer_percentage: Deci
 ///
 /// # Errors
 ///
-/// Returns an error when any balance cannot be built as [`Money`].
+/// Returns an error if any balance cannot be built as [`Money`].
 pub fn parse_cfm_margin_balances(
     summary: &CfmBalanceSummary,
 ) -> anyhow::Result<Vec<MarginBalance>> {
@@ -946,7 +957,7 @@ pub fn parse_cfm_account_state(
 ///
 /// # Errors
 ///
-/// Returns an error when any component balance cannot be constructed.
+/// Returns an error if any component balance cannot be constructed.
 pub fn parse_ws_cfm_account_state(
     summary: &WsFcmBalanceSummary,
     account_id: AccountId,
@@ -1014,8 +1025,8 @@ pub fn parse_ws_cfm_account_state(
 ///
 /// # Errors
 ///
-/// Returns an error when the quantity or average entry price cannot be
-/// represented with the instrument's precision.
+/// Returns an error if the quantity or average entry price cannot be represented with the
+/// instrument's precision.
 pub fn parse_cfm_position_status_report(
     position: &CfmPosition,
     instrument: &InstrumentAny,
@@ -1476,18 +1487,21 @@ mod tests {
         let instrument_id = InstrumentId::new(Symbol::new("BTC-USD"), coinbase_venue());
         let ts_init = UnixNanos::default();
 
-        for trade_data in &response.trades {
-            let trade = parse_trade_tick(trade_data, instrument_id, 2, 8, ts_init).unwrap();
-            match trade_data.side {
-                CoinbaseOrderSide::Buy => {
-                    assert_eq!(trade.aggressor_side, AggressorSide::Buy);
-                }
-                CoinbaseOrderSide::Sell => {
-                    assert_eq!(trade.aggressor_side, AggressorSide::Sell);
-                }
-                _ => {}
-            }
-        }
+        let aggressor_sides: Vec<AggressorSide> = response
+            .trades
+            .iter()
+            .map(|t| {
+                parse_trade_tick(t, instrument_id, 2, 8, ts_init)
+                    .unwrap()
+                    .aggressor_side
+            })
+            .collect();
+
+        // Fixture sides are SELL, SELL, BUY (maker sides)
+        assert_eq!(
+            aggressor_sides,
+            vec![AggressorSide::Buy, AggressorSide::Buy, AggressorSide::Sell],
+        );
     }
 
     #[rstest]
@@ -2003,6 +2017,57 @@ mod tests {
             side: CoinbaseOrderSide::Buy,
             retail_portfolio_id: String::new(),
         }
+    }
+
+    #[rstest]
+    #[case(false, "0.005")]
+    #[case(true, "225.61725")]
+    fn test_parse_fill_report_base_and_quote_size(#[case] size_in_quote: bool, #[case] size: &str) {
+        let mut fill = make_fill("1.14", "45123.45", size, "2024-01-15T10:30:00Z");
+        fill.size_in_quote = size_in_quote;
+        let instrument = btc_usd_instrument();
+        let account_id = AccountId::new("COINBASE-001");
+        let ts_init = UnixNanos::from(2);
+
+        let report = parse_fill_report(&fill, &instrument, account_id, ts_init).unwrap();
+
+        assert_eq!(report.account_id, account_id);
+        assert_eq!(report.instrument_id, instrument.id());
+        assert_eq!(report.venue_order_id, VenueOrderId::from("venue-1"));
+        assert_eq!(report.trade_id, TradeId::from("trade-1"));
+        assert_eq!(report.order_side, OrderSide::Buy);
+        assert_eq!(report.last_qty, Quantity::from("0.00500000"));
+        assert_eq!(report.last_px, Price::from("45123.45"));
+        assert_eq!(report.commission, Money::from("1.14 USD"));
+        assert_eq!(report.liquidity_side, LiquiditySide::Maker);
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.venue_position_id, None);
+        assert_eq!(
+            report.ts_event,
+            parse_rfc3339_timestamp(&fill.trade_time).unwrap()
+        );
+        assert_eq!(report.ts_init, ts_init);
+    }
+
+    #[rstest]
+    #[case("0")]
+    #[case("-1")]
+    fn test_parse_fill_report_rejects_nonpositive_quote_price(#[case] price: &str) {
+        let mut fill = make_fill("1.14", price, "225.61725", "2024-01-15T10:30:00Z");
+        fill.size_in_quote = true;
+        let instrument = btc_usd_instrument();
+
+        let result = parse_fill_report(
+            &fill,
+            &instrument,
+            AccountId::new("COINBASE-001"),
+            UnixNanos::from(2),
+        );
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "quote fill price must be positive"
+        );
     }
 
     #[rstest]

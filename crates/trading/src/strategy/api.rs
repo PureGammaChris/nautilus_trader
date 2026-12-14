@@ -542,6 +542,7 @@ impl<'a> OrderApi<'a> {
         tp_limit_offset: Option<Decimal>,
         #[builder(default = TimeInForce::Gtc)] tp_time_in_force: TimeInForce,
         #[builder(default = true)] tp_post_only: bool,
+        #[builder(default = true)] tp_reduce_only: bool,
         tp_exec_algorithm_id: Option<ExecAlgorithmId>,
         tp_exec_algorithm_params: Option<IndexMap<Ustr, Ustr>>,
         #[builder(default = vec![Ustr::from("TAKE_PROFIT")])] tp_tags: Vec<Ustr>,
@@ -553,6 +554,7 @@ impl<'a> OrderApi<'a> {
         sl_trailing_offset: Option<Decimal>,
         #[builder(default = TrailingOffsetType::Price)] sl_trailing_offset_type: TrailingOffsetType,
         #[builder(default = TimeInForce::Gtc)] sl_time_in_force: TimeInForce,
+        #[builder(default = true)] sl_reduce_only: bool,
         sl_exec_algorithm_id: Option<ExecAlgorithmId>,
         sl_exec_algorithm_params: Option<IndexMap<Ustr, Ustr>>,
         #[builder(default = vec![Ustr::from("STOP_LOSS")])] sl_tags: Vec<Ustr>,
@@ -588,6 +590,7 @@ impl<'a> OrderApi<'a> {
             .maybe_tp_limit_offset(tp_limit_offset)
             .tp_time_in_force(tp_time_in_force)
             .tp_post_only(tp_post_only)
+            .tp_reduce_only(tp_reduce_only)
             .maybe_tp_exec_algorithm_id(tp_exec_algorithm_id)
             .maybe_tp_exec_algorithm_params(tp_exec_algorithm_params)
             .tp_tags(tp_tags)
@@ -599,6 +602,7 @@ impl<'a> OrderApi<'a> {
             .maybe_sl_trailing_offset(sl_trailing_offset)
             .sl_trailing_offset_type(sl_trailing_offset_type)
             .sl_time_in_force(sl_time_in_force)
+            .sl_reduce_only(sl_reduce_only)
             .maybe_sl_exec_algorithm_id(sl_exec_algorithm_id)
             .maybe_sl_exec_algorithm_params(sl_exec_algorithm_params)
             .sl_tags(sl_tags)
@@ -628,36 +632,53 @@ impl<'a> PortfolioApi<'a> {
         self.portfolio.borrow().is_initialized()
     }
 
-    /// Returns the locked balances for the given venue.
+    /// Returns the locked balances for the `account_id`, or for the account issued under `venue`
+    /// when no account ID is given.
     ///
     /// # Panics
     ///
     /// Panics if the portfolio is already mutably borrowed.
     #[must_use]
-    pub fn balances_locked(&self, venue: &Venue) -> IndexMap<Currency, Money> {
-        self.portfolio.borrow().balances_locked(venue)
+    pub fn balances_locked(
+        &self,
+        venue: &Venue,
+        account_id: Option<&AccountId>,
+    ) -> IndexMap<Currency, Money> {
+        self.portfolio.borrow().balances_locked(venue, account_id)
     }
 
-    /// Returns the initial margin requirements for the given venue.
+    /// Returns the initial margin requirements for the `account_id`, or for the account issued
+    /// under `venue` when no account ID is given.
     ///
     /// # Panics
     ///
     /// Panics if the portfolio is already mutably borrowed.
     #[must_use]
-    pub fn instrument_initial_margins(&self, venue: &Venue) -> IndexMap<InstrumentId, Money> {
-        self.portfolio.borrow().instrument_initial_margins(venue)
-    }
-
-    /// Returns the maintenance margin requirements for the given venue.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the portfolio is already mutably borrowed.
-    #[must_use]
-    pub fn instrument_maintenance_margins(&self, venue: &Venue) -> IndexMap<InstrumentId, Money> {
+    pub fn instrument_initial_margins(
+        &self,
+        venue: &Venue,
+        account_id: Option<&AccountId>,
+    ) -> IndexMap<InstrumentId, Money> {
         self.portfolio
             .borrow()
-            .instrument_maintenance_margins(venue)
+            .instrument_initial_margins(venue, account_id)
+    }
+
+    /// Returns the maintenance margin requirements for the `account_id`, or for the account
+    /// issued under `venue` when no account ID is given.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the portfolio is already mutably borrowed.
+    #[must_use]
+    pub fn instrument_maintenance_margins(
+        &self,
+        venue: &Venue,
+        account_id: Option<&AccountId>,
+    ) -> IndexMap<InstrumentId, Money> {
+        self.portfolio
+            .borrow()
+            .instrument_maintenance_margins(venue, account_id)
     }
 
     /// Returns the unrealized PnLs for all positions at the given venue.
@@ -845,6 +866,8 @@ impl<'a> PortfolioApi<'a> {
 
     /// Returns an owned snapshot of computed portfolio performance statistics.
     ///
+    /// Logs and omits PnL statistics and equity series that need unsupported float precision.
+    ///
     /// # Panics
     ///
     /// Panics if the portfolio is already mutably borrowed.
@@ -958,11 +981,14 @@ impl<'a> PortfolioApi<'a> {
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
-    use nautilus_common::{cache::Cache, clock::TestClock, factories::OrderFactory};
+    use nautilus_common::{cache::Cache, clock::VirtualClock, factories::OrderFactory};
+    use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
-        enums::{OrderSide, OrderType},
+        enums::{AccountType, OrderSide, OrderType},
+        events::AccountState,
         identifiers::{AccountId, InstrumentId, StrategyId, TraderId, Venue},
         orders::Order,
+        types::{AccountBalance, MarginBalance},
     };
     use rstest::rstest;
 
@@ -972,7 +998,7 @@ mod tests {
     fn test_order_api_creates_market_order() {
         let trader_id = TraderId::from("TRADER-001");
         let strategy_id = StrategyId::from("S-001");
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let order_factory = RefCell::new(OrderFactory::new(
             trader_id,
             strategy_id,
@@ -1010,7 +1036,7 @@ mod tests {
     fn test_order_api_creates_bracket_orders() {
         let trader_id = TraderId::from("TRADER-001");
         let strategy_id = StrategyId::from("S-001");
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let order_factory = RefCell::new(OrderFactory::new(
             trader_id,
             strategy_id,
@@ -1056,9 +1082,77 @@ mod tests {
     }
 
     #[rstest]
+    fn test_order_api_bracket_exits_are_reduce_only_by_default() {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let order_factory = RefCell::new(OrderFactory::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("S-001"),
+            None,
+            None,
+            clock,
+            false,
+            true,
+        ));
+        let api = OrderApi::new(&order_factory);
+
+        let orders = api
+            .bracket()
+            .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("100000"))
+            .tp_price(Price::from("1.10000"))
+            .sl_trigger_price(Price::from("0.90000"))
+            .call();
+
+        assert!(!orders[0].is_reduce_only(), "entry must not be reduce-only");
+        assert!(orders[1].is_reduce_only(), "stop-loss must be reduce-only");
+        assert!(
+            orders[2].is_reduce_only(),
+            "take-profit must be reduce-only"
+        );
+    }
+
+    #[rstest]
+    #[case::tp_disabled(false, true)]
+    #[case::sl_disabled(true, false)]
+    #[case::both_disabled(false, false)]
+    #[case::both_enabled(true, true)]
+    fn test_order_api_bracket_overrides_exit_reduce_only(
+        #[case] tp_reduce_only: bool,
+        #[case] sl_reduce_only: bool,
+    ) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let order_factory = RefCell::new(OrderFactory::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("S-001"),
+            None,
+            None,
+            clock,
+            false,
+            true,
+        ));
+        let api = OrderApi::new(&order_factory);
+
+        let orders = api
+            .bracket()
+            .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("100000"))
+            .tp_price(Price::from("1.10000"))
+            .tp_reduce_only(tp_reduce_only)
+            .sl_trigger_price(Price::from("0.90000"))
+            .sl_reduce_only(sl_reduce_only)
+            .call();
+
+        assert!(!orders[0].is_reduce_only(), "entry must not be reduce-only");
+        assert_eq!(orders[1].is_reduce_only(), sl_reduce_only);
+        assert_eq!(orders[2].is_reduce_only(), tp_reduce_only);
+    }
+
+    #[rstest]
     fn test_portfolio_api_empty_reads_return_empty_values() {
         let cache = Rc::new(RefCell::new(Cache::default()));
-        let clock = Rc::new(RefCell::new(TestClock::new()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let portfolio = RefCell::new(Portfolio::new(clock, cache, None));
         let api = PortfolioApi::new(&portfolio);
         let venue = Venue::from("SIM");
@@ -1066,9 +1160,9 @@ mod tests {
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
 
         assert!(!api.is_initialized());
-        assert!(api.balances_locked(&venue).is_empty());
-        assert!(api.instrument_initial_margins(&venue).is_empty());
-        assert!(api.instrument_maintenance_margins(&venue).is_empty());
+        assert!(api.balances_locked(&venue, None).is_empty());
+        assert!(api.instrument_initial_margins(&venue, None).is_empty());
+        assert!(api.instrument_maintenance_margins(&venue, None).is_empty());
         assert_eq!(api.unrealized_pnls(&venue, None), Some(IndexMap::new()));
         assert_eq!(api.realized_pnls(&venue, None), Some(IndexMap::new()));
         assert_eq!(api.net_exposures(&venue, None), None);
@@ -1102,5 +1196,64 @@ mod tests {
         assert!(api.recorded_realized_pnls().is_empty());
 
         let _statistics = api.statistics();
+    }
+
+    #[rstest]
+    fn test_portfolio_api_account_queries_select_account_id() {
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let portfolio = RefCell::new(Portfolio::new(clock, cache, None));
+        let venue = Venue::from("SIM");
+        let instrument_id = InstrumentId::from("AUD/USD.SIM");
+        let total = Money::from("1000 USD");
+
+        for (account_id, locked, initial, maintenance) in [
+            ("SIM-001", "100 USD", "30 USD", "15 USD"),
+            ("SIM-002", "250 USD", "70 USD", "35 USD"),
+        ] {
+            let account_id = AccountId::from(account_id);
+            let locked = Money::from(locked);
+            let initial = Money::from(initial);
+            let maintenance = Money::from(maintenance);
+            let balance = AccountBalance::new(total, locked, total - locked);
+            let margin = MarginBalance::new(initial, maintenance, Some(instrument_id));
+            let event_id = UUID4::new();
+
+            let state = AccountState::new(
+                account_id,
+                AccountType::Margin,
+                vec![balance],
+                vec![margin],
+                true,
+                event_id,
+                UnixNanos::default(),
+                UnixNanos::default(),
+                None,
+            );
+            portfolio.borrow_mut().update_account(&state);
+        }
+
+        let api = PortfolioApi::new(&portfolio);
+        let account_id = AccountId::from("SIM-002");
+        let expected_locked = Money::from("250 USD");
+        let expected_initial = Money::from("70 USD");
+        let expected_maintenance = Money::from("35 USD");
+
+        let balances_locked = api.balances_locked(&venue, Some(&account_id));
+        let initial_margins = api.instrument_initial_margins(&venue, Some(&account_id));
+        let maintenance_margins = api.instrument_maintenance_margins(&venue, Some(&account_id));
+
+        assert_eq!(
+            balances_locked,
+            IndexMap::from([(Currency::USD(), expected_locked)])
+        );
+        assert_eq!(
+            initial_margins,
+            IndexMap::from([(instrument_id, expected_initial)])
+        );
+        assert_eq!(
+            maintenance_margins,
+            IndexMap::from([(instrument_id, expected_maintenance)])
+        );
     }
 }

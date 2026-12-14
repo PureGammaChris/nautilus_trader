@@ -6,6 +6,19 @@ reconciliation, and simulated matching drive the position lifecycle events.
 
 Typical transition: `ACCEPTED` -> `FILLED` / `PARTIALLY_FILLED`. Handler: `on_order_filled`.
 
+A fill carrying a `trade_id` already on the order at a new `last_px` is a **price restatement**. It
+restates the trade's accounting price and applies no quantity, status change, or portfolio economics.
+
+:::warning
+Skip price restatements when accumulating `last_qty`. Adding their quantity counts the original fill twice.
+:::
+
+When the cache holds the order, scan `order.events()` for an `OrderFilled` with the same `trade_id`
+before the current event ID. This works even if the handler missed the earlier fill. Stop at the
+current event ID because a later restatement can already be present in the cache. The
+[callback queueing guide](../callback_queueing.md#state-a-handler-reads) includes an example and
+explains how to handle fills without cached order history.
+
 ## Fields
 
 Beyond the [common Python order event fields](index.md#common-python-order-event-fields),

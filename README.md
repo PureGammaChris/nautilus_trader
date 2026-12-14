@@ -5,7 +5,7 @@
 [![codspeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/nautechsystems/nautilus_trader)
 ![pythons](https://img.shields.io/pypi/pyversions/nautilus_trader)
 ![pypi-version](https://img.shields.io/pypi/v/nautilus_trader)
-[![Downloads](https://img.shields.io/pepy/dt/nautilus-trader?color=blue)](https://pepy.tech/projects/nautilus-trader)
+[![Downloads](https://api.pepy.tech/personalized-badge/nautilus-trader?period=total&units=international_system&left_color=grey&right_color=blue&left_text=downloads)](https://pepy.tech/projects/nautilus-trader)
 [![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?logo=discord&logoColor=white)](https://discord.gg/NautilusTrader)
 
 | Branch    | Version                                                                                                                                                                                                                     | Status                                                                                                                                                                                            |
@@ -14,12 +14,12 @@
 | `nightly` | [![version](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnautechsystems%2Fnautilus_trader%2Fnightly%2Fversion.json)](https://packages.nautechsystems.io/simple/nautilus-trader/index.html) | [![build](https://github.com/nautechsystems/nautilus_trader/actions/workflows/build.yml/badge.svg?branch=nightly)](https://github.com/nautechsystems/nautilus_trader/actions/workflows/build.yml) |
 | `develop` | [![version](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnautechsystems%2Fnautilus_trader%2Fdevelop%2Fversion.json)](https://packages.nautechsystems.io/simple/nautilus-trader/index.html) | [![build](https://github.com/nautechsystems/nautilus_trader/actions/workflows/build.yml/badge.svg?branch=develop)](https://github.com/nautechsystems/nautilus_trader/actions/workflows/build.yml) |
 
-| Platform           | Rust   | Python    |
-| :----------------- | :----- | :-------- |
-| `Linux (x86_64)`   | 1.98.1 | 3.12-3.14 |
-| `Linux (ARM64)`    | 1.98.1 | 3.12-3.14 |
-| `macOS (ARM64)`    | 1.98.1 | 3.12-3.14 |
-| `Windows (x86_64)` | 1.98.1 | 3.12-3.14 |
+| Platform           | Rust    | Python    |
+| :----------------- | :------ | :-------- |
+| `Linux (x86_64)`   | 1.100.1 | 3.13-3.15 |
+| `Linux (ARM64)`    | 1.100.1 | 3.13-3.15 |
+| `macOS (ARM64)`    | 1.100.1 | 3.13-3.15 |
+| `Windows (x86_64)` | 1.100.1 | 3.13-3.15 |
 
 - **Docs**: <https://nautilustrader.io/docs/>
 - **Website**: <https://nautilustrader.io>
@@ -102,22 +102,26 @@ This project makes the [Soundness Pledge](https://raphlinus.github.io/rust/2020/
 NautilusTrader is modularly designed to work with *adapters*, enabling connectivity to trading venues
 and data providers by translating their raw APIs into a unified interface and normalized domain model.
 
-The following integrations are currently supported; see [docs/integrations/](https://nautilustrader.io/docs/latest/integrations/) for details:
+The following integrations are available or planned; see [docs/integrations/](https://nautilustrader.io/docs/latest/integrations/) for details:
 
 | Name                                                       | ID                    | Type                    | Status                                               | Docs                                              |
 | :--------------------------------------------------------- | :-------------------- | :---------------------- | :--------------------------------------------------- | :------------------------------------------------ |
-| [AX Exchange](https://architect.exchange)                  | `AX`                  | Perpetuals Exchange     | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/architect_ax.md)        |
+| [Aperiodic](https://aperiodic.io/?ref=nautilus)            | `APERIODIC`           | Data Provider           | ![Beta](https://img.shields.io/badge/beta-yellow)    | [Guide](docs/integrations/aperiodic.md)           |
+| [AX Exchange](https://architect.exchange)                  | `AX`                  | Derivatives Exchange    | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/architect_ax.md)        |
 | [Betfair](https://betfair.com)                             | `BETFAIR`             | Sports Betting Exchange | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/betfair.md)             |
 | [Binance](https://binance.com)                             | `BINANCE`             | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/binance.md)             |
-| [BitMEX](https://www.bitmex.com)                           | `BITMEX`              | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/bitmex.md)              |
+| [Blockchain](docs/integrations/blockchain.md)              | `BLOCKCHAIN`          | DeFi Data Provider      | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/blockchain.md)          |
 | [Bybit](https://www.bybit.com)                             | `BYBIT`               | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/bybit.md)               |
+| [CoinAPI](https://www.coinapi.io/?ref=nautilus)            | `COINAPI`             | Data Provider           | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/coinapi.md)             |
 | [Coinbase](https://coinbase.com)                           | `COINBASE`            | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/coinbase.md)            |
 | [Databento](https://databento.com)                         | `DATABENTO`           | Data Provider           | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/databento.md)           |
 | [Deribit](https://www.deribit.com)                         | `DERIBIT`             | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/deribit.md)             |
 | [Derive](https://www.derive.xyz)                           | `DERIVE`              | Crypto Exchange (DEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/derive.md)              |
 | [dYdX](https://dydx.trade)                                 | `DYDX`                | Crypto Exchange (DEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/dydx.md)                |
+| [FinFeed](https://www.finfeedapi.com/?ref=nautilus)        | `FINFEED`             | Data Provider           | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/finfeed.md)             |
 | [Hyperliquid](https://hyperliquid.xyz)                     | `HYPERLIQUID`         | Crypto Exchange (DEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/hyperliquid.md)         |
 | [Interactive Brokers](https://www.interactivebrokers.com)  | `INTERACTIVE_BROKERS` | Brokerage (multi-venue) | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/interactive_brokers.md) |
+| [Kalshi](https://kalshi.com)                               | `KALSHI`              | Prediction Market (CEX) | ![status](https://img.shields.io/badge/beta-yellow)  | [Guide](docs/integrations/kalshi.md)              |
 | [Kraken](https://kraken.com)                               | `KRAKEN`              | Crypto Exchange (CEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/kraken.md)              |
 | [Lighter](https://lighter.xyz)                             | `LIGHTER`             | Crypto Exchange (DEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/lighter.md)             |
 | [Lighter on Robinhood](https://robinhoodchain.lighter.xyz) | `LIGHTER_ROBINHOOD`   | Crypto Exchange (DEX)   | ![status](https://img.shields.io/badge/stable-green) | [Guide](docs/integrations/lighter.md)             |
@@ -147,58 +151,57 @@ Current priorities include stabilizing the Rust-native core, improving documenta
 
 The open-source project focuses on single-node backtesting and live trading for individual and small-team quantitative traders.
 UI dashboards, distributed orchestration, and built-in AI/ML tooling are out of scope to maintain focus on the core engine and ecosystem sustainability.
+Additional external integrations (such as databases, cloud services, and monitoring tools) are also out of scope
+unless explicitly listed in the [open-source scope](https://github.com/nautechsystems/nautilus_trader/blob/develop/ROADMAP.md#open-source-scope).
 
-New integration proposals should start with an RFC issue to discuss suitability before submitting a PR.
+New integration proposals within the open-source scope should start with an RFC issue to discuss suitability before submitting a PR.
 See [Community-contributed integrations](https://github.com/nautechsystems/nautilus_trader/blob/develop/ROADMAP.md#community-contributed-integrations) for guidelines.
 
 ## Security
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nautechsystems/nautilus_trader/badge)](https://scorecard.dev/viewer/?uri=github.com/nautechsystems/nautilus_trader)
 
-Security is a priority for the NautilusTrader project, and we value the work of those who help
-identify and resolve vulnerabilities. We apply layered controls across the development and release
-lifecycle, with signed releases, continuous vulnerability management, and transparent development
-practices:
+Security is a priority for the NautilusTrader project. We apply security controls across dependency selection,
+development, builds, and releases.
 
-- **Source and review controls**: CODEOWNERS gate critical infrastructure, dependency manifests, and
-  lock files; protected branches require signed commits and passing CI; release tags are immutable;
-  and Rust dependencies are sourced only from crates.io.
-- **Dependency intake**: lock files pin every dependency with cryptographic checksums, third-party
-  Python packages install from wheels only, new dependency and tooling versions observe a
-  publication cooldown before adoption, cargo-vet audits Rust provenance, and cargo-deny checks Rust
-  dependencies against an allow list of licenses compatible with NautilusTrader's `LGPL-3.0-only`
-  license.
-- **Scanning and fuzzing**: Gitleaks secret screening and Zizmor Actions auditing run pre-commit;
-  CodeQL runs on PRs to `master` and pushes to `nightly`; cargo-audit, cargo-deny, cargo-vet,
-  OSV Scanner, and pip-audit run on audit-relevant PRs and daily schedules; cargo-fuzz targets cover
-  selected adapter and signing surfaces.
-- **Build and release integrity**: GitHub Actions are pinned to commit SHAs, CI runners are hardened
-  with egress allow-listing, Python artifacts carry SLSA build provenance, container images are
-  Sigstore-signed with attested SPDX SBOMs, and PyPI and crates.io publishing uses OIDC Trusted
-  Publishing gated to a protected `release` environment that never runs pull request or fork code.
-- **Runtime cryptography**: TLS and most runtime cryptography use
-  [aws-lc-rs](https://github.com/aws/aws-lc-rs), the Rust binding for AWS-LC, with Ed25519 signing
-  via [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek).
+- Rust dependencies come only from crates.io; lock files pin dependencies with cryptographic checksums.
+- New dependency and tooling versions observe a publication cooldown before adoption.
+- Third-party Python packages install from wheels only.
+- `cargo-vet` audits Rust dependency provenance.
+- `cargo-deny` enforces a license allow list compatible with `LGPL-3.0-only`.
+- TLS and most runtime cryptography use AWS-LC through Rust's [aws-lc-rs](https://github.com/aws/aws-lc-rs).
+- Ed25519 signing uses [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek).
+- Gitleaks screens for secrets and Zizmor audits GitHub Actions at pre-commit.
+- CODEOWNERS require review of critical infrastructure, dependency manifests, and lock files.
+- Protected branches require signed commits and passing CI.
+- CodeQL runs on release PRs to `master` and pushes to `nightly`.
+- Audit-relevant PRs and daily audits run `cargo-audit`, `cargo-deny`, and `cargo-vet`.
+- OSV Scanner and `pip-audit` also run on audit-relevant PRs and daily.
+- `cargo-fuzz` targets cover selected adapter and signing surfaces.
+- GitHub Actions are pinned to commit SHAs; hardened CI runners restrict network egress to an allow list.
+- Python artifacts carry SLSA build provenance.
+- Container images are Sigstore-signed with attested SPDX SBOMs.
+- PyPI and crates.io use OIDC Trusted Publishing through a protected `release` environment.
+- The `release` environment never runs PR or fork code.
+- Release tags are immutable.
 
-The OpenSSF Scorecard badge above is one automated repository-health signal; it complements manual
-review, CI hardening, and security audits rather than replacing them.
+OpenSSF Scorecard provides an automated repository-health signal alongside manual review, CI hardening, and security audits.
 
 ### Reporting a vulnerability
 
-Report privately through
-[GitHub Security Advisories](https://github.com/nautechsystems/nautilus_trader/security/advisories/new),
-or email <security@nautechsystems.io> (PGP key available on request). We acknowledge reports within
-48 hours and patch critical vulnerabilities within 30 days.
+Report privately through [GitHub Security Advisories](https://github.com/nautechsystems/nautilus_trader/security/advisories/new)
+or email <security@nautechsystems.io> (PGP key available on request).
 
-A careful vulnerability report takes real time and effort. We appreciate that, and unless you prefer
-to remain anonymous, we credit reporters in the relevant security advisory and release notes.
+- We acknowledge reports within 48 hours and patch critical vulnerabilities within 30 days.
+- We thank and credit reporters in the relevant advisory and release notes unless they prefer anonymity.
 
-The [Security Policy](SECURITY.md) details scope, coordinated disclosure, and step-by-step release
-verification. The [Security Architecture](docs/developer_guide/security.md)
-describes the release supply chain end-to-end. For the full policies, see the
-[Responsible Disclosure](https://nautilustrader.io/security/responsible-disclosure/) and
-[Supply Chain Security](https://nautilustrader.io/security/supply-chain/) policies; CI/CD security is
-documented in [.github/OVERVIEW.md](.github/OVERVIEW.md#security).
+See the following for details:
+
+- [Security Policy](SECURITY.md): scope, coordinated disclosure, and step-by-step release verification.
+- [Security Architecture](docs/developer_guide/security.md): release integrity and runtime security boundaries.
+- [Responsible Disclosure](https://nautilustrader.io/security/responsible-disclosure/): full disclosure policy.
+- [Supply Chain Security](https://nautilustrader.io/security/supply-chain/): full supply chain policy.
+- [CI/CD security](.github/OVERVIEW.md#security): GitHub Actions security controls.
 
 ## Versioning and releases
 
@@ -246,12 +249,13 @@ See the [Installation Guide](https://nautilustrader.io/docs/latest/getting_start
 
 ```toml
 [dependencies]
-nautilus_model = { version = "*", features = ["high-precision"] }
+nautilus-model = { version = "*", features = ["high-precision"] }
 ```
 
 ## Installation
 
-We recommend using the latest supported version of Python and installing [nautilus_trader](https://pypi.org/project/nautilus_trader/) inside a virtual environment to isolate dependencies.
+For PyPI binary wheels, use Python 3.13-3.15. Install [nautilus_trader](https://pypi.org/project/nautilus_trader/)
+in a virtual environment to isolate dependencies.
 
 **There are two supported ways to install**:
 
@@ -300,7 +304,10 @@ This enables users to install either the latest stable release or pre-release ve
 
 #### Stable wheels
 
-Stable wheels correspond to official releases of `nautilus_trader` on PyPI, and use standard versioning.
+Stable wheels correspond to official releases of `nautilus_trader` on PyPI, and use standard
+versioning. As on PyPI, the latest stable release is still on the 1.x line, whose Python API differs
+from these v2 docs. This index also hosts development wheels, so `--pre` allows those versions too.
+To install a specific 2.x release candidate, pin its version (`nautilus_trader==2.0.0rcN`).
 
 To install the latest stable release:
 
@@ -310,7 +317,8 @@ pip install -U nautilus_trader --index-url=https://packages.nautechsystems.io/si
 
 > [!TIP]
 >
-> Use `--extra-index-url` instead of `--index-url` if you want pip to fall back to PyPI automatically.
+> Use `--extra-index-url` instead of `--index-url` to search both PyPI and the Nautech Systems package index.
+> Pip selects the best matching version across both indexes without giving either index priority.
 
 #### Development wheels
 
@@ -516,9 +524,10 @@ See the **Redis** section of the [Installation Guide](https://nautilustrader.io/
 
 A `Makefile` is provided to automate most installation and build tasks for development. Some of the targets include:
 
-- `make install`: Installs in `release` build mode with all dependency groups and extras.
+- `make install`: Syncs development dependencies and installs the package in `release` mode.
 - `make install-debug`: Same as `make install` but with `debug` build mode.
-- `make sync`: Installs Python dependencies without building the package.
+- `make sync`: Installs Python development and test dependencies without building the package.
+- `make sync-python-docs`: Installs the documentation dependencies on any supported Python version.
 - `make build`: Builds and installs the package in `release` mode (default).
 - `make build-debug`: Builds and installs the package in `debug` mode.
 - `make build-wheel`: Builds a wheel in `release` mode.
@@ -546,7 +555,7 @@ A `Makefile` is provided to automate most installation and build tasks for devel
 Indicators and strategies can be developed in Python or Rust. For performance and
 latency-sensitive applications, we recommend Rust. Below are some examples:
 
-- [indicator](https://github.com/nautechsystems/nautilus_trader/tree/develop/python/nautilus_trader/indicators/) implementations exposed through PyO3.
+- [indicator](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/indicators/src/) implementations exposed through PyO3.
 - [backtest](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples/backtest/) examples using a `BacktestEngine` directly.
 - [EMA crossover backtest](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/backtest/examples/engine_ema_cross.rs) example written in Rust.
 
@@ -597,7 +606,8 @@ recorded in `.nautilus-engineering.lock`; project-specific policy and CI wiring 
 
 > [!TIP]
 >
-> Run `make build-debug` to compile after Rust changes for the most efficient development workflow.
+> Run `make build-debug` after Rust changes. Python-only edits take effect on the next import from
+> the editable installation.
 
 After changes to PyO3 bindings, stub annotations, or wrapped Rust docs, regenerate the
 generated Python artifacts from the repository root:
@@ -651,6 +661,12 @@ Join our community of users and contributors on [Discord](https://discord.gg/Nau
 and stay up-to-date with the latest announcements and features of NautilusTrader. Whether you're a
 developer looking to contribute or just want to learn more about the platform, all are welcome on our Discord server.
 
+Features and integrations excluded by the [open-source scope](https://github.com/nautechsystems/nautilus_trader/blob/develop/ROADMAP.md#out-of-scope)
+are also out of scope for discussion across official NautilusTrader channels, including GitHub and Discord.
+This includes "Show & Tell" posts about downstream implementations, even when no contribution is offered
+and no support or upstream inclusion is requested. Correctness and performance reports about the core trading engine
+remain welcome. Keep those reports focused on the core behavior.
+
 > [!WARNING]
 >
 > NautilusTrader does not issue, promote, or endorse any cryptocurrency tokens. Any claims or communications suggesting otherwise are unauthorized and false.
@@ -662,6 +678,12 @@ developer looking to contribute or just want to learn more about the platform, a
 ## License
 
 The source code for NautilusTrader is available on GitHub under the [GNU Lesser General Public License v3.0](https://www.gnu.org/licenses/lgpl-3.0.en.html).
+
+Python wheels and other builds with the `hypersync` feature include code from Envio's HyperSync SDK under MPL-2.0.
+Use the [NautilusTrader source release](https://github.com/nautechsystems/nautilus_trader/releases)
+that matches your build to obtain the modified source in `crates/adapters/blockchain/src/hypersync/types.rs`
+and the license in `crates/adapters/blockchain/licenses/`.
+
 Contributions to the project are welcome and require the completion of a standard [Contributor License Agreement (CLA)](https://github.com/nautechsystems/nautilus_trader/blob/develop/CLA.md).
 
 ---

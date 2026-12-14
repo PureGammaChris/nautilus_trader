@@ -75,7 +75,7 @@ where
     ///
     /// # Panics
     ///
-    /// Compile-time panic if `N == 0`.
+    /// Panics if `N == 0`. The panic occurs at compile time.
     #[must_use]
     pub fn new() -> Self {
         const { assert!(N > 0, "FifoCache capacity must be greater than zero") };
@@ -209,7 +209,7 @@ where
     ///
     /// # Panics
     ///
-    /// Compile-time panic if `N == 0`.
+    /// Panics if `N == 0`. The panic occurs at compile time.
     #[must_use]
     pub fn new() -> Self {
         const { assert!(N > 0, "FifoCacheMap capacity must be greater than zero") };
@@ -255,24 +255,36 @@ where
         self.index.get_mut(key)
     }
 
+    /// Returns an iterator over the key-value pairs in arbitrary order.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.index.iter()
+    }
+
     /// Inserts a key-value pair into the cache.
     ///
     /// If the key already exists, the value is updated (no eviction occurs).
     /// If the cache is at capacity and the key is new, the oldest entry is evicted.
     pub fn insert(&mut self, key: K, value: V) {
+        self.insert_with_eviction(key, value);
+    }
+
+    pub(super) fn insert_with_eviction(&mut self, key: K, value: V) -> Option<V> {
         if self.index.contains_key(&key) {
             self.index.insert(key, value);
-            return;
+            return None;
         }
 
-        if self.order.len() == N
-            && let Some(evicted) = self.order.pop_back()
-        {
-            self.index.remove(&evicted);
-        }
+        let evicted = if self.order.len() == N {
+            self.order
+                .pop_back()
+                .and_then(|key| self.index.remove(&key))
+        } else {
+            None
+        };
 
         self.order.push_front(key.clone());
         self.index.insert(key, value);
+        evicted
     }
 
     /// Removes a key from the cache, returning the value if present.
@@ -289,6 +301,15 @@ where
     pub fn clear(&mut self) {
         self.order.clear();
         self.index.clear();
+    }
+
+    /// Removes all entries from the cache and returns them oldest first.
+    pub fn drain(&mut self) -> Vec<(K, V)> {
+        self.order
+            .drain(..)
+            .rev()
+            .filter_map(|key| self.index.remove_entry(&key))
+            .collect()
     }
 }
 
@@ -610,12 +631,49 @@ mod tests {
     fn test_map_get_mut() {
         let mut cache: FifoCacheMap<u32, String, 4> = FifoCacheMap::new();
         cache.insert(1, "one".to_string());
-
         if let Some(value) = cache.get_mut(&1) {
             value.push_str("_modified");
         }
 
         assert_eq!(cache.get(&1), Some(&"one_modified".to_string()));
+    }
+
+    #[rstest]
+    fn test_map_iter() {
+        let mut cache: FifoCacheMap<u32, &str, 4> = FifoCacheMap::new();
+        cache.insert(1, "one");
+        cache.insert(2, "two");
+        cache.insert(3, "three");
+
+        let mut entries: Vec<_> = cache.iter().map(|(k, v)| (*k, *v)).collect();
+        entries.sort_unstable();
+
+        assert_eq!(entries, vec![(1, "one"), (2, "two"), (3, "three")]);
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[rstest]
+    fn test_map_drain_returns_oldest_first() {
+        let mut cache: FifoCacheMap<u32, &str, 3> = FifoCacheMap::new();
+        cache.insert(1, "one");
+        cache.insert(2, "two");
+        cache.insert(3, "three");
+        cache.insert(4, "four"); // Evicts 1
+        cache.insert(3, "THREE"); // Updates in place without reordering
+
+        let drained = cache.drain();
+
+        assert_eq!(drained, vec![(2, "two"), (3, "THREE"), (4, "four")]);
+        assert!(cache.is_empty());
+
+        // A stale eviction order would evict the reinserted key before capacity
+        cache.insert(4, "four");
+        cache.insert(5, "five");
+        cache.insert(6, "six");
+        let mut entries: Vec<_> = cache.iter().map(|(k, v)| (*k, *v)).collect();
+        entries.sort_unstable();
+
+        assert_eq!(entries, vec![(4, "four"), (5, "five"), (6, "six")]);
     }
 
     #[rstest]
@@ -712,8 +770,8 @@ mod tests {
 
     fn set_operation_strategy() -> impl Strategy<Value = SetOperation> {
         prop_oneof![
-            (0..50u8).prop_map(SetOperation::Add),
-            (0..50u8).prop_map(SetOperation::Remove),
+            (0..50_u8).prop_map(SetOperation::Add),
+            (0..50_u8).prop_map(SetOperation::Remove),
         ]
     }
 
@@ -729,8 +787,8 @@ mod tests {
 
     fn map_operation_strategy() -> impl Strategy<Value = MapOperation> {
         prop_oneof![
-            (0..50u8, any::<u8>()).prop_map(|(key, value)| MapOperation::Insert(key, value)),
-            (0..50u8).prop_map(MapOperation::Remove),
+            (0..50_u8, any::<u8>()).prop_map(|(key, value)| MapOperation::Insert(key, value)),
+            (0..50_u8).prop_map(MapOperation::Remove),
         ]
     }
 
@@ -763,7 +821,7 @@ mod tests {
 
                 prop_assert_eq!(cache.len(), expected_order.len());
                 prop_assert_eq!(cache.is_empty(), expected_order.is_empty());
-                for id in 0..50u8 {
+                for id in 0..50_u8 {
                     prop_assert_eq!(cache.contains(&id), expected_order.contains(&id));
                 }
             }
@@ -800,7 +858,7 @@ mod tests {
 
                 prop_assert_eq!(cache.len(), expected_values.len());
                 prop_assert_eq!(cache.is_empty(), expected_values.is_empty());
-                for key in 0..50u8 {
+                for key in 0..50_u8 {
                     prop_assert_eq!(cache.get(&key).copied(), expected_values.get(&key).copied());
                 }
             }

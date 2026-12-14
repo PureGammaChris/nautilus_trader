@@ -15,16 +15,16 @@
 
 //! Shared reconciliation value types.
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use nautilus_model::{
-    enums::{OrderSide, PositionSide},
-    identifiers::VenueOrderId,
+    enums::{AvgPxReconciliation, OrderSide, PositionSide},
+    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
     reports::{FillReport, OrderStatusReport},
 };
 use rust_decimal::Decimal;
 
 /// Immutable snapshot of fill data for position simulation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FillSnapshot {
     /// The venue order ID.
     pub venue_order_id: VenueOrderId,
@@ -39,7 +39,7 @@ pub(super) struct FillSnapshot {
 }
 
 /// Represents a position snapshot from the venue.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VenuePositionSnapshot {
     /// The position side (Long, Short, or Flat).
     pub side: PositionSide,
@@ -47,10 +47,25 @@ pub(super) struct VenuePositionSnapshot {
     pub qty: Decimal,
     /// The average entry price (can be zero for Flat positions).
     pub avg_px: Decimal,
+    /// How reconciliation may use the average entry price.
+    pub avg_px_reconciliation: AvgPxReconciliation,
+    /// The decimal places the venue kept for the average entry price, if it rounds or truncates.
+    pub avg_px_precision: Option<u8>,
+}
+
+impl VenuePositionSnapshot {
+    /// Returns the quantity signed by position side.
+    pub(super) fn signed_qty(&self) -> Decimal {
+        match self.side {
+            PositionSide::Long => self.qty,
+            PositionSide::Short => -self.qty,
+            PositionSide::Flat => Decimal::ZERO,
+        }
+    }
 }
 
 /// Result of the fill adjustment process.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum FillAdjustmentResult {
     /// No adjustment needed - return fills unchanged.
     NoAdjustment,
@@ -65,8 +80,6 @@ pub(super) enum FillAdjustmentResult {
     ReplaceCurrentLifecycle {
         /// The single synthetic fill representing the entire position.
         synthetic_fill: FillSnapshot,
-        /// The first venue order ID to use.
-        first_venue_order_id: VenueOrderId,
     },
     /// Filter fills to current lifecycle only (after last zero-crossing).
     FilterToCurrentLifecycle {
@@ -107,10 +120,16 @@ impl FillSnapshot {
 }
 
 /// Result of processing fill reports for reconciliation.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct ReconciliationResult {
     /// Order status reports keyed by venue order ID.
     pub orders: IndexMap<VenueOrderId, OrderStatusReport>,
     /// Fill reports keyed by venue order ID.
     pub fills: IndexMap<VenueOrderId, Vec<FillReport>>,
+    /// Orders whose fills recover order state only because synthetic fills replace their economics.
+    pub order_only_ids: IndexSet<VenueOrderId>,
+    /// Fills that recover order state only because they precede the current position lifecycle.
+    pub order_only_fill_keys: IndexSet<(AccountId, InstrumentId, TradeId)>,
+    /// Synthetic opening orders that replace a reported lifecycle, keyed by instrument.
+    pub lifecycle_replacements: IndexMap<InstrumentId, VenueOrderId>,
 }

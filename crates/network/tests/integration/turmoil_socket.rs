@@ -40,14 +40,14 @@ use crate::common::turmoil::{seeded_builder, seeded_builder_with_duration, stres
 // 2-second budget in simulated time, covering reconnect timings across these tests.
 const POLL_ITERS: u32 = 200;
 const POLL_STEP: Duration = Duration::from_millis(10);
-const BASIC_CONNECT_SEED: u64 = 0x51C0_0001;
-const RECONNECTION_SEED: u64 = 0x51C0_0002;
-const NETWORK_PARTITION_SEED: u64 = 0x51C0_0003;
-const CLOSE_DURING_RECONNECT_SEED: u64 = 0x51C0_0004;
-const CLOSE_DURING_BACKOFF_SEED: u64 = 0x51C0_0005;
-const UNSTABLE_RECONNECT_SEED: u64 = 0x51C0_0006;
-const STABLE_RECONNECT_SEED: u64 = 0x51C0_0007;
-const RECONNECT_STORM_SEED: u64 = 0x51C0_0008;
+const BASIC_CONNECT_SEED: u64 = 0x51c0_0001;
+const RECONNECTION_SEED: u64 = 0x51c0_0002;
+const NETWORK_PARTITION_SEED: u64 = 0x51c0_0003;
+const CLOSE_DURING_RECONNECT_SEED: u64 = 0x51c0_0004;
+const CLOSE_DURING_BACKOFF_SEED: u64 = 0x51c0_0005;
+const UNSTABLE_RECONNECT_SEED: u64 = 0x51c0_0006;
+const STABLE_RECONNECT_SEED: u64 = 0x51c0_0007;
+const RECONNECT_STORM_SEED: u64 = 0x51c0_0008;
 const UNSTABLE_RECONNECT_DELAY_MS: u64 = 750;
 
 async fn wait_for<F>(mut condition: F) -> bool
@@ -58,8 +58,10 @@ where
         if condition() {
             return true;
         }
+
         tokio::time::sleep(POLL_STEP).await;
     }
+
     false
 }
 
@@ -80,7 +82,6 @@ fn captured_messages(received: &ReceivedMessages) -> Vec<String> {
 
 async fn echo_once_then_drop_server() -> Result<(), Box<dyn std::error::Error>> {
     let listener = net::TcpListener::bind("0.0.0.0:8080").await?;
-
     loop {
         let (mut stream, _) = listener.accept().await?;
 
@@ -92,6 +93,7 @@ async fn echo_once_then_drop_server() -> Result<(), Box<dyn std::error::Error>> 
                 if !buffer.starts_with(b"close\r\n") {
                     let _ = stream.write_all(&buffer[..n]).await;
                 }
+
                 let _ = stream.shutdown().await;
             }
         });
@@ -102,7 +104,6 @@ async fn drop_each_connection_server(
     accepted: Arc<AtomicUsize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = net::TcpListener::bind("0.0.0.0:8080").await?;
-
     loop {
         let (stream, _) = listener.accept().await?;
         accepted.fetch_add(1, Ordering::SeqCst);
@@ -114,7 +115,6 @@ async fn drop_each_connection_timed_server(
     accept_times: Arc<Mutex<Vec<tokio::time::Instant>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = net::TcpListener::bind("0.0.0.0:8080").await?;
-
     loop {
         let (stream, _) = listener.accept().await?;
         accept_times.lock().push(tokio::time::Instant::now());
@@ -126,7 +126,6 @@ async fn hold_stable_reconnect_server(
     accepted: Arc<AtomicUsize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = net::TcpListener::bind("0.0.0.0:8080").await?;
-
     loop {
         let (stream, _) = listener.accept().await?;
         let connection = accepted.fetch_add(1, Ordering::SeqCst);
@@ -162,6 +161,7 @@ fn socket_config() -> SocketConfig {
         connection_max_retries: None,
         reconnect_max_attempts: None,
         heartbeat_timeout_secs: None,
+        writer_capacity: None,
         certs_dir: None,
     }
 }
@@ -169,12 +169,10 @@ fn socket_config() -> SocketConfig {
 /// Echo server for testing.
 async fn echo_server() -> Result<(), Box<dyn std::error::Error>> {
     let listener = net::TcpListener::bind("0.0.0.0:8080").await?;
-
     loop {
         if let Ok((mut stream, _)) = listener.accept().await {
             tokio::spawn(async move {
                 let mut buffer = vec![0; 1024];
-
                 loop {
                     match stream.read(&mut buffer).await {
                         Ok(0) | Err(_) => break,
@@ -184,6 +182,7 @@ async fn echo_server() -> Result<(), Box<dyn std::error::Error>> {
                                 let _ = stream.shutdown().await;
                                 break;
                             }
+
                             // Echo back the data
                             if stream.write_all(&buffer[..n]).await.is_err() {
                                 break;
@@ -627,9 +626,9 @@ fn test_turmoil_real_socket_disconnect_during_backoff(mut socket_config: SocketC
 }
 
 #[rstest]
-#[case::seed_a(0x51C0_1001)]
-#[case::seed_b(0x51C0_1002)]
-#[case::seed_c(0x51C0_1003)]
+#[case::seed_a(0x51c0_1001)]
+#[case::seed_b(0x51c0_1002)]
+#[case::seed_c(0x51c0_1003)]
 fn test_turmoil_socket_repeated_drops_preserve_message_order(
     mut socket_config: SocketConfig,
     #[case] seed: u64,

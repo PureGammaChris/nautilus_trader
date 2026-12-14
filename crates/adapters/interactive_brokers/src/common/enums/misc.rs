@@ -13,22 +13,24 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+//! Interactive Brokers account, condition, and routing enumerations.
+
 use std::fmt::Display;
 
 /// Interactive Brokers order origin values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbOrderOrigin {
@@ -52,7 +54,10 @@ impl From<i32> for IbOrderOrigin {
         match value {
             0 => Self::Customer,
             1 => Self::Firm,
-            _ => Self::default(),
+            _ => {
+                tracing::warn!("Unknown IB order origin code {value}; using the default");
+                Self::default()
+            }
         }
     }
 }
@@ -71,19 +76,19 @@ impl IbOrderOrigin {
 }
 
 /// Interactive Brokers institutional short-sale slot values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbShortSaleSlot {
@@ -110,7 +115,10 @@ impl From<i32> for IbShortSaleSlot {
             0 => Self::None,
             1 => Self::Broker,
             2 => Self::ThirdParty,
-            _ => Self::default(),
+            _ => {
+                tracing::warn!("Unknown IB short-sale slot code {value}; using the default");
+                Self::default()
+            }
         }
     }
 }
@@ -129,19 +137,19 @@ impl IbShortSaleSlot {
 }
 
 /// Interactive Brokers volatility type values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbVolatilityType {
@@ -165,7 +173,10 @@ impl From<i32> for IbVolatilityType {
         match value {
             1 => Self::Daily,
             2 => Self::Annual,
-            _ => Self::default(),
+            _ => {
+                tracing::warn!("Unknown IB volatility type code {value}; using the default");
+                Self::default()
+            }
         }
     }
 }
@@ -184,19 +195,19 @@ impl IbVolatilityType {
 }
 
 /// Interactive Brokers VOL order reference price type values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbReferencePriceType {
@@ -220,7 +231,10 @@ impl From<i32> for IbReferencePriceType {
         match value {
             1 => Self::AverageOfNbbo,
             2 => Self::Nbbo,
-            _ => Self::default(),
+            _ => {
+                tracing::warn!("Unknown IB reference price type code {value}; using the default");
+                Self::default()
+            }
         }
     }
 }
@@ -239,19 +253,19 @@ impl IbReferencePriceType {
 }
 
 /// Interactive Brokers BOX auction strategy values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbAuctionStrategy {
@@ -278,7 +292,10 @@ impl From<i32> for IbAuctionStrategy {
             1 => Self::Match,
             2 => Self::Improvement,
             3 => Self::Transparent,
-            _ => Self::default(),
+            _ => {
+                tracing::warn!("Unknown IB auction strategy code {value}; using the default");
+                Self::default()
+            }
         }
     }
 }
@@ -289,27 +306,20 @@ impl Display for IbAuctionStrategy {
     }
 }
 
-impl IbAuctionStrategy {
-    #[must_use]
-    pub fn ibapi_auction_strategy(self) -> ibapi::orders::AuctionStrategy {
-        ibapi::orders::AuctionStrategy::from(self.as_i32())
-    }
-}
-
 /// Interactive Brokers option exercise action values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbExerciseAction {
@@ -333,7 +343,10 @@ impl From<i32> for IbExerciseAction {
         match value {
             1 => Self::Exercise,
             2 => Self::Lapse,
-            _ => Self::default(),
+            _ => {
+                tracing::warn!("Unknown IB exercise action code {value}; using the default");
+                Self::default()
+            }
         }
     }
 }
@@ -355,19 +368,19 @@ impl IbExerciseAction {
 }
 
 /// Interactive Brokers news article type values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbArticleType {
@@ -391,7 +404,10 @@ impl From<i32> for IbArticleType {
         match value {
             0 => Self::Text,
             1 => Self::Binary,
-            _ => Self::default(),
+            _ => {
+                tracing::warn!("Unknown IB article type code {value}; using the default");
+                Self::default()
+            }
         }
     }
 }
@@ -410,19 +426,19 @@ impl IbArticleType {
 }
 
 /// Interactive Brokers builder auction type values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbAuctionType {
@@ -449,7 +465,10 @@ impl From<i32> for IbAuctionType {
             1 => Self::Opening,
             2 => Self::Closing,
             4 => Self::Volatility,
-            _ => Self::default(),
+            _ => {
+                tracing::warn!("Unknown IB auction type code {value}; using the default");
+                Self::default()
+            }
         }
     }
 }
@@ -460,19 +479,19 @@ impl Display for IbAuctionType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbRule80A {
@@ -510,19 +529,19 @@ impl Display for IbRule80A {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbOrderOpenClose {
@@ -546,19 +565,19 @@ impl Display for IbOrderOpenClose {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbTwapStrategyType {
@@ -586,19 +605,19 @@ impl Display for IbTwapStrategyType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbRiskAversion {
@@ -626,19 +645,19 @@ impl Display for IbRiskAversion {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbLegAction {
@@ -662,19 +681,19 @@ impl Display for IbLegAction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbFundDistributionPolicyIndicator {
@@ -700,19 +719,19 @@ impl Display for IbFundDistributionPolicyIndicator {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbFundAssetType {
@@ -751,19 +770,19 @@ impl Display for IbFundAssetType {
 }
 
 /// Bond identifier discriminator for the rust-ibapi payload enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
+        module = "nautilus_trader.adapters.interactive_brokers"
+    )
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.interactive_brokers",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 pub enum IbBondIdentifierKind {

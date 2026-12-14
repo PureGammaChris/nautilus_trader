@@ -17,7 +17,7 @@
 //! <https://docs.dydx.xyz/indexer-client/http>.
 //!
 //! This module exports two complementary HTTP clients following the standardized
-//! two-layer architecture pattern established in OKX, Bybit, and BitMEX adapters:
+//! two-layer architecture pattern:
 //!
 //! - [`DydxRawHttpClient`]: Low-level HTTP methods matching dYdX Indexer API endpoints.
 //! - [`DydxHttpClient`]: High-level methods using Nautilus domain types with instrument caching.
@@ -62,7 +62,6 @@ use jiff::{Timestamp, tz::Offset};
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
     UnixNanos,
-    consts::NAUTILUS_USER_AGENT,
     string::urlencoding,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
@@ -81,12 +80,11 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use nautilus_network::{
-    http::{HttpClient, Method, USER_AGENT},
+    http::{HttpClient, Method, create_standard_nautilus_headers},
     ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota},
     retry::{RetryConfig, RetryError, RetryManager},
 };
 use parking_lot::Mutex;
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
@@ -238,8 +236,8 @@ impl DydxRawHttpClient {
 
         let retry_manager = RetryManager::new(retry_config.unwrap_or_default());
 
-        let mut headers = HashMap::new();
-        headers.insert(USER_AGENT.to_string(), NAUTILUS_USER_AGENT.to_string());
+        let headers: HashMap<String, String> =
+            create_standard_nautilus_headers().into_iter().collect();
 
         let client = HttpClient::builder()
             .headers(headers)
@@ -685,8 +683,7 @@ impl DydxRawHttpClient {
 /// Provides a higher-level HTTP client for the [dYdX v4](https://dydx.trade) Indexer REST API.
 ///
 /// This client wraps the underlying `DydxRawHttpClient` to handle conversions
-/// into the Nautilus domain model, following the two-layer pattern established
-/// in OKX, Bybit, and BitMEX adapters.
+/// into the Nautilus domain model, following the standardized two-layer pattern.
 ///
 /// **Architecture:**
 /// - **Raw client** (`DydxRawHttpClient`): Low-level HTTP methods matching dYdX Indexer API endpoints.
@@ -712,7 +709,7 @@ pub struct DydxHttpClient {
     /// Shared instrument cache with multiple lookup indices.
     ///
     /// This cache is shared across HTTP client, WebSocket client, and execution client.
-    /// It provides O(1) lookups by symbol, market ticker, or clob_pair_id.
+    /// It provides O(1) lookups by symbol, market ticker, or `clob_pair_id`.
     pub(crate) instrument_cache: Arc<InstrumentCache>,
     clock: &'static AtomicTime,
 }
@@ -783,7 +780,7 @@ impl DydxHttpClient {
     ///
     /// # Arguments
     ///
-    /// * `instrument_cache` - Shared instrument cache for lookups by symbol, ticker, or clob_pair_id
+    /// * `instrument_cache` - Shared instrument cache for lookups by symbol, ticker, or `clob_pair_id`
     ///
     /// # Errors
     ///
@@ -821,11 +818,9 @@ impl DydxHttpClient {
     pub async fn request_instruments(
         &self,
         symbol: Option<String>,
-        maker_fee: Option<Decimal>,
-        taker_fee: Option<Decimal>,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
-        let markets_response = self.inner.get_markets().await?;
         let ts_init = self.generate_ts_init();
+        let markets_response = self.inner.get_markets().await?;
 
         let mut instruments = Vec::new();
         let mut skipped_inactive = 0;
@@ -847,7 +842,7 @@ impl DydxHttpClient {
                 continue;
             }
 
-            match super::parse::parse_instrument_any(&market, maker_fee, taker_fee, ts_init) {
+            match super::parse::parse_instrument_any(&market, ts_init) {
                 Ok(instrument) => {
                     instruments.push(instrument);
                 }
@@ -875,7 +870,7 @@ impl DydxHttpClient {
     /// This is a convenience method that fetches instruments and populates both
     /// the symbol-based and CLOB pair ID-based caches.
     ///
-    /// On success, existing caches are cleared and repopulated atomically.
+    /// On success, replaces the snapshot while preserving definitions newer than the request.
     /// On failure, existing caches are preserved (no partial updates).
     ///
     /// # Errors
@@ -883,11 +878,10 @@ impl DydxHttpClient {
     /// Returns an error if the HTTP request fails.
     pub async fn fetch_and_cache_instruments(&self) -> anyhow::Result<()> {
         // Fetch first - preserve existing cache on network failure
-        let markets_response = self.inner.get_markets().await?;
         let ts_init = self.generate_ts_init();
+        let markets_response = self.inner.get_markets().await?;
 
-        let mut parsed_instruments = Vec::new();
-        let mut parsed_markets = Vec::new();
+        let mut items = Vec::new();
         let mut skipped_inactive = 0;
 
         for (ticker, market) in markets_response.markets {
@@ -900,10 +894,9 @@ impl DydxHttpClient {
                 continue;
             }
 
-            match super::parse::parse_instrument_any(&market, None, None, ts_init) {
+            match super::parse::parse_instrument_any(&market, ts_init) {
                 Ok(instrument) => {
-                    parsed_instruments.push(instrument);
-                    parsed_markets.push(market);
+                    items.push((instrument, market));
                 }
                 Err(e) => {
                     log::error!("Failed to parse instrument {ticker}: {e}");
@@ -911,17 +904,8 @@ impl DydxHttpClient {
             }
         }
 
-        // Only clear and repopulate cache after successful fetch and parse
-        self.instrument_cache.clear();
-
-        // Zip instruments with their market data for bulk insert
-        let items: Vec<_> = parsed_instruments.into_iter().zip(parsed_markets).collect();
-
-        if !items.is_empty() {
-            self.instrument_cache.insert_many(items.clone());
-        }
-
-        let count = items.len();
+        self.instrument_cache.replace_instruments(items, ts_init);
+        let count = self.instrument_cache.len();
 
         if skipped_inactive > 0 {
             log::debug!("Cached {count} instruments, skipped {skipped_inactive} inactive");
@@ -941,8 +925,21 @@ impl DydxHttpClient {
         &self,
         ticker: &str,
     ) -> anyhow::Result<Option<InstrumentAny>> {
-        let markets_response = self.inner.get_market(ticker).await?;
+        let Some((instrument, market)) = self.fetch_single_instrument(ticker).await? else {
+            return Ok(None);
+        };
+
+        self.instrument_cache.insert(instrument.clone(), market);
+        log::debug!("Fetched and cached new instrument: {ticker}");
+        Ok(Some(instrument))
+    }
+
+    pub(crate) async fn fetch_single_instrument(
+        &self,
+        ticker: &str,
+    ) -> anyhow::Result<Option<(InstrumentAny, super::models::PerpetualMarket)>> {
         let ts_init = self.generate_ts_init();
+        let markets_response = self.inner.get_market(ticker).await?;
 
         // The API returns all markets if ticker not found, so check specifically
         if let Some(market) = markets_response.markets.get(ticker) {
@@ -954,12 +951,8 @@ impl DydxHttpClient {
                 return Ok(None);
             }
 
-            let instrument = parse_instrument_any(market, None, None, ts_init)?;
-            self.instrument_cache
-                .insert(instrument.clone(), market.clone());
-
-            log::debug!("Fetched and cached new instrument: {ticker}");
-            return Ok(Some(instrument));
+            let instrument = parse_instrument_any(market, ts_init)?;
+            return Ok(Some((instrument, market.clone())));
         }
 
         Ok(None)
@@ -981,7 +974,7 @@ impl DydxHttpClient {
         self.instrument_cache.insert_instrument_only(instrument);
     }
 
-    /// Gets an instrument from the cache by InstrumentId.
+    /// Gets an instrument from the cache by `InstrumentId`.
     #[must_use]
     pub fn get_instrument(&self, instrument_id: &InstrumentId) -> Option<InstrumentAny> {
         self.instrument_cache.get(instrument_id)
@@ -1005,12 +998,12 @@ impl DydxHttpClient {
 
     /// Gets market parameters for order submission from the cached market data.
     ///
-    /// Returns the quantization parameters needed by OrderBuilder to construct
+    /// Returns the quantization parameters needed by `OrderBuilder` to construct
     /// properly formatted orders for the dYdX v4 protocol.
     ///
     /// # Errors
     ///
-    /// Returns None if the instrument is not found in the market params cache.
+    /// Returns `None` if the instrument is not found in the market params cache.
     #[must_use]
     pub fn get_market_params(
         &self,
@@ -1206,8 +1199,8 @@ impl DydxHttpClient {
     ///
     /// # Panics
     ///
-    /// This function will panic if the API returns a non-empty trades response
-    /// but `last()` on the trades vector returns `None` (should never happen).
+    /// Panics if the API returns a non-empty trades response but `last()` on the trades vector
+    /// returns `None` (should never happen).
     pub async fn request_trade_ticks(
         &self,
         instrument_id: InstrumentId,
@@ -1521,7 +1514,7 @@ impl DydxHttpClient {
 
     /// Returns a reference to the shared instrument cache.
     ///
-    /// The cache provides lookups by symbol, market ticker, and clob_pair_id.
+    /// The cache provides lookups by symbol, market ticker, and `clob_pair_id`.
     #[must_use]
     pub fn instrument_cache(&self) -> &Arc<InstrumentCache> {
         &self.instrument_cache

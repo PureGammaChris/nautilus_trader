@@ -27,11 +27,13 @@ pub mod config;
 pub mod factories;
 pub mod loader;
 pub mod positions;
+pub mod session;
 pub mod sort;
 
 use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
 use nautilus_core::{
     python::{to_pyruntime_err, to_pytype_err, to_pyvalue_err},
+    register_pyo3_constants,
     string::secret::SecretString,
 };
 use nautilus_execution::{models::fee::FeeModel, python::fee::PyFeeModel};
@@ -52,12 +54,11 @@ use crate::{
         PolymarketInstrumentProviderConfig, PolymarketUpDownEventSlugConfig,
     },
     data_types::{
-        PolymarketRtdsCryptoPrice, PolymarketRtdsCryptoTwap, PolymarketRtdsEquityPrice,
+        PolymarketCryptoPrice, PolymarketCryptoTwap, PolymarketEquityPrice,
         register_polymarket_custom_data,
     },
     factories::{PolymarketDataClientFactory, PolymarketExecutionClientFactory},
     models::PolymarketFeeModel,
-    providers::build_gamma_params_from_hashmap,
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -86,6 +87,7 @@ impl PolymarketFeeModel {
         instrument: &Bound<'_, PyAny>,
     ) -> PyResult<Money> {
         let py = order.py();
+
         let instrument =
             pyobject_to_instrument_any(py, instrument.clone().unbind()).map_err(|_| {
                 let type_name = instrument
@@ -96,6 +98,7 @@ impl PolymarketFeeModel {
                     "`instrument` must be an `Instrument`, was `{type_name}`"
                 ))
             })?;
+
         let order = pyobject_to_order_any(py, order.clone().unbind()).map_err(|_| {
             let type_name = order
                 .get_type()
@@ -159,6 +162,7 @@ fn py_scalar_to_string(value: &Bound<'_, PyAny>) -> PyResult<String> {
         if !v.is_finite() {
             return Err(to_pyvalue_err("Gamma filter values must be finite"));
         }
+
         return Ok(v.to_string());
     }
 
@@ -192,6 +196,7 @@ fn py_filter_value_to_string(value: &Bound<'_, PyAny>) -> PyResult<String> {
         if values.is_empty() {
             return Err(to_pyvalue_err("Gamma filter lists cannot be empty"));
         }
+
         return Ok(values.join(","));
     }
 
@@ -209,23 +214,20 @@ pub(super) fn extract_string_map(
         if value.is_none() {
             continue;
         }
+
         map.insert(key.extract::<String>()?, py_filter_value_to_string(&value)?);
     }
+
     Ok(map)
 }
 
 fn validate_provider_config(config: &PolymarketInstrumentProviderConfig) -> PyResult<()> {
-    if let Some(filters) = config.filters.as_ref() {
-        build_gamma_params_from_hashmap(filters)
-            .map_err(|e| to_pyvalue_err(format!("Invalid Polymarket Gamma filters: {e}")))?;
-    }
+    config.validate().map_err(to_pyvalue_err)?;
     Ok(())
 }
 
 fn validate_data_config(config: &PolymarketDataClientConfig) -> PyResult<()> {
-    if let Some(instrument_config) = config.instrument_config.as_ref() {
-        validate_provider_config(instrument_config)?;
-    }
+    config.validate().map_err(to_pyvalue_err)?;
     config
         .validated_proxy_url()
         .map_err(|e| to_pyvalue_err(format!("Invalid Polymarket proxy URL: {e}")))?;
@@ -302,6 +304,7 @@ fn extract_provider_config_from_pyobject(
         log_warnings,
         use_gamma_markets,
     };
+
     validate_provider_config(&config)?;
     Ok(config)
 }
@@ -326,9 +329,21 @@ fn extract_data_config_from_pyobject(
     let base_url_ws = getattr_optional(obj, "base_url_ws")?
         .map(|value| value.extract::<String>())
         .transpose()?;
-    let base_url_rtds = getattr_optional(obj, "base_url_rtds")?
+    let base_url_reference_prices = getattr_optional(obj, "base_url_reference_prices")?
         .map(|value| value.extract::<String>())
         .transpose()?;
+    let api_key = getattr_optional(obj, "api_key")?
+        .map(|value| value.extract::<String>())
+        .transpose()?
+        .map(SecretString::from);
+    let api_secret = getattr_optional(obj, "api_secret")?
+        .map(|value| value.extract::<String>())
+        .transpose()?
+        .map(SecretString::from);
+    let passphrase = getattr_optional(obj, "passphrase")?
+        .map(|value| value.extract::<String>())
+        .transpose()?
+        .map(SecretString::from);
     let base_url_gamma = getattr_optional(obj, "base_url_gamma")?
         .map(|value| value.extract::<String>())
         .transpose()?;
@@ -343,6 +358,10 @@ fn extract_data_config_from_pyobject(
         .map(|value| value.extract::<u64>())
         .transpose()?
         .unwrap_or(default.http_timeout_secs);
+    let gamma_http_max_retries = getattr_optional(obj, "gamma_http_max_retries")?
+        .map(|value| value.extract::<u32>())
+        .transpose()?
+        .unwrap_or(default.gamma_http_max_retries);
     let ws_timeout_secs = getattr_optional(obj, "ws_timeout_secs")?
         .map(|value| value.extract::<u64>())
         .transpose()?
@@ -410,20 +429,39 @@ fn extract_data_config_from_pyobject(
         .map(|value| value.extract::<u64>())
         .transpose()?
         .unwrap_or(default.resolve_poll_max_wait_secs);
+
     let transport_backend = match getattr_optional(obj, "transport_backend")? {
         Some(value) => value.extract::<TransportBackend>()?,
         None => default.transport_backend,
     };
+
+    let book_snapshot_timeout_secs = getattr_optional(obj, "book_snapshot_timeout_secs")?
+        .map(|value| value.extract::<u64>())
+        .transpose()?
+        .unwrap_or(default.book_snapshot_timeout_secs);
+    let book_stale_check_interval_secs = getattr_optional(obj, "book_stale_check_interval_secs")?
+        .map(|value| value.extract::<u64>())
+        .transpose()?
+        .unwrap_or(default.book_stale_check_interval_secs);
+    let book_stale_threshold_secs = getattr_optional(obj, "book_stale_threshold_secs")?
+        .map(|value| value.extract::<u64>())
+        .transpose()?
+        .unwrap_or(default.book_stale_threshold_secs);
+
     let config = PolymarketDataClientConfig {
         instrument_config,
         filters: Vec::new(),
         base_url_http,
         base_url_ws,
-        base_url_rtds,
+        base_url_reference_prices,
         base_url_gamma,
         base_url_data_api,
+        api_key,
+        api_secret,
+        passphrase,
         proxy_url,
         http_timeout_secs,
+        gamma_http_max_retries,
         ws_timeout_secs,
         ws_max_subscriptions,
         update_instruments_interval_mins,
@@ -442,7 +480,11 @@ fn extract_data_config_from_pyobject(
         resolve_poll_grace_secs,
         resolve_poll_max_wait_secs,
         transport_backend,
+        book_snapshot_timeout_secs,
+        book_stale_check_interval_secs,
+        book_stale_threshold_secs,
     };
+
     validate_data_config(&config)?;
     Ok(config)
 }
@@ -506,10 +548,15 @@ fn extract_polymarket_exec_config(
 /// Exposed through `nautilus_trader.adapters.polymarket`.
 #[pymodule]
 pub fn polymarket(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add(stringify!(POLYMARKET), POLYMARKET)?;
-    m.add(stringify!(POLYMARKET_CLIENT_ID), *POLYMARKET_CLIENT_ID)?;
-    m.add(stringify!(POLYMARKET_VENUE), *POLYMARKET_VENUE)?;
-    m.add_class::<crate::common::enums::SignatureType>()?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.polymarket",
+        m,
+        POLYMARKET,
+        POLYMARKET_CLIENT_ID = *POLYMARKET_CLIENT_ID,
+        POLYMARKET_VENUE = *POLYMARKET_VENUE,
+    );
+    m.add_class::<crate::common::enums::PolymarketSignatureType>()?;
+    m.add_class::<crate::common::enums::PolymarketSignerType>()?;
     m.add_class::<PolymarketUpDownEventSlugConfig>()?;
     m.add_class::<PolymarketInstrumentProviderConfig>()?;
     m.add_class::<PolymarketDataClientConfig>()?;
@@ -518,12 +565,15 @@ pub fn polymarket(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PolymarketExecutionClientFactory>()?;
     m.add_class::<PolymarketFeeModel>()?;
     m.add_class::<loader::PyPolymarketDataLoader>()?;
+    m.add_class::<session::PyPolymarketSessionKeyClient>()?;
+    m.add_class::<session::PyPolymarketSessionKeyClientConfig>()?;
+    m.add_class::<session::PyPolymarketSessionKey>()?;
     m.add_class::<positions::PyPolymarketPositionClient>()?;
     m.add_class::<positions::PyPolymarketPositionOutcome>()?;
     m.add_class::<positions::PyPolymarketPositionTransaction>()?;
-    m.add_class::<PolymarketRtdsCryptoPrice>()?;
-    m.add_class::<PolymarketRtdsCryptoTwap>()?;
-    m.add_class::<PolymarketRtdsEquityPrice>()?;
+    m.add_class::<PolymarketCryptoPrice>()?;
+    m.add_class::<PolymarketCryptoTwap>()?;
+    m.add_class::<PolymarketEquityPrice>()?;
     m.add_function(pyo3::wrap_pyfunction!(
         sort::py_polymarket_trade_sort_key,
         m
@@ -531,9 +581,9 @@ pub fn polymarket(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(sort::py_polymarket_trade_id, m)?)?;
 
     register_polymarket_custom_data();
-    let _result = ensure_rust_extractor_registered::<PolymarketRtdsCryptoPrice>();
-    let _result = ensure_rust_extractor_registered::<PolymarketRtdsCryptoTwap>();
-    let _result = ensure_rust_extractor_registered::<PolymarketRtdsEquityPrice>();
+    let _result = ensure_rust_extractor_registered::<PolymarketCryptoPrice>();
+    let _result = ensure_rust_extractor_registered::<PolymarketCryptoTwap>();
+    let _result = ensure_rust_extractor_registered::<PolymarketEquityPrice>();
 
     let registry = get_global_pyo3_registry();
 
@@ -578,19 +628,23 @@ pub fn polymarket(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use std::sync::Arc;
 
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
     use nautilus_core::Params;
-    use nautilus_model::{
-        data::{CustomData, DataType, custom::CustomDataTrait, ensure_rust_extractor_registered},
-        types::Price,
+    use nautilus_model::data::{
+        CustomData, DataType, custom::CustomDataTrait, ensure_rust_extractor_registered,
     };
     use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
     use rstest::rstest;
+    use rust_decimal_macros::dec;
     use serde_json::json;
 
     use super::extract_data_config_from_pyobject;
     use crate::{
-        config::{PolymarketInstrumentProviderConfig, PolymarketUpDownEventSlugConfig},
-        data_types::{PolymarketRtdsCryptoPrice, register_polymarket_custom_data},
+        config::{
+            PolymarketDataClientConfig, PolymarketInstrumentProviderConfig,
+            PolymarketUpDownEventSlugConfig,
+        },
+        data_types::{PolymarketCryptoPrice, register_polymarket_custom_data},
     };
 
     #[rstest]
@@ -599,6 +653,7 @@ mod tests {
         Python::attach(|py| {
             let types = py.import("types").expect("types");
             let namespace = types.getattr("SimpleNamespace").expect("SimpleNamespace");
+
             let event_slug_builder = Py::new(
                 py,
                 PolymarketUpDownEventSlugConfig {
@@ -649,7 +704,13 @@ mod tests {
                 .set_item("base_url_gamma", "https://gamma.example")
                 .unwrap();
             config_kwargs
-                .set_item("base_url_rtds", "wss://ws-live-data.example")
+                .set_item("base_url_reference_prices", "wss://ws-live-data.example")
+                .unwrap();
+            let api_secret = BASE64_STANDARD.encode(b"namespace-secret");
+            config_kwargs.set_item("api_key", "namespace-key").unwrap();
+            config_kwargs.set_item("api_secret", api_secret).unwrap();
+            config_kwargs
+                .set_item("passphrase", "namespace-passphrase")
                 .unwrap();
             config_kwargs
                 .set_item("base_url_data_api", "https://data.example")
@@ -657,6 +718,7 @@ mod tests {
             config_kwargs
                 .set_item("proxy_url", "http://proxy.example:18085")
                 .unwrap();
+            config_kwargs.set_item("gamma_http_max_retries", 0).unwrap();
             config_kwargs.set_item("ws_timeout_secs", 41).unwrap();
             config_kwargs.set_item("ws_max_subscriptions", 512).unwrap();
             config_kwargs
@@ -683,6 +745,15 @@ mod tests {
                 .unwrap();
             config_kwargs
                 .set_item("resolve_poll_max_wait_secs", 2400)
+                .unwrap();
+            config_kwargs
+                .set_item("book_snapshot_timeout_secs", 42)
+                .unwrap();
+            config_kwargs
+                .set_item("book_stale_check_interval_secs", 7)
+                .unwrap();
+            config_kwargs
+                .set_item("book_stale_threshold_secs", 9)
                 .unwrap();
             let config_obj = namespace
                 .call((), Some(&config_kwargs))
@@ -727,13 +798,14 @@ mod tests {
                 Some("https://gamma.example")
             );
             assert_eq!(
-                rust_config.base_url_rtds.as_deref(),
+                rust_config.base_url_reference_prices.as_deref(),
                 Some("wss://ws-live-data.example")
             );
             assert_eq!(
                 rust_config.base_url_data_api.as_deref(),
                 Some("https://data.example")
             );
+            assert_eq!(rust_config.gamma_http_max_retries, 0);
             assert_eq!(rust_config.ws_timeout_secs, 41);
             assert_eq!(rust_config.ws_max_subscriptions, 512);
             assert_eq!(
@@ -747,6 +819,73 @@ mod tests {
             assert_eq!(rust_config.resolve_poll_interval_secs, 45);
             assert_eq!(rust_config.resolve_poll_grace_secs, 12);
             assert_eq!(rust_config.resolve_poll_max_wait_secs, 2400);
+            assert_eq!(rust_config.book_snapshot_timeout_secs, 42);
+            assert_eq!(rust_config.book_stale_check_interval_secs, 7);
+            assert_eq!(rust_config.book_stale_threshold_secs, 9);
+            assert_eq!(
+                rust_config
+                    .api_key
+                    .as_ref()
+                    .map(|value| value.expose_secret()),
+                Some("namespace-key")
+            );
+            assert_eq!(
+                rust_config
+                    .api_secret
+                    .as_ref()
+                    .map(|value| value.expose_secret()),
+                Some("bmFtZXNwYWNlLXNlY3JldA==")
+            );
+            assert_eq!(
+                rust_config
+                    .passphrase
+                    .as_ref()
+                    .map(|value| value.expose_secret()),
+                Some("namespace-passphrase")
+            );
+        });
+    }
+
+    #[rstest]
+    fn data_config_py_constructor_accepts_book_sync_kwargs() {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("book_snapshot_timeout_secs", 42).unwrap();
+            kwargs
+                .set_item("book_stale_check_interval_secs", 7)
+                .unwrap();
+            kwargs.set_item("book_stale_threshold_secs", 9).unwrap();
+
+            let config = py
+                .get_type::<PolymarketDataClientConfig>()
+                .call((), Some(&kwargs))
+                .expect("data config should accept book sync kwargs");
+
+            assert_eq!(
+                config
+                    .getattr("book_snapshot_timeout_secs")
+                    .expect("timeout getter")
+                    .extract::<u64>()
+                    .expect("u64 timeout"),
+                42
+            );
+            assert_eq!(
+                config
+                    .getattr("book_stale_check_interval_secs")
+                    .expect("interval getter")
+                    .extract::<u64>()
+                    .expect("u64 interval"),
+                7
+            );
+            assert_eq!(
+                config
+                    .getattr("book_stale_threshold_secs")
+                    .expect("threshold getter")
+                    .extract::<u64>()
+                    .expect("u64 threshold"),
+                9
+            );
         });
     }
 
@@ -921,26 +1060,28 @@ mod tests {
     }
 
     #[rstest]
-    fn custom_data_getter_unwraps_rtds_payload_to_python_class() {
+    fn custom_data_getter_unwraps_polybolt_payload_to_python_class() {
         Python::initialize();
         Python::attach(|py| {
             register_polymarket_custom_data();
-            let _result = ensure_rust_extractor_registered::<PolymarketRtdsCryptoPrice>();
+            let _result = ensure_rust_extractor_registered::<PolymarketCryptoPrice>();
 
-            let mut metadata = Params::new();
-            metadata.insert("symbol".to_string(), json!("btcusdt"));
-            let payload = Arc::new(PolymarketRtdsCryptoPrice::new(
-                "btcusdt".to_string(),
-                Price::from("67234.50"),
+            let metadata = Params::new([("symbol".to_string(), json!("btcusd"))].into());
+
+            let payload = Arc::new(PolymarketCryptoPrice::new(
+                "btcusd".to_string(),
+                "chainlink".to_string(),
+                dec!(67234.50),
                 1_753_314_088_395,
                 1_753_314_088_421,
                 nautilus_core::UnixNanos::from_millis(1_753_314_088_395),
                 nautilus_core::UnixNanos::from_millis(1_753_314_088_421),
             ));
+
             let custom = CustomData::new(
                 payload,
                 DataType::new(
-                    PolymarketRtdsCryptoPrice::type_name_static(),
+                    PolymarketCryptoPrice::type_name_static(),
                     Some(metadata),
                     None,
                 ),
@@ -951,7 +1092,7 @@ mod tests {
 
             assert_eq!(
                 py_payload.get_type().name().expect("type name"),
-                "PolymarketRtdsCryptoPrice"
+                "PolymarketCryptoPrice"
             );
             assert_eq!(
                 py_payload
@@ -959,7 +1100,7 @@ mod tests {
                     .expect("symbol")
                     .extract::<String>()
                     .expect("extract symbol"),
-                "btcusdt"
+                "btcusd"
             );
             assert_eq!(
                 py_payload

@@ -13,39 +13,50 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::borrow::Cow;
+
 use ahash::AHashMap;
 use derive_builder::Builder;
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
 use nautilus_core::{
     serialization::{
-        deserialize_decimal, deserialize_decimal_from_str, deserialize_optional_decimal_from_str,
-        serialize_decimal_as_str,
+        decimal, deserialize_decimal, deserialize_decimal_from_str,
+        deserialize_optional_decimal_from_str, serialize_decimal_as_str,
     },
     string::secret::SecretString,
 };
+use nautilus_live::book::snapshot::SnapshotGate;
 use nautilus_model::{
     data::{
         Bar, Data, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, OrderBookDeltas,
-        OrderBookDepth10, QuoteTick, TradeTick,
+        OrderBookDepth, QuoteTick, TradeTick,
     },
+    identifiers::InstrumentId,
     reports::{FillReport, OrderStatusReport},
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use serde_json::value::RawValue;
 use ustr::Ustr;
 
 use crate::{
-    common::enums::{
-        HyperliquidBarInterval, HyperliquidFillDirection, HyperliquidLiquidationMethod,
-        HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidSide,
-        HyperliquidTimeInForce, HyperliquidTpSl, HyperliquidTwapStatus,
+    common::{
+        enums::{
+            HyperliquidBarInterval, HyperliquidFillDirection, HyperliquidLiquidationMethod,
+            HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidSide,
+            HyperliquidTimeInForce, HyperliquidTpSl, HyperliquidTwapStatus,
+        },
+        parse::is_false_or_none,
     },
-    http::models::{HyperliquidExchangeAction, HyperliquidExchangeRequest},
+    http::models::{
+        ClearinghouseState, HyperliquidExchangeAction, HyperliquidExchangeRequest, LeverageInfo,
+        SpotClearinghouseState,
+    },
 };
 
 /// Represents an outbound WebSocket message from client to Hyperliquid.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "method")]
 #[serde(rename_all = "lowercase")]
 pub enum HyperliquidWsRequest {
@@ -71,7 +82,7 @@ pub enum HyperliquidWsRequest {
 }
 
 /// Represents subscription request types for WebSocket feeds.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "camelCase")]
 pub enum SubscriptionRequest {
@@ -98,6 +109,16 @@ pub enum SubscriptionRequest {
         #[serde(rename = "nSigFigs")]
         n_sig_figs: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        mantissa: Option<u32>,
+    },
+    /// Compact book feed used by the web application.
+    #[serde(rename = "l2")]
+    L2 {
+        #[serde(rename = "c")]
+        coin: Ustr,
+        #[serde(rename = "s", skip_serializing_if = "Option::is_none")]
+        n_sig_figs: Option<u32>,
+        #[serde(rename = "m", skip_serializing_if = "Option::is_none")]
         mantissa: Option<u32>,
     },
     /// Trade updates.
@@ -129,10 +150,18 @@ pub enum SubscriptionRequest {
     UserTwapHistory { user: String },
     /// Best bid/offer updates.
     Bbo { coin: Ustr },
+    /// Default perp dex account state.
+    ClearinghouseState { user: String },
+    /// Spot balances and holds.
+    SpotState {
+        user: String,
+        #[serde(default, rename = "isPortfolioMargin")]
+        is_portfolio_margin: bool,
+    },
 }
 
 /// Post request wrapper for info and action requests.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "lowercase")]
 pub enum PostRequest {
@@ -145,7 +174,7 @@ pub enum PostRequest {
 }
 
 /// Action payload with signature.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ActionPayload {
     pub action: ActionRequest,
     pub nonce: u64,
@@ -156,7 +185,7 @@ pub struct ActionPayload {
 }
 
 /// Signature data.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SignatureData {
     pub r: SecretString,
     pub s: SecretString,
@@ -164,7 +193,9 @@ pub struct SignatureData {
 }
 
 /// Action request types.
-#[derive(Debug, Clone, Serialize)]
+///
+/// Fast-cancel flags are serialized only when true.
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "lowercase")]
 pub enum ActionRequest {
@@ -176,13 +207,13 @@ pub enum ActionRequest {
     /// Cancel orders.
     Cancel {
         cancels: Vec<CancelRequest>,
-        #[serde(rename = "f", skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "f", skip_serializing_if = "is_false_or_none")]
         fast: Option<bool>,
     },
     /// Cancel orders by client order ID.
     CancelByCloid {
         cancels: Vec<CancelByCloidRequest>,
-        #[serde(rename = "f", skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "f", skip_serializing_if = "is_false_or_none")]
         fast: Option<bool>,
     },
     /// Modify orders.
@@ -248,7 +279,7 @@ impl ActionRequest {
 }
 
 /// Order placement request.
-#[derive(Debug, Clone, Serialize, Builder)]
+#[derive(Clone, Debug, Serialize, Builder)]
 pub struct OrderRequest {
     /// Asset ID.
     pub a: u32,
@@ -268,7 +299,7 @@ pub struct OrderRequest {
 }
 
 /// Order type in request format.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "lowercase")]
 pub enum OrderTypeRequest {
@@ -285,7 +316,7 @@ pub enum OrderTypeRequest {
 }
 
 /// Time in force in request format.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum TimeInForceRequest {
     Alo,
@@ -294,7 +325,7 @@ pub enum TimeInForceRequest {
 }
 
 /// TP/SL in request format.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TpSlRequest {
     Tp,
@@ -302,7 +333,7 @@ pub enum TpSlRequest {
 }
 
 /// Cancel order request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelRequest {
     /// Asset ID.
     pub a: u32,
@@ -311,7 +342,7 @@ pub struct CancelRequest {
 }
 
 /// Cancel by client order ID request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CancelByCloidRequest {
     /// Asset ID.
     pub asset: u32,
@@ -320,7 +351,7 @@ pub struct CancelByCloidRequest {
 }
 
 /// Modify order request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ModifyRequest {
     /// Order ID.
     pub oid: u64,
@@ -329,15 +360,15 @@ pub struct ModifyRequest {
 }
 
 /// Subscription response data wrapper.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct SubscriptionResponseData {
     pub method: String,
     pub subscription: SubscriptionRequest,
 }
 
 /// Inbound WebSocket message from Hyperliquid server.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "channel")]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(remote = "Self", tag = "channel")]
 #[serde(rename_all = "camelCase")]
 pub enum HyperliquidWsMessage {
     /// Subscription confirmation.
@@ -356,6 +387,9 @@ pub enum HyperliquidWsMessage {
     Candle { data: CandleData },
     /// Level 2 order book.
     L2Book { data: WsBookData },
+    /// Compact book snapshot or compressed update.
+    #[serde(rename = "l2")]
+    L2 { data: WsCompactBookData },
     /// Trade updates.
     Trades { data: Vec<WsTradeData> },
     /// Order updates.
@@ -373,7 +407,7 @@ pub enum HyperliquidWsMessage {
     UserNonFundingLedgerUpdates { data: serde_json::Value },
     /// Active asset context.
     ActiveAssetCtx { data: WsActiveAssetCtxData },
-    /// Active spot asset context (same data as ActiveAssetCtx, different channel name).
+    /// Active spot asset context (same data as `ActiveAssetCtx`, different channel name).
     ActiveSpotAssetCtx { data: WsActiveAssetCtxData },
     /// Active asset data.
     ActiveAssetData { data: WsActiveAssetData },
@@ -387,17 +421,103 @@ pub enum HyperliquidWsMessage {
     Error { data: String },
     /// Pong response.
     Pong,
+    /// Default perp dex account state.
+    ClearinghouseState { data: WsClearinghouseState },
+    /// Spot balances and holds.
+    SpotState { data: WsSpotState },
+}
+
+impl<'de> Deserialize<'de> for HyperliquidWsMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        decode_ws_message(raw.get()).map_err(D::Error::custom)
+    }
+}
+
+pub(crate) fn decode_ws_message(text: &str) -> serde_json::Result<HyperliquidWsMessage> {
+    let header: WsMessageHeader = serde_json::from_str(text)?;
+
+    // Tagged enum buffering loses raw numeric tokens; parse active asset data directly
+    if header.channel == "activeAssetData" {
+        let message: WsActiveAssetDataMessage = serde_json::from_str(text)?;
+        return Ok(HyperliquidWsMessage::ActiveAssetData { data: message.data });
+    }
+
+    if header.channel == "l2" {
+        let message: WsCompactBookMessage = serde_json::from_str(text)?;
+        return Ok(HyperliquidWsMessage::L2 { data: message.data });
+    }
+
+    HyperliquidWsMessage::deserialize(&mut serde_json::Deserializer::from_str(text))
+}
+
+#[derive(Deserialize)]
+pub(super) struct WsMessageHeader<'a> {
+    #[serde(borrow)]
+    pub channel: Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+struct WsActiveAssetDataMessage {
+    data: WsActiveAssetData,
+}
+
+#[derive(Deserialize)]
+struct WsCompactBookMessage {
+    data: WsCompactBookData,
+}
+
+/// Perp account snapshot from the clearinghouse state channel.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsClearinghouseState {
+    #[serde(deserialize_with = "deserialize_clearinghouse_state")]
+    pub clearinghouse_state: ClearinghouseState,
+}
+
+fn deserialize_clearinghouse_state<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ClearinghouseState, D::Error> {
+    let state = ClearinghouseState::deserialize(deserializer)?;
+    if state.cross_margin_summary.is_none() {
+        return Err(D::Error::missing_field("crossMarginSummary"));
+    }
+
+    if state.withdrawable.is_none() {
+        return Err(D::Error::missing_field("withdrawable"));
+    }
+
+    Ok(state)
+}
+
+/// Spot account snapshot from the spot state channel.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsSpotState {
+    #[serde(deserialize_with = "deserialize_spot_state")]
+    pub spot_state: SpotClearinghouseState,
+}
+
+fn deserialize_spot_state<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SpotClearinghouseState, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.get("balances").is_none() {
+        return Err(D::Error::missing_field("balances"));
+    }
+
+    serde_json::from_value(value).map_err(D::Error::custom)
 }
 
 /// Post response data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PostResponse {
     pub id: u64,
     pub response: PostResponsePayload,
 }
 
 /// Post response payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "lowercase")]
 pub enum PostResponsePayload {
@@ -407,25 +527,25 @@ pub enum PostResponsePayload {
 }
 
 /// All mid prices data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct AllMidsData {
     pub mids: AHashMap<Ustr, String>,
 }
 
 /// `allDexsAssetCtxs` data payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsAllDexsAssetCtxsData {
     pub ctxs: Vec<(String, Vec<PerpsAssetCtx>)>,
 }
 
 /// Notification data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct NotificationData {
     pub notification: String,
 }
 
 /// Candlestick data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CandleData {
     /// Open time (millis).
     pub t: u64,
@@ -456,15 +576,71 @@ pub struct CandleData {
 }
 
 /// WebSocket book data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WsBookData {
     pub coin: Ustr,
     pub levels: [Vec<WsLevelData>; 2], // [bids, asks]
     pub time: u64,
 }
 
+/// Compact order book wire payload.
+#[derive(Clone, Debug)]
+pub enum WsCompactBookData {
+    Snapshot(WsBookData),
+    Update(WsCompactBookUpdate),
+}
+
+impl<'de> Deserialize<'de> for WsCompactBookData {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireData<'a> {
+            s: Option<WsBookData>,
+            #[serde(borrow)]
+            c: Option<CompactBookEncoded<'a>>,
+            u: Option<WsCompactBookUpdate>,
+        }
+
+        let data = WireData::deserialize(deserializer)?;
+
+        match (data.s, data.c, data.u) {
+            (Some(snapshot), _, _) => Ok(Self::Snapshot(snapshot)),
+            (_, Some(compressed), _) => super::l2::decode_update(&compressed.0)
+                .map(Self::Update)
+                .map_err(D::Error::custom),
+            (_, _, Some(update)) => Ok(Self::Update(update)),
+            _ => Err(D::Error::custom("Expected compact book snapshot or update")),
+        }
+    }
+}
+
+// The newtype lets serde borrow the string inside an optional payload
+#[derive(Deserialize)]
+struct CompactBookEncoded<'a>(#[serde(borrow)] Cow<'a, str>);
+
+/// Indexed changes to the previous compact book.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WsCompactBookUpdate {
+    #[serde(rename = "c")]
+    pub coin: Ustr,
+    #[serde(rename = "t")]
+    pub time: u64,
+    #[serde(rename = "l")]
+    pub levels: [Vec<WsCompactLevelUpdate>; 2],
+    #[serde(rename = "r")]
+    pub removed: [Vec<usize>; 2],
+}
+
+/// Replacement price and quantity for a compact book level.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WsCompactLevelUpdate {
+    #[serde(rename = "p", deserialize_with = "deserialize_decimal_from_str")]
+    pub px: Decimal,
+    #[serde(rename = "s", deserialize_with = "deserialize_decimal_from_str")]
+    pub sz: Decimal,
+}
+
 /// WebSocket level data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WsLevelData {
     /// Price.
     #[serde(
@@ -483,7 +659,7 @@ pub struct WsLevelData {
 }
 
 /// WebSocket trade data.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WsTradeData {
     pub coin: Ustr,
     pub side: HyperliquidSide,
@@ -504,7 +680,7 @@ pub struct WsTradeData {
 }
 
 /// WebSocket order data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsOrderData {
     pub order: WsBasicOrderData,
     pub status: HyperliquidOrderStatusEnum,
@@ -513,7 +689,7 @@ pub struct WsOrderData {
 }
 
 /// Basic order data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsBasicOrderData {
     pub coin: Ustr,
     pub side: HyperliquidSide,
@@ -547,10 +723,14 @@ pub struct WsBasicOrderData {
     /// Trailing stop parameters if applicable.
     #[serde(rename = "trailingStop")]
     pub trailing_stop: Option<WsTrailingStopData>,
+    /// Venue order type label (for example `"Stop Market"`), present on REST order rows
+    /// such as `frontendOpenOrders`, which omit `tpsl` and `isMarket`.
+    #[serde(rename = "orderType", default)]
+    pub order_type: Option<String>,
 }
 
 /// Trailing stop offset type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TrailingOffsetType {
     /// Price offset.
@@ -573,7 +753,7 @@ impl TrailingOffsetType {
 }
 
 /// Trailing stop data from WebSocket.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTrailingStopData {
     /// Trailing offset value.
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
@@ -591,7 +771,7 @@ pub struct WsTrailingStopData {
 }
 
 /// WebSocket user event data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum WsUserEventData {
     Fills {
@@ -620,7 +800,7 @@ pub enum WsUserEventData {
 }
 
 /// WebSocket fill data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsFillData {
     pub coin: Ustr,
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
@@ -664,7 +844,7 @@ pub struct WsFillData {
 }
 
 /// Fill liquidation data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct FillLiquidationData {
     #[serde(rename = "liquidatedUser")]
     pub liquidated_user: Option<String>,
@@ -674,7 +854,7 @@ pub struct FillLiquidationData {
 }
 
 /// WebSocket user funding data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserFundingData {
     pub time: u64,
     pub coin: Ustr,
@@ -690,7 +870,7 @@ pub struct WsUserFundingData {
 }
 
 /// WebSocket liquidation data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsLiquidationData {
     pub lid: u64,
     pub liquidator: String,
@@ -702,14 +882,14 @@ pub struct WsLiquidationData {
 }
 
 /// WebSocket non-user cancel data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsNonUserCancelData {
     pub coin: Ustr,
     pub oid: u64,
 }
 
 /// Trigger order activated event data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTriggerActivatedData {
     pub coin: Ustr,
     pub oid: u64,
@@ -723,7 +903,7 @@ pub struct WsTriggerActivatedData {
 }
 
 /// Trigger order triggered event data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTriggerTriggeredData {
     pub coin: Ustr,
     pub oid: u64,
@@ -742,7 +922,7 @@ pub struct WsTriggerTriggeredData {
 }
 
 /// WebSocket user fills data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserFillsData {
     #[serde(rename = "isSnapshot")]
     pub is_snapshot: Option<bool>,
@@ -751,7 +931,7 @@ pub struct WsUserFillsData {
 }
 
 /// WebSocket user fundings data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserFundingsData {
     #[serde(rename = "isSnapshot")]
     pub is_snapshot: Option<bool>,
@@ -760,7 +940,7 @@ pub struct WsUserFundingsData {
 }
 
 /// WebSocket active asset context data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum WsActiveAssetCtxData {
     Perp { coin: Ustr, ctx: PerpsAssetCtx },
@@ -768,7 +948,7 @@ pub enum WsActiveAssetCtxData {
 }
 
 /// Shared asset context fields.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct SharedAssetCtx {
     #[serde(
         rename = "dayNtlVlm",
@@ -789,7 +969,7 @@ pub struct SharedAssetCtx {
     )]
     pub mid_px: Option<Decimal>,
     #[serde(rename = "impactPxs")]
-    pub impact_pxs: Option<Vec<String>>,
+    pub impact_pxs: Option<Vec<Decimal>>,
     #[serde(
         rename = "dayBaseVlm",
         default,
@@ -799,7 +979,7 @@ pub struct SharedAssetCtx {
 }
 
 /// Perps asset context.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PerpsAssetCtx {
     #[serde(flatten)]
     pub shared: SharedAssetCtx,
@@ -817,7 +997,7 @@ pub struct PerpsAssetCtx {
 }
 
 /// Spot asset context.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct SpotAssetCtx {
     #[serde(flatten)]
     pub shared: SharedAssetCtx,
@@ -829,26 +1009,31 @@ pub struct SpotAssetCtx {
 }
 
 /// WebSocket active asset data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsActiveAssetData {
     pub user: String,
     pub coin: Ustr,
-    pub leverage: LeverageData,
-    #[serde(rename = "maxTradeSzs")]
-    pub max_trade_szs: [f64; 2],
-    #[serde(rename = "availableToTrade")]
-    pub available_to_trade: [f64; 2],
+    pub leverage: LeverageInfo,
+    #[serde(rename = "maxTradeSzs", deserialize_with = "deserialize_trade_limits")]
+    pub max_trade_szs: [Decimal; 2],
+    #[serde(
+        rename = "availableToTrade",
+        deserialize_with = "deserialize_trade_limits"
+    )]
+    pub available_to_trade: [Decimal; 2],
 }
 
-/// Leverage data.
-#[derive(Debug, Clone, Deserialize)]
-pub struct LeverageData {
-    pub value: f64,
-    pub type_: String,
+fn deserialize_trade_limits<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<[Decimal; 2], D::Error> {
+    <[DecimalToken; 2]>::deserialize(deserializer).map(|values| values.map(|value| value.0))
 }
+
+#[derive(Deserialize)]
+struct DecimalToken(#[serde(deserialize_with = "decimal::deserialize_json")] Decimal);
 
 /// WebSocket TWAP slice fills data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserTwapSliceFillsData {
     #[serde(rename = "isSnapshot")]
     pub is_snapshot: Option<bool>,
@@ -858,7 +1043,7 @@ pub struct WsUserTwapSliceFillsData {
 }
 
 /// TWAP slice fill data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTwapSliceFillData {
     pub fill: WsFillData,
     #[serde(rename = "twapId")]
@@ -866,7 +1051,7 @@ pub struct WsTwapSliceFillData {
 }
 
 /// WebSocket TWAP history data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsUserTwapHistoryData {
     #[serde(rename = "isSnapshot")]
     pub is_snapshot: Option<bool>,
@@ -875,7 +1060,7 @@ pub struct WsUserTwapHistoryData {
 }
 
 /// TWAP history data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsTwapHistoryData {
     pub state: TwapStateData,
     pub status: TwapStatusData,
@@ -885,7 +1070,7 @@ pub struct WsTwapHistoryData {
 }
 
 /// TWAP state data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct TwapStateData {
     pub coin: Ustr,
     pub user: String,
@@ -905,7 +1090,7 @@ pub struct TwapStateData {
 }
 
 /// TWAP status data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct TwapStatusData {
     pub status: HyperliquidTwapStatus,
     /// Present when `status` is `error`; otherwise often omitted.
@@ -914,11 +1099,77 @@ pub struct TwapStatusData {
 }
 
 /// WebSocket BBO data.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WsBboData {
     pub coin: Ustr,
     pub time: u64,
     pub bbo: [Option<WsLevelData>; 2], // [bid, ask]
+}
+
+/// Nautilus WebSocket message wrapper for routing to execution engine.
+///
+/// Wraps parsed messages from the handler.
+///
+/// All parsing happens in the handler layer, with parsed Nautilus domain objects.
+/// passed through to the Python layer.
+#[derive(Clone, Debug)]
+pub enum NautilusWsMessage {
+    /// Execution reports (order status and fills).
+    ExecutionReports(Vec<ExecutionReport>),
+    /// Parsed trade ticks.
+    Trades(Vec<TradeTick>),
+    /// Parsed quote tick (from BBO).
+    Quote(QuoteTick),
+    /// Parsed order book deltas.
+    Deltas(OrderBookDeltas),
+    /// Reconstructed compact book, retaining whether the venue supplied a snapshot.
+    CompactBook {
+        deltas: OrderBookDeltas,
+        depth: Option<Box<OrderBookDepth>>,
+        is_snapshot: bool,
+        output_gate: SnapshotGate,
+    },
+    /// Parsed order book depth-10 snapshot.
+    Depth(Box<OrderBookDepth>),
+    /// An order book frame that failed to parse, leaving the instrument's book out of sync.
+    BookInvalid {
+        instrument_id: InstrumentId,
+        output_gate: Option<SnapshotGate>,
+    },
+    /// Parsed candle/bar.
+    Candle(Bar),
+    /// Mark price update.
+    MarkPrice(MarkPriceUpdate),
+    /// Index price update.
+    IndexPrice(IndexPriceUpdate),
+    /// Funding rate update.
+    FundingRate(FundingRateUpdate),
+    /// Custom data (e.g. allMids).
+    CustomData(Data),
+    /// Error occurred.
+    Error(String),
+    /// WebSocket reconnected.
+    Reconnected,
+    /// Default perp dex account state.
+    ClearinghouseState(ClearinghouseState),
+    /// Spot balances and holds.
+    SpotState(SpotClearinghouseState),
+}
+
+/// Execution report wrapper for order status and fill reports.
+///
+/// This enum allows both order status updates and fill reports.
+/// to be sent through the execution engine.
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the variant size gap only crosses the threshold when high-precision widens the raw types"
+)]
+pub enum ExecutionReport {
+    /// Order status report.
+    Order(OrderStatusReport),
+    /// Fill report.
+    Fill(FillReport),
 }
 
 #[cfg(test)]
@@ -928,6 +1179,392 @@ mod tests {
     use serde_json;
 
     use super::*;
+    use crate::common::enums::HyperliquidLeverageType;
+
+    #[rstest]
+    fn compact_l2_borrows_plain_encoded_payload_and_owns_escaped_payload() {
+        let plain: CompactBookEncoded = serde_json::from_str(r#""YWJj""#).unwrap();
+        assert!(matches!(plain.0, Cow::Borrowed("YWJj")));
+        let escaped: CompactBookEncoded = serde_json::from_str(r#""YW\u004aj""#).unwrap();
+        assert!(matches!(escaped.0, Cow::Owned(ref value) if value == "YWJj"));
+    }
+
+    #[rstest]
+    fn compact_l2_decodes_snapshot_and_expanded_update_without_precision_loss() {
+        let snapshot = r#"{"data":{"s":{"coin":"xyz:NVDA","time":100,"levels":[
+            [{"px":"123456789012345.12345678","sz":"0.1234567890123456789012345678","n":1}],[]
+        ]}},"channel":"l2"}"#;
+        let HyperliquidWsMessage::L2 {
+            data: WsCompactBookData::Snapshot(book),
+        } = decode_ws_message(snapshot).unwrap()
+        else {
+            panic!("expected compact snapshot");
+        };
+        assert_eq!(book.coin, Ustr::from("xyz:NVDA"));
+        assert_eq!(book.levels[0][0].px, dec!(123456789012345.12345678));
+        assert_eq!(book.levels[0][0].sz, dec!(0.1234567890123456789012345678));
+
+        let update = r#"{"channel":"l2","data":{"u":{"c":"xyz:NVDA","t":100,
+            "r":[[0],[]],"l":[[{"p":"123456789012345.12345679","s":"2"}],[]]
+        }}}"#;
+        let HyperliquidWsMessage::L2 {
+            data: WsCompactBookData::Update(update),
+        } = serde_json::from_str(update).unwrap()
+        else {
+            panic!("expected compact update");
+        };
+        assert_eq!(update.time, book.time);
+        assert_eq!(update.removed[0], vec![0]);
+        assert_eq!(update.levels[0][0].px, dec!(123456789012345.12345679));
+    }
+
+    #[rstest]
+    #[case::plain(false)]
+    #[case::json_escaped(true)]
+    fn compact_l2_decodes_captured_compressed_update(#[case] escaped: bool) {
+        let capture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/ws_l2_capture.json")).unwrap();
+        let encoded = capture["update"]["data"]["c"].as_str().unwrap();
+        let encoded = if escaped {
+            encoded
+                .chars()
+                .map(|c| format!("\\u{:04x}", c as u32))
+                .collect::<String>()
+        } else {
+            encoded.to_string()
+        };
+        let frame = format!(r#"{{"channel":"l2","data":{{"c":"{encoded}"}}}}"#);
+        let HyperliquidWsMessage::L2 {
+            data: WsCompactBookData::Update(update),
+        } = decode_ws_message(&frame).unwrap()
+        else {
+            panic!("expected compressed compact update");
+        };
+        assert_eq!(update.coin, Ustr::from("BTC"));
+        assert_eq!(update.time, 1_793_945_698_742);
+        assert!(!update.levels[0].is_empty());
+    }
+
+    #[rstest]
+    #[case("{}")]
+    #[case(r#"{"c":42}"#)]
+    #[case(r#"{"c":"!"}"#)]
+    #[case(r#"{"c":"AAAA"}"#)]
+    #[case(r#"{"s":{"coin":"BTC","time":100,"levels":[]}}"#)]
+    #[case(r#"{"u":{"c":"BTC","t":100,"r":[[]],"l":[[],[]]}}"#)]
+    fn compact_l2_rejects_unusable_payloads(#[case] payload: &str) {
+        let frame = format!(r#"{{"channel":"l2","data":{payload}}}"#);
+        assert!(decode_ws_message(&frame).is_err());
+    }
+
+    #[rstest]
+    fn test_clearinghouse_state_accepts_zero_balances() {
+        let mut frame: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/ws_account_states.json")).unwrap();
+        let state = &mut frame["perp"]["data"]["clearinghouseState"];
+        state["withdrawable"] = serde_json::json!("0");
+        for field in [
+            "accountValue",
+            "totalNtlPos",
+            "totalRawUsd",
+            "totalMarginUsed",
+        ] {
+            state["crossMarginSummary"][field] = serde_json::json!("0");
+        }
+
+        let message = decode_ws_message(&frame["perp"].to_string()).unwrap();
+
+        let HyperliquidWsMessage::ClearinghouseState { data } = message else {
+            panic!("expected clearinghouse state");
+        };
+
+        let summary = data.clearinghouse_state.cross_margin_summary.unwrap();
+
+        assert_eq!(data.clearinghouse_state.withdrawable, Some(Decimal::ZERO));
+        assert_eq!(summary.account_value, Decimal::ZERO);
+        assert_eq!(summary.total_ntl_pos, Decimal::ZERO);
+        assert_eq!(summary.total_raw_usd, Decimal::ZERO);
+        assert_eq!(summary.total_margin_used, Decimal::ZERO);
+    }
+
+    #[rstest]
+    fn test_cancel_action_serialization(
+        #[values(None, Some(false), Some(true))] fast: Option<bool>,
+        #[values(false, true)] by_cloid: bool,
+    ) {
+        let (action, name) = if by_cloid {
+            (
+                ActionRequest::CancelByCloid {
+                    cancels: vec![CancelByCloidRequest {
+                        asset: 7,
+                        cloid: "0x0123456789abcdef0123456789abcdef".to_string(),
+                    }],
+                    fast,
+                },
+                "ws_cancel_by_cloid",
+            )
+        } else {
+            (
+                ActionRequest::Cancel {
+                    cancels: vec![CancelRequest { a: 7, o: 12345 }],
+                    fast,
+                },
+                "cancel",
+            )
+        };
+
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/cancel_actions.json")).unwrap();
+        let expected = &fixtures[name][if fast == Some(true) { "fast" } else { "normal" }];
+        let json = serde_json::to_value(&action).unwrap();
+        let msgpack = rmp_serde::to_vec_named(&action).unwrap();
+
+        assert_eq!(json, expected["json"]);
+        assert_eq!(
+            nautilus_core::hex::encode(msgpack),
+            expected["msgpack"].as_str().unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case("cross", HyperliquidLeverageType::Cross)]
+    #[case("isolated", HyperliquidLeverageType::Isolated)]
+    fn test_ws_active_asset_data_preserves_decimals(
+        #[case] leverage_type: &str,
+        #[case] expected_type: HyperliquidLeverageType,
+        #[values("number", "string", "scientific")] encoding: &str,
+        #[values(false, true)] serde_entry: bool,
+        #[values(false, true)] channel_last: bool,
+    ) {
+        let max_trade_szs = [
+            dec!(9007199254740993.01),
+            dec!(0.0000000000000000000000000001),
+        ];
+        let available_to_trade = [
+            dec!(0.1234567890123456789012345678),
+            dec!(1234567890.1234567890123456789),
+        ];
+        let mut json = include_str!("../../test_data/ws_active_asset_data_decimal.json")
+            .replace("\"cross\"", &format!("\"{leverage_type}\""));
+
+        if encoding != "number" {
+            for value in max_trade_szs.into_iter().chain(available_to_trade) {
+                let text = value.to_string();
+
+                let encoded = match encoding {
+                    "string" => format!("\"{text}\""),
+                    "scientific" => format!("{text}e0"),
+                    _ => unreachable!(),
+                };
+
+                json = json.replace(&text, &encoded);
+            }
+        }
+
+        if channel_last {
+            json = json
+                .replace("  \"channel\": \"activeAssetData\",\n", "")
+                .trim_end()
+                .strip_suffix('}')
+                .unwrap()
+                .to_string()
+                + ",\"channel\":\"activeAssetData\"}";
+        }
+
+        let msg = if serde_entry {
+            serde_json::from_str::<HyperliquidWsMessage>(&json).unwrap()
+        } else {
+            decode_ws_message(&json).unwrap()
+        };
+
+        let HyperliquidWsMessage::ActiveAssetData { data } = msg else {
+            panic!("Expected ActiveAssetData message");
+        };
+
+        assert_eq!(data.user, "0x0000000000000000000000000000000000000001");
+        assert_eq!(data.coin, "BTC");
+        assert_eq!(data.leverage.leverage_type, expected_type);
+        assert_eq!(data.leverage.value, 7);
+        assert_eq!(data.max_trade_szs, max_trade_szs);
+        assert_eq!(data.available_to_trade, available_to_trade);
+    }
+
+    #[rstest]
+    #[case(
+        "[1]",
+        serde_json::error::Category::Data,
+        "invalid length 1, expected an array of length 2"
+    )]
+    #[case(
+        "[1, 2, 3]",
+        serde_json::error::Category::Syntax,
+        "trailing characters"
+    )]
+    #[case(
+        "[null, 2]",
+        serde_json::error::Category::Data,
+        "invalid decimal significand"
+    )]
+    #[case(
+        "[\"not-a-number\", 2]",
+        serde_json::error::Category::Data,
+        "invalid decimal exponent"
+    )]
+    #[case(
+        "[\"\", 2]",
+        serde_json::error::Category::Data,
+        "invalid decimal significand"
+    )]
+    #[case(
+        "[true, 2]",
+        serde_json::error::Category::Data,
+        "invalid decimal exponent"
+    )]
+    #[case(
+        "[{}, 2]",
+        serde_json::error::Category::Data,
+        "invalid decimal significand"
+    )]
+    #[case(
+        "[0.00000000000000000000000000001, 2]",
+        serde_json::error::Category::Data,
+        "Number has a high precision that can not be represented."
+    )]
+    fn test_ws_active_asset_data_rejects_invalid_trade_limits(
+        #[values("maxTradeSzs", "availableToTrade")] field: &str,
+        #[case] values: &str,
+        #[case] category: serde_json::error::Category,
+        #[case] expected: &str,
+    ) {
+        let mut json =
+            include_str!("../../test_data/ws_active_asset_data_decimal.json").to_string();
+        let key = format!("\"{field}\": ");
+        let start = json.find(&key).unwrap() + key.len();
+        let end = start + json[start..].find(']').unwrap() + 1;
+        json.replace_range(start..end, values);
+        let error = decode_ws_message(&json).unwrap_err();
+
+        assert_eq!(error.classify(), category);
+        assert_eq!(
+            error.to_string().split(" at line ").next().unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case(r#"{"channel":"pong"}"#)]
+    #[case(r#"{"channel":"p\u006fng"}"#)]
+    fn test_decode_ws_message_pong(#[case] json: &str) {
+        let message = decode_ws_message(json).unwrap();
+
+        assert!(matches!(message, HyperliquidWsMessage::Pong));
+    }
+
+    #[rstest]
+    #[case("{}", "missing field `channel`")]
+    #[case(r#"{"channel":"activeAssetData"}"#, "missing field `data`")]
+    #[case(
+        r#"{"channel":"pong","channel":"activeAssetData"}"#,
+        "duplicate field `channel`"
+    )]
+    fn test_decode_ws_message_rejects_invalid_envelope(#[case] json: &str, #[case] expected: &str) {
+        let error = decode_ws_message(json).unwrap_err();
+
+        assert_eq!(error.classify(), serde_json::error::Category::Data);
+        assert_eq!(
+            error.to_string().split(" at line ").next().unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
+    fn test_ws_active_asset_ctx_preserves_decimals() {
+        let json = include_str!("../../test_data/ws_active_asset_ctx_decimal.json");
+        let msg: HyperliquidWsMessage = serde_json::from_str(json).unwrap();
+
+        let HyperliquidWsMessage::ActiveAssetCtx {
+            data: WsActiveAssetCtxData::Perp { coin, ctx },
+        } = msg
+        else {
+            panic!("Expected perpetual ActiveAssetCtx message");
+        };
+
+        assert_eq!(coin, "BTC");
+        assert_eq!(ctx.shared.day_ntl_vlm, dec!(1234567890.1234567890123456789));
+        assert_eq!(ctx.shared.prev_day_px, dec!(49000.12345678901234567890123));
+        assert_eq!(ctx.shared.mark_px, dec!(50000.12345678901234567890123));
+        assert_eq!(ctx.shared.mid_px, Some(dec!(50001.12345678901234567890123)));
+        assert_eq!(
+            ctx.shared.impact_pxs,
+            Some(vec![
+                dec!(50002.12345678901234567890123),
+                dec!(50003.12345678901234567890123),
+            ])
+        );
+        assert_eq!(
+            ctx.shared.day_base_vlm,
+            Some(dec!(12345.12345678901234567890123))
+        );
+        assert_eq!(ctx.funding, dec!(-0.0000000000000000000000000001));
+        assert_eq!(ctx.open_interest, dec!(9007199254740993.01));
+        assert_eq!(ctx.oracle_px, dec!(50004.12345678901234567890123));
+        assert_eq!(ctx.premium, Some(dec!(0.0000000000000000000000000002)));
+    }
+
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    fn test_ws_active_asset_ctx_optional_decimals(#[case] explicit_null: bool) {
+        let mut json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_data/ws_active_asset_ctx_decimal.json"
+        ))
+        .unwrap();
+        let ctx = json["data"]["ctx"].as_object_mut().unwrap();
+
+        for field in ["midPx", "impactPxs", "dayBaseVlm", "premium"] {
+            if explicit_null {
+                ctx.insert(field.to_string(), serde_json::Value::Null);
+            } else {
+                ctx.remove(field);
+            }
+        }
+
+        let msg: HyperliquidWsMessage = serde_json::from_value(json).unwrap();
+
+        let HyperliquidWsMessage::ActiveAssetCtx {
+            data: WsActiveAssetCtxData::Perp { ctx, .. },
+        } = msg
+        else {
+            panic!("Expected perpetual ActiveAssetCtx message");
+        };
+
+        assert_eq!(ctx.shared.mid_px, None);
+        assert_eq!(ctx.shared.impact_pxs, None);
+        assert_eq!(ctx.shared.day_base_vlm, None);
+        assert_eq!(ctx.premium, None);
+    }
+
+    #[rstest]
+    fn test_ws_active_spot_asset_ctx_preserves_decimals() {
+        let json = include_str!("../../test_data/ws_active_spot_asset_ctx_decimal.json");
+        let msg: HyperliquidWsMessage = serde_json::from_str(json).unwrap();
+
+        let HyperliquidWsMessage::ActiveSpotAssetCtx {
+            data: WsActiveAssetCtxData::Spot { coin, ctx },
+        } = msg
+        else {
+            panic!("Expected spot ActiveAssetCtx message");
+        };
+
+        assert_eq!(coin, "@107");
+        assert_eq!(ctx.shared.day_ntl_vlm, dec!(1234567890.1234567890123456789));
+        assert_eq!(ctx.shared.prev_day_px, dec!(31.12345678901234567890123456));
+        assert_eq!(ctx.shared.mark_px, dec!(32.12345678901234567890123456));
+        assert_eq!(ctx.shared.mid_px, None);
+        assert_eq!(ctx.shared.impact_pxs, None);
+        assert_eq!(ctx.shared.day_base_vlm, None);
+        assert_eq!(ctx.circulating_supply, dec!(9007199254740993.01));
+    }
 
     #[rstest]
     fn test_signature_data_serialization_and_debug_redaction() {
@@ -1059,7 +1696,7 @@ mod tests {
         assert_eq!(data.oid, 12345);
         assert_eq!(data.trigger_px, dec!(50000.0));
         assert_eq!(data.tpsl, HyperliquidTpSl::Sl);
-        assert_eq!(data.time, 1704470400000);
+        assert_eq!(data.time, 1_704_470_400_000);
     }
 
     #[rstest]
@@ -1109,7 +1746,7 @@ mod tests {
         assert_eq!(fill.px, dec!(31.737));
         assert_eq!(fill.sz, dec!(0.31));
         assert_eq!(fill.side, HyperliquidSide::Buy);
-        assert_eq!(fill.oid, 308086083674);
+        assert_eq!(fill.oid, 308_086_083_674);
         assert!(fill.crossed);
         assert_eq!(fill.fee, dec!(0.00021699));
         assert_eq!(fill.fee_token, "HYPE");
@@ -1211,54 +1848,4 @@ mod tests {
         assert_eq!(value["px"], serde_json::Value::from("66653.0"));
         assert_eq!(value["sz"], serde_json::Value::from("0.001"));
     }
-}
-
-/// Nautilus WebSocket message wrapper for routing to execution engine.
-///
-/// Wraps parsed messages from the handler.
-///
-/// All parsing happens in the handler layer, with parsed Nautilus domain objects.
-/// passed through to the Python layer.
-#[derive(Debug, Clone)]
-pub enum NautilusWsMessage {
-    /// Execution reports (order status and fills).
-    ExecutionReports(Vec<ExecutionReport>),
-    /// Parsed trade ticks.
-    Trades(Vec<TradeTick>),
-    /// Parsed quote tick (from BBO).
-    Quote(QuoteTick),
-    /// Parsed order book deltas.
-    Deltas(OrderBookDeltas),
-    /// Parsed order book depth-10 snapshot.
-    Depth10(Box<OrderBookDepth10>),
-    /// Parsed candle/bar.
-    Candle(Bar),
-    /// Mark price update.
-    MarkPrice(MarkPriceUpdate),
-    /// Index price update.
-    IndexPrice(IndexPriceUpdate),
-    /// Funding rate update.
-    FundingRate(FundingRateUpdate),
-    /// Custom data (e.g. allMids).
-    CustomData(Data),
-    /// Error occurred.
-    Error(String),
-    /// WebSocket reconnected.
-    Reconnected,
-}
-
-/// Execution report wrapper for order status and fill reports.
-///
-/// This enum allows both order status updates and fill reports.
-/// to be sent through the execution engine.
-#[derive(Debug, Clone)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the variant size gap only crosses the threshold when high-precision widens the raw types"
-)]
-pub enum ExecutionReport {
-    /// Order status report.
-    Order(OrderStatusReport),
-    /// Fill report.
-    Fill(FillReport),
 }

@@ -22,7 +22,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -38,7 +38,10 @@ use futures_util::{StreamExt, pin_mut};
 use nautilus_common::testing::wait_until_async;
 use nautilus_core::{AtomicSet, UnixNanos};
 use nautilus_deribit::{
-    common::{consts::DERIBIT_VENUE, enums::DeribitEnvironment},
+    common::{
+        consts::{DERIBIT_VENUE, DERIBIT_WS_SUBSCRIPTION_KEY, DERIBIT_WS_SUBSCRIPTION_QUOTA},
+        enums::DeribitEnvironment,
+    },
     data_types::DeribitVolatilityIndex,
     websocket::{
         auth::DERIBIT_DATA_SESSION_NAME,
@@ -48,16 +51,26 @@ use nautilus_deribit::{
         messages::{DeribitOrderParams, NautilusWsMessage},
     },
 };
+use nautilus_live::{
+    book::conformance::BookStreamChecker,
+    socket::{SocketControl, SocketReconnectRegistry, SocketReconnectRequestOutcome},
+};
 use nautilus_model::{
     data::Data,
-    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId},
+    enums::{BookType, OrderSide},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId},
     instruments::{CryptoPerpetual, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
-use nautilus_network::websocket::{AuthTracker, SubscriptionState, TransportBackend};
+use nautilus_network::websocket::{
+    AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
+    channel_message_handler,
+};
 use parking_lot::Mutex;
+use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use ustr::Ustr;
 
 fn data_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_data")
@@ -97,13 +110,60 @@ fn load_test_instruments() -> Vec<InstrumentAny> {
     vec![create_btc_perpetual()]
 }
 
-// ------------------------------------------------------------------------------------------------
-// Test Server State
-// ------------------------------------------------------------------------------------------------
+/// Book frames for gap-recovery tests: the first subscribe sends a snapshot, a contiguous
+/// delta, then a gapped delta; every resubscribe sends a fresh snapshot episode.
+fn book_gap_frames(n: usize, snapshot: &Value, delta: &Value) -> Vec<Value> {
+    fn with_ids(frame: &Value, change_id: u64, prev_change_id: Option<u64>) -> Value {
+        let mut frame = frame.clone();
+        frame["params"]["data"]["change_id"] = json!(change_id);
+        if let Some(prev) = prev_change_id {
+            frame["params"]["data"]["prev_change_id"] = json!(prev);
+        }
+
+        frame
+    }
+
+    if n == 0 {
+        vec![
+            with_ids(snapshot, 100, None),
+            with_ids(delta, 101, Some(100)),
+            with_ids(delta, 105, Some(104)),
+        ]
+    } else {
+        vec![
+            with_ids(snapshot, 200, None),
+            with_ids(delta, 201, Some(200)),
+        ]
+    }
+}
+
+async fn send_book_gap_frames(
+    socket: &mut WebSocket,
+    state: &TestServerState,
+    snapshot: &Value,
+    delta: &Value,
+) {
+    let n = state.book_subscribe_count.fetch_add(1, Ordering::Relaxed);
+    let frames = book_gap_frames(n, snapshot, delta);
+
+    for frame in frames {
+        if socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 struct TestServerState {
     connection_count: Arc<tokio::sync::Mutex<usize>>,
+    connection_total: Arc<AtomicUsize>,
+    close_frames: Arc<AtomicUsize>,
+    requests: Arc<tokio::sync::Mutex<Vec<(usize, String)>>>,
+    request_times: Arc<tokio::sync::Mutex<Vec<Instant>>>,
     subscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
     subscription_events: Arc<tokio::sync::Mutex<Vec<(String, bool)>>>,
     unsubscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
@@ -122,6 +182,8 @@ struct TestServerState {
     fail_next_auth: Arc<AtomicBool>,
     auth_expires_in: Arc<tokio::sync::Mutex<u64>>,
     suppress_private_subscribe_ack: Arc<AtomicBool>,
+    book_gap_mode: Arc<AtomicBool>,
+    book_subscribe_count: Arc<AtomicUsize>,
 }
 
 impl TestServerState {
@@ -134,18 +196,16 @@ impl TestServerState {
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// Mock WebSocket Handler
-// ------------------------------------------------------------------------------------------------
-
 async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<TestServerState>>,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(32_000)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
+    let connection = state.connection_total.fetch_add(1, Ordering::Relaxed) + 1;
     {
         let mut count = state.connection_count.lock().await;
         *count += 1;
@@ -189,6 +249,14 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                 let method = payload.get("method").and_then(|m| m.as_str());
                 let id = payload.get("id").and_then(|i| i.as_u64());
 
+                state
+                    .requests
+                    .lock()
+                    .await
+                    .push((connection, text.to_string()));
+
+                state.request_times.lock().await.push(Instant::now());
+
                 match method {
                     Some("public/subscribe") => {
                         if let Some(params) = payload.get("params")
@@ -200,7 +268,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
 
                             for channel in channels {
                                 if let Some(channel_str) = channel.as_str() {
-                                    let should_fail = fail_list.contains(&channel_str.to_string());
+                                    let should_fail =
+                                        fail_list.iter().any(|i: &String| i == channel_str);
 
                                     state
                                         .subscription_events
@@ -225,8 +294,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                 "id": id,
                                 "result": subscribed_channels,
                                 "testnet": true,
-                                "usIn": 1699999999000000_u64,
-                                "usOut": 1699999999001000_u64,
+                                "usIn": 1_699_999_999_000_000_u64,
+                                "usOut": 1_699_999_999_001_000_u64,
                                 "usDiff": 1000
                             });
 
@@ -243,17 +312,30 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                 let data_payload = if channel.starts_with("trades.") {
                                     Some(&trades_payload)
                                 } else if channel.starts_with("book.") {
-                                    // Send snapshot first, then delta
-                                    if socket
-                                        .send(Message::Text(
-                                            book_snapshot_payload.to_string().into(),
-                                        ))
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
+                                    if state.book_gap_mode.load(Ordering::Relaxed) {
+                                        send_book_gap_frames(
+                                            &mut socket,
+                                            &state,
+                                            &book_snapshot_payload,
+                                            &book_delta_payload,
+                                        )
+                                        .await;
+
+                                        None
+                                    } else {
+                                        // Send snapshot first, then delta
+                                        if socket
+                                            .send(Message::Text(
+                                                book_snapshot_payload.to_string().into(),
+                                            ))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+
+                                        Some(&book_delta_payload)
                                     }
-                                    Some(&book_delta_payload)
                                 } else if channel.starts_with("ticker.") {
                                     Some(&ticker_payload)
                                 } else if channel.starts_with("quote.") {
@@ -291,7 +373,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                             }
                         }
                     }
-                    Some("public/unsubscribe") => {
+                    Some("public/unsubscribe" | "private/unsubscribe") => {
                         if let Some(params) = payload.get("params")
                             && let Some(channels) =
                                 params.get("channels").and_then(|c| c.as_array())
@@ -423,8 +505,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                 "enabled_features": []
                             },
                             "testnet": true,
-                            "usIn": 1699999999000000_u64,
-                            "usOut": 1699999999001000_u64,
+                            "usIn": 1_699_999_999_000_000_u64,
+                            "usOut": 1_699_999_999_001_000_u64,
                             "usDiff": 1000
                         });
 
@@ -474,6 +556,28 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                             break;
                         }
                     }
+                    Some(
+                        "private/buy"
+                        | "private/sell"
+                        | "private/edit"
+                        | "private/cancel"
+                        | "private/cancel_all_by_instrument",
+                    ) => {
+                        let error_response = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": 10009, "message": "not_enough_funds"},
+                            "testnet": true
+                        });
+
+                        if socket
+                            .send(Message::Text(error_response.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Some("private/subscribe") => {
                         // Suppress ACK to simulate a lost/rejected subscription
                         if state.suppress_private_subscribe_ack.load(Ordering::Relaxed) {
@@ -489,7 +593,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
 
                             for channel in channels {
                                 if let Some(channel_str) = channel.as_str() {
-                                    let should_fail = fail_list.contains(&channel_str.to_string());
+                                    let should_fail =
+                                        fail_list.iter().any(|i: &String| i == channel_str);
 
                                     state
                                         .subscription_events
@@ -513,43 +618,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                 "id": id,
                                 "result": subscribed_channels,
                                 "testnet": true,
-                                "usIn": 1699999999000000_u64,
-                                "usOut": 1699999999001000_u64,
+                                "usIn": 1_699_999_999_000_000_u64,
+                                "usOut": 1_699_999_999_001_000_u64,
                                 "usDiff": 1000
-                            });
-
-                            if socket
-                                .send(Message::Text(response.to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    Some("private/unsubscribe") => {
-                        if let Some(params) = payload.get("params")
-                            && let Some(channels) =
-                                params.get("channels").and_then(|c| c.as_array())
-                        {
-                            let mut unsubscribed = Vec::new();
-
-                            for channel in channels {
-                                if let Some(channel_str) = channel.as_str() {
-                                    state
-                                        .unsubscriptions
-                                        .lock()
-                                        .await
-                                        .push(channel_str.to_string());
-                                    unsubscribed.push(channel_str.to_string());
-                                }
-                            }
-
-                            let response = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": unsubscribed,
-                                "testnet": true
                             });
 
                             if socket
@@ -571,7 +642,10 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                     break;
                 }
             }
-            Message::Close(_) => break,
+            Message::Close(_) => {
+                state.close_frames.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
             _ => {}
         }
     }
@@ -597,7 +671,6 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
             .expect("websocket server failed");
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
     addr
 }
 
@@ -625,6 +698,35 @@ fn create_test_client_without_credentials(ws_url: &str) -> DeribitWebSocketClien
         DeribitEnvironment::Testnet,
     )
     .expect("failed to construct deribit websocket client")
+}
+
+async fn connect_and_wait(client: &mut DeribitWebSocketClient) {
+    client.connect().await.expect("connect failed");
+    client
+        .wait_until_active(5.0)
+        .await
+        .expect("client inactive");
+}
+
+async fn wait_for_subscription_event(
+    state: &Arc<TestServerState>,
+    prefix: &'static str,
+    expected_success: bool,
+) {
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move {
+                state
+                    .subscription_events()
+                    .await
+                    .iter()
+                    .any(|(ch, ok)| ch.starts_with(prefix) && *ok == expected_success)
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -681,7 +783,7 @@ async fn test_wait_until_active_timeout() {
 }
 
 #[tokio::test]
-async fn test_order_command_send_failure_does_not_emit_rejection() {
+async fn test_order_command_send_failure_emits_one_rejection() {
     let signal = Arc::new(AtomicBool::new(false));
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -726,18 +828,22 @@ async fn test_order_command_send_failure_does_not_emit_rejection() {
         })
         .unwrap();
 
-    let message = tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await;
-    if let Ok(Some(message)) = message {
-        assert!(
-            !matches!(
-                message,
-                NautilusWsMessage::OrderRejected(_)
-                    | NautilusWsMessage::OrderCancelRejected(_)
-                    | NautilusWsMessage::OrderModifyRejected(_)
-            ),
-            "send failure emitted rejection: {message:?}"
-        );
-    }
+    let message = tokio::time::timeout(Duration::from_millis(300), out_rx.recv())
+        .await
+        .expect("handler send failure should emit")
+        .expect("event channel closed");
+
+    let NautilusWsMessage::OrderRejected(rejected) = message else {
+        panic!("expected one OrderRejected, was {message:?}");
+    };
+
+    assert_eq!(rejected.client_order_id.as_str(), "ws-send-fail-test-001");
+    assert_eq!(rejected.reason.as_str(), "not connected");
+    assert!(!rejected.due_post_only);
+    assert!(
+        out_rx.try_recv().is_err(),
+        "handler send failure should emit one rejection"
+    );
 
     signal.store(true, Ordering::Relaxed);
     assert!(handle.await.unwrap().is_none());
@@ -793,11 +899,7 @@ async fn test_trades_subscription_flow() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
     client
@@ -806,20 +908,7 @@ async fn test_trades_subscription_flow() {
         .expect("subscribe failed");
 
     // Verify subscription event recorded
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscription_events()
-                    .await
-                    .iter()
-                    .any(|(ch, ok)| ch.starts_with("trades.") && *ok)
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_subscription_event(&state, "trades.", true).await;
 
     // Receive trade data from stream
     let stream = client.stream().unwrap();
@@ -849,11 +938,7 @@ async fn test_book_subscription_snapshot() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
     client
@@ -862,20 +947,7 @@ async fn test_book_subscription_snapshot() {
         .expect("subscribe failed");
 
     // Verify subscription event recorded
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscription_events()
-                    .await
-                    .iter()
-                    .any(|(ch, ok)| ch.starts_with("book.") && *ok)
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_subscription_event(&state, "book.", true).await;
 
     // Receive book data from stream (should receive snapshot first)
     let stream = client.stream().unwrap();
@@ -891,6 +963,62 @@ async fn test_book_subscription_snapshot() {
         }
         other => panic!("unexpected message: {other:?}"),
     }
+
+    client.close().await.expect("close failed");
+}
+
+#[tokio::test]
+async fn test_book_gap_recovery_emits_valid_stream() {
+    let state = Arc::new(TestServerState::default());
+    state.book_gap_mode.store(true, Ordering::Relaxed);
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws/api/v2");
+
+    let instruments = load_test_instruments();
+
+    let mut client = create_test_client(&ws_url);
+    client.cache_instruments(&instruments);
+    connect_and_wait(&mut client).await;
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    client
+        .subscribe_book(instrument_id, None)
+        .await
+        .expect("subscribe failed");
+
+    let mut checker = BookStreamChecker::new(BookType::L2_MBP, true);
+    checker.open(instrument_id);
+
+    let stream = client.stream().unwrap();
+    pin_mut!(stream);
+
+    let mut sequences = Vec::new();
+    while sequences.len() < 4 {
+        let message = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("timed out waiting for book data")
+            .expect("stream ended unexpectedly");
+
+        let NautilusWsMessage::Deltas(deltas) = message else {
+            panic!("unexpected message: {message:?}");
+        };
+
+        checker
+            .apply(&deltas)
+            .expect("book stream broke the contract");
+        sequences.push(deltas.sequence);
+    }
+
+    assert_eq!(sequences, vec![100, 101, 200, 201]);
+
+    client
+        .unsubscribe_book(instrument_id, None)
+        .await
+        .expect("unsubscribe failed");
+    checker.close(instrument_id);
+
+    let quiet = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
+    assert!(quiet.is_err(), "unexpected output after close: {quiet:?}");
 
     client.close().await.expect("close failed");
 }
@@ -912,11 +1040,7 @@ async fn test_ticker_subscription_flow() {
     mark_price_subs.insert(instrument_id);
     client.set_mark_price_subs(mark_price_subs);
 
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     client
         .subscribe_ticker(instrument_id, None)
@@ -924,20 +1048,7 @@ async fn test_ticker_subscription_flow() {
         .expect("subscribe failed");
 
     // Verify subscription event recorded
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscription_events()
-                    .await
-                    .iter()
-                    .any(|(ch, ok)| ch.starts_with("ticker.") && *ok)
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_subscription_event(&state, "ticker.", true).await;
 
     // Receive ticker data from stream
     let stream = client.stream().unwrap();
@@ -974,11 +1085,7 @@ async fn test_ticker_subscription_emits_index_price_update() {
     index_price_subs.insert(instrument_id);
     client.set_index_price_subs(index_price_subs);
 
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     client
         .subscribe_ticker(instrument_id, None)
@@ -986,20 +1093,7 @@ async fn test_ticker_subscription_emits_index_price_update() {
         .expect("subscribe failed");
 
     // Verify subscription event recorded
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscription_events()
-                    .await
-                    .iter()
-                    .any(|(ch, ok)| ch.starts_with("ticker.") && *ok)
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_subscription_event(&state, "ticker.", true).await;
 
     // Receive ticker data from stream
     let stream = client.stream().unwrap();
@@ -1029,11 +1123,7 @@ async fn test_quote_subscription_flow() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
     client
@@ -1042,20 +1132,7 @@ async fn test_quote_subscription_flow() {
         .expect("subscribe failed");
 
     // Verify subscription event recorded
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscription_events()
-                    .await
-                    .iter()
-                    .any(|(ch, ok)| ch.starts_with("quote.") && *ok)
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_subscription_event(&state, "quote.", true).await;
 
     // Receive quote data from stream
     let stream = client.stream().unwrap();
@@ -1085,31 +1162,14 @@ async fn test_volatility_index_subscription_flow() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     client
         .subscribe_volatility_index("btc_usd")
         .await
         .expect("subscribe failed");
 
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscription_events()
-                    .await
-                    .iter()
-                    .any(|(ch, ok)| ch.starts_with("deribit_volatility_index.") && *ok)
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_subscription_event(&state, "deribit_volatility_index.", true).await;
 
     let stream = client.stream().unwrap();
     pin_mut!(stream);
@@ -1163,11 +1223,7 @@ async fn test_chart_subscription_flow() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
     client
@@ -1176,20 +1232,7 @@ async fn test_chart_subscription_flow() {
         .expect("subscribe failed");
 
     // Verify subscription event recorded
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscription_events()
-                    .await
-                    .iter()
-                    .any(|(ch, ok)| ch.starts_with("chart.trades.") && *ok)
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_subscription_event(&state, "chart.trades.", true).await;
 
     // Receive bar data from stream
     let stream = client.stream().unwrap();
@@ -1219,11 +1262,7 @@ async fn test_multiple_subscriptions() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
@@ -1268,11 +1307,7 @@ async fn test_unsubscribe() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
@@ -1282,20 +1317,7 @@ async fn test_unsubscribe() {
         .await
         .expect("subscribe failed");
 
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscription_events()
-                    .await
-                    .iter()
-                    .any(|(ch, ok)| ch.starts_with("trades.") && *ok)
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_subscription_event(&state, "trades.", true).await;
 
     // Unsubscribe
     client
@@ -1329,11 +1351,7 @@ async fn test_heartbeat_enable() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     // Heartbeat should be automatically enabled on connect (configured with 30s interval)
     wait_until_async(
@@ -1352,6 +1370,27 @@ async fn test_heartbeat_enable() {
 }
 
 #[tokio::test]
+async fn test_cancel_all_requests_leaves_a_later_subscription_usable() {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws/api/v2");
+    let mut client = create_test_client(&ws_url);
+    client.cache_instruments(&load_test_instruments());
+    connect_and_wait(&mut client).await;
+
+    client.cancel_all_requests();
+    assert!(client.cancellation_token().is_cancelled());
+
+    client
+        .subscribe_chart(InstrumentId::from("BTC-PERPETUAL.DERIBIT"), "1")
+        .await
+        .expect("later subscription sends");
+    wait_for_subscription_event(&state, "chart.trades.", true).await;
+
+    client.close().await.expect("close failed");
+}
+
+#[tokio::test]
 async fn test_heartbeat_test_request_response() {
     let state = Arc::new(TestServerState::default());
     state.send_test_request.store(true, Ordering::Relaxed);
@@ -1363,11 +1402,7 @@ async fn test_heartbeat_test_request_response() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     // Heartbeat is automatically enabled on connect (configured with 10s interval)
     // Wait for heartbeat to be enabled
@@ -1429,11 +1464,7 @@ async fn test_subscription_failure_handling() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
     client
@@ -1442,20 +1473,7 @@ async fn test_subscription_failure_handling() {
         .expect("subscribe call should not fail");
 
     // Verify failure event recorded
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscription_events()
-                    .await
-                    .iter()
-                    .any(|(ch, ok)| ch.starts_with("trades.") && !ok)
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_subscription_event(&state, "trades.", false).await;
 
     client.close().await.expect("close failed");
 }
@@ -1472,11 +1490,7 @@ async fn test_reconnection_after_disconnect() {
 
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
     client
@@ -1485,20 +1499,7 @@ async fn test_reconnection_after_disconnect() {
         .expect("subscribe failed");
 
     // Wait for initial subscription
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscription_events()
-                    .await
-                    .iter()
-                    .any(|(ch, ok)| ch.starts_with("trades.") && *ok)
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_subscription_event(&state, "trades.", true).await;
 
     state.clear_subscription_events().await;
 
@@ -1531,11 +1532,7 @@ async fn test_instrument_cache_usage() {
     // Cache instruments before connect
     client.cache_instruments(&instruments);
 
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
     client
@@ -1574,11 +1571,7 @@ async fn test_cache_instrument_single() {
     let instrument = create_btc_perpetual();
     client.cache_instrument(instrument);
 
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
     client
@@ -1601,6 +1594,71 @@ async fn test_cache_instrument_single() {
         other => panic!("unexpected message: {other:?}"),
     }
 
+    client.close().await.expect("close failed");
+}
+
+#[tokio::test]
+async fn venue_rejection_sends_one_order_command() {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws/api/v2");
+    let mut client = create_authenticated_client(&ws_url);
+    connect_and_wait(&mut client).await;
+    client
+        .authenticate(None)
+        .await
+        .expect("authentication failed");
+    let stream = client.stream().expect("stream");
+    pin_mut!(stream);
+
+    client
+        .submit_order(
+            OrderSide::Buy,
+            DeribitOrderParams {
+                instrument_name: "BTC-PERPETUAL".to_string(),
+                amount: Decimal::new(1, 0),
+                order_type: "limit".to_string(),
+                label: Some("retry-once-001".to_string()),
+                price: Some(Decimal::new(50_000, 0)),
+                time_in_force: Some("good_til_cancelled".to_string()),
+                post_only: None,
+                reject_post_only: None,
+                reduce_only: None,
+                trigger_price: None,
+                trigger: None,
+                max_show: None,
+                valid_until: None,
+            },
+            ClientOrderId::new("retry-once-001"),
+            TraderId::from("TESTER-001"),
+            StrategyId::from("S-001"),
+            InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+        )
+        .await
+        .expect("submit queued");
+
+    let message = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("venue rejection should arrive")
+        .expect("stream ended");
+    let requests = state.requests.lock().await;
+    let buys: Vec<_> = requests
+        .iter()
+        .filter(|(_, body)| body.contains("private/buy"))
+        .collect();
+
+    match message {
+        NautilusWsMessage::OrderRejected(rejected) => {
+            assert_eq!(rejected.client_order_id.as_str(), "retry-once-001");
+            assert_eq!(rejected.reason.as_str(), "not_enough_funds");
+        }
+        other => panic!("expected one OrderRejected, was {other:?}"),
+    }
+
+    assert_eq!(buys.len(), 1);
+    assert!(buys[0].1.contains("BTC-PERPETUAL"));
+
+    drop(requests);
     client.close().await.expect("close failed");
 }
 
@@ -1628,11 +1686,7 @@ async fn test_authentication_success() {
 
     let mut client = create_authenticated_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     // Before auth
     assert!(!client.is_authenticated());
@@ -1660,11 +1714,7 @@ async fn test_authentication_session_scope() {
 
     let mut client = create_authenticated_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     // Authenticate with session scope
     client
@@ -1697,11 +1747,7 @@ async fn test_authentication_without_credentials_fails() {
     // Create client explicitly without credentials (bypasses env var resolution)
     let mut client = create_test_client_without_credentials(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     // Attempt to authenticate should fail
     let result = client.authenticate(None).await;
@@ -1723,11 +1769,7 @@ async fn test_raw_subscription_requires_authentication() {
 
     let mut client = create_authenticated_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
@@ -1754,11 +1796,7 @@ async fn test_raw_subscription_after_authentication() {
 
     let mut client = create_authenticated_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     // Authenticate first
     client
@@ -1805,11 +1843,7 @@ async fn test_100ms_subscription_without_authentication() {
     // Create client without credentials (public only)
     let mut client = create_test_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
 
@@ -1850,11 +1884,7 @@ async fn test_reconnection_with_reauthentication() {
 
     let mut client = create_authenticated_client(&ws_url);
     client.cache_instruments(&instruments);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     // Authenticate with session scope
     client
@@ -1912,11 +1942,7 @@ async fn test_user_subscription_confirmed_after_auth() {
     let ws_url = format!("ws://{addr}/ws/api/v2");
 
     let mut client = create_authenticated_client(&ws_url);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     client
         .authenticate_session("nautilus-test")
@@ -1963,11 +1989,7 @@ async fn test_user_subscription_failure_leaves_state_clean_for_retry() {
     let ws_url = format!("ws://{addr}/ws/api/v2");
 
     let mut client = create_authenticated_client(&ws_url);
-    client.connect().await.expect("connect failed");
-    client
-        .wait_until_active(5.0)
-        .await
-        .expect("client inactive");
+    connect_and_wait(&mut client).await;
 
     client
         .authenticate_session("nautilus-test")
@@ -2036,4 +2058,507 @@ async fn test_user_subscription_failure_leaves_state_clean_for_retry() {
     );
 
     client.close().await.expect("close failed");
+}
+
+#[rstest]
+#[case::public_initial(false, false)]
+#[case::private_initial(true, false)]
+#[case::public_reconnect(false, true)]
+#[case::private_reconnect(true, true)]
+#[tokio::test]
+async fn test_subscription_batches_cover_initial_burst_and_reconnect(
+    #[case] authenticated: bool,
+    #[case] reconnect: bool,
+) {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws/api/v2");
+    let registry = SocketReconnectRegistry::default();
+    let client_id = ClientId::from("BATCH-TEST");
+    let endpoint = Ustr::from("subscriptions");
+    let control =
+        SocketControl::with_registry(client_id, Some(*DERIBIT_VENUE), endpoint, &registry);
+
+    let mut client = if authenticated {
+        create_authenticated_client(&ws_url)
+    } else {
+        create_test_client_without_credentials(&ws_url)
+    }
+    .with_socket_control(control);
+
+    client.connect().await.unwrap();
+    if authenticated {
+        client
+            .authenticate_session(DERIBIT_DATA_SESSION_NAME)
+            .await
+            .unwrap();
+    }
+
+    let channels: Vec<String> = (0..1500)
+        .map(|i| {
+            if authenticated {
+                format!("user.changes.BTC-27DEC30-{}-C.100ms", 100_000 + i)
+            } else {
+                format!("ticker.BTC-27DEC30-{}-C.100ms", 100_000 + i)
+            }
+        })
+        .collect();
+
+    client.subscribe(channels.clone()).await.unwrap();
+    client
+        .subscribe(vec![channels[0].clone(), channels[1499].clone()])
+        .await
+        .unwrap();
+
+    client.wait_for_subscriptions_confirmed(5.0).await.unwrap();
+
+    if reconnect {
+        let handle = registry.handle(client_id, endpoint).unwrap();
+        assert_eq!(
+            handle.request_reconnect(),
+            SocketReconnectRequestOutcome::Accepted
+        );
+    }
+
+    let connection = if reconnect { 2 } else { 1 };
+
+    let method = if authenticated {
+        "private/subscribe"
+    } else {
+        "public/subscribe"
+    };
+
+    wait_until_async(
+        || async {
+            state
+                .requests
+                .lock()
+                .await
+                .iter()
+                .filter(|(generation, _)| *generation == connection)
+                .map(|(_, text)| serde_json::from_str::<Value>(text).unwrap())
+                .filter(|request| request["method"] == method)
+                .map(|request| request["params"]["channels"].as_array().unwrap().len())
+                .sum::<usize>()
+                == channels.len()
+        },
+        Duration::from_secs(15),
+    )
+    .await;
+
+    client.wait_for_subscriptions_confirmed(5.0).await.unwrap();
+    client
+        .unsubscribe(vec![channels[0].clone(), channels[1499].clone()])
+        .await
+        .unwrap();
+    client.unsubscribe(channels.clone()).await.unwrap();
+    wait_until_async(
+        || async { state.unsubscriptions.lock().await.len() == channels.len() },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.close().await.unwrap();
+
+    let requests = state.requests.lock().await.clone();
+
+    let batches: Vec<Value> = requests
+        .iter()
+        .filter(|(generation, _)| *generation == connection)
+        .map(|(_, text)| {
+            assert!(text.len() <= 32_000);
+            serde_json::from_str(text).unwrap()
+        })
+        .filter(|request: &Value| request["method"] == method)
+        .collect();
+
+    assert_eq!(batches.len(), 2);
+    let mut actual: Vec<String> = batches
+        .iter()
+        .flat_map(|request| request["params"]["channels"].as_array().unwrap())
+        .map(|channel| channel.as_str().unwrap().to_string())
+        .collect();
+    actual.sort();
+    assert_eq!(actual, channels);
+    let mut unsubscribed = state.unsubscriptions.lock().await.clone();
+    unsubscribed.sort();
+    assert_eq!(unsubscribed, channels);
+
+    if authenticated {
+        assert_eq!(state.auth_request_count.load(Ordering::Relaxed), connection);
+    }
+
+    eprintln!(
+        "Subscription burst: {} channels -> {} requests (connection {connection})",
+        channels.len(),
+        batches.len()
+    );
+}
+
+#[tokio::test]
+async fn test_subscription_batching_preserves_unsubscribe_barrier() {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws/api/v2");
+    let mut client = create_test_client_without_credentials(&ws_url);
+    client.connect().await.unwrap();
+    let first = "ticker.BTC-PERPETUAL.100ms".to_string();
+    let last = "ticker.ETH-PERPETUAL.100ms".to_string();
+
+    let started = Instant::now();
+
+    for _ in 0..6 {
+        client.subscribe(vec![first.clone()]).await.unwrap();
+        client.unsubscribe(vec![first.clone()]).await.unwrap();
+    }
+
+    client.subscribe(vec![last.clone()]).await.unwrap();
+    client.subscribe(vec![last.clone()]).await.unwrap();
+    client.unsubscribe(vec![last.clone()]).await.unwrap();
+    wait_until_async(
+        || async {
+            state.subscription_events.lock().await.len() == 7
+                && state.unsubscriptions.lock().await.len() == 6
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    client.wait_for_subscriptions_confirmed(5.0).await.unwrap();
+    client.close().await.unwrap();
+    let requests: Vec<Value> = state
+        .requests
+        .lock()
+        .await
+        .iter()
+        .map(|(_, text)| serde_json::from_str(text).unwrap())
+        .filter(|request: &Value| request["method"].as_str().unwrap().contains("subscribe"))
+        .collect();
+    assert_eq!(requests.len(), 13);
+
+    for pair in requests[..12].as_chunks::<2>().0 {
+        assert_eq!(pair[0]["method"], "public/subscribe");
+        assert_eq!(pair[0]["params"]["channels"], json!([first]));
+        assert_eq!(pair[1]["method"], "public/unsubscribe");
+        assert_eq!(pair[1]["params"]["channels"], json!([first]));
+    }
+
+    assert_eq!(requests[12]["method"], "public/subscribe");
+    assert_eq!(requests[12]["params"]["channels"], json!([last]));
+    let last_request = *state.request_times.lock().await.last().unwrap();
+    assert!(
+        last_request.duration_since(started)
+            >= DERIBIT_WS_SUBSCRIPTION_QUOTA.replenish_interval() * 3
+    );
+    let mut active = std::collections::BTreeSet::new();
+
+    for request in &requests {
+        for channel in request["params"]["channels"].as_array().unwrap() {
+            if request["method"] == "public/subscribe" {
+                active.insert(channel.as_str().unwrap());
+            } else {
+                active.remove(channel.as_str().unwrap());
+            }
+        }
+    }
+
+    assert_eq!(active, std::collections::BTreeSet::from([last.as_str()]));
+}
+
+#[tokio::test]
+async fn test_adjacent_subscription_burst_reduces_wire_requests() {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws/api/v2");
+    let (message_handler, raw_rx) = channel_message_handler();
+    let config = WebSocketConfig::builder().url(ws_url).build().unwrap();
+    let ws_client = WebSocketClient::builder()
+        .config(config)
+        .message_handler(message_handler)
+        .default_quota(*DERIBIT_WS_SUBSCRIPTION_QUOTA)
+        .connect()
+        .await
+        .unwrap();
+    let signal = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+    let subscriptions = SubscriptionState::new('.');
+
+    let mut handler = DeribitWsFeedHandler::new(
+        signal.clone(),
+        cmd_rx,
+        raw_rx,
+        out_tx,
+        AuthTracker::new(),
+        subscriptions.clone(),
+        Arc::new(AtomicSet::new()),
+        Arc::new(AtomicSet::new()),
+        Arc::new(AtomicSet::new()),
+        None,
+        true,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    cmd_tx.send(HandlerCommand::SetClient(ws_client)).unwrap();
+    let channels: Vec<String> = (0..1500)
+        .map(|i| format!("ticker.BTC-27DEC30-{}-C.100ms", 100_000 + i))
+        .collect();
+
+    for channel in &channels {
+        subscriptions.add_reference(channel);
+        subscriptions.mark_subscribe(channel);
+        cmd_tx
+            .send(HandlerCommand::Subscribe {
+                channels: vec![channel.clone()],
+            })
+            .unwrap();
+    }
+
+    cmd_tx
+        .send(HandlerCommand::SetHeartbeat { interval: 37 })
+        .unwrap();
+
+    let task = tokio::spawn(async move { handler.next().await });
+    wait_until_async(
+        || async {
+            subscriptions.pending_subscribe_topics().is_empty()
+                && state.heartbeat_enabled.load(Ordering::Relaxed)
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    cmd_tx.send(HandlerCommand::Disconnect).unwrap();
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+    signal.store(true, Ordering::Relaxed);
+    assert!(task.await.unwrap().is_none());
+
+    let requests: Vec<Value> = state
+        .requests
+        .lock()
+        .await
+        .iter()
+        .map(|(_, payload)| {
+            assert!(payload.len() <= 32_000);
+            serde_json::from_str(payload).unwrap()
+        })
+        .collect();
+
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2],
+        json!({"jsonrpc": "2.0", "id": 3, "method": "public/set_heartbeat", "params": {"interval": 37}})
+    );
+
+    let actual: Vec<String> = requests[..2]
+        .iter()
+        .flat_map(|request| {
+            assert_eq!(request["jsonrpc"], "2.0");
+            assert_eq!(request["method"], "public/subscribe");
+            request["params"]["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|channel| channel.as_str().unwrap().to_string())
+        })
+        .collect();
+
+    assert_eq!(actual, channels);
+    assert_eq!(requests[0]["id"], 1);
+    assert_eq!(requests[1]["id"], 2);
+    eprintln!("Adjacent initial burst: 1500 individual Subscribe commands -> 2 wire requests");
+}
+
+#[tokio::test]
+async fn test_close_during_subscription_batches_sends_close_frame() {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws/api/v2");
+    let (message_handler, raw_rx) = channel_message_handler();
+    let config = WebSocketConfig::builder().url(ws_url).build().unwrap();
+    let ws_client = WebSocketClient::builder()
+        .config(config)
+        .message_handler(message_handler)
+        .default_quota(*DERIBIT_WS_SUBSCRIPTION_QUOTA)
+        .connect()
+        .await
+        .unwrap();
+    let signal = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let mut handler = DeribitWsFeedHandler::new(
+        signal.clone(),
+        cmd_rx,
+        raw_rx,
+        out_tx,
+        AuthTracker::new(),
+        SubscriptionState::new('.'),
+        Arc::new(AtomicSet::new()),
+        Arc::new(AtomicSet::new()),
+        Arc::new(AtomicSet::new()),
+        None,
+        true,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    cmd_tx.send(HandlerCommand::SetClient(ws_client)).unwrap();
+    let channels: Vec<String> = (0..15000)
+        .map(|i| format!("user.changes.BTC-27DEC30-{}-C.100ms", 100_000 + i))
+        .collect();
+    cmd_tx.send(HandlerCommand::Subscribe { channels }).unwrap();
+
+    let task = tokio::spawn(async move {
+        let result = handler.next().await;
+        (handler, result)
+    });
+
+    wait_until_async(
+        || async { state.requests.lock().await.len() >= 10 },
+        Duration::from_secs(5),
+    )
+    .await;
+    signal.store(true, Ordering::Relaxed);
+    let (handler, result) = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_none());
+    wait_until_async(
+        || async {
+            state.close_frames.load(Ordering::Relaxed) == 1
+                && *state.connection_count.lock().await == 0
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    assert_eq!(state.close_frames.load(Ordering::Relaxed), 1);
+    assert_eq!(*state.connection_count.lock().await, 0);
+    drop(handler);
+}
+
+#[rstest]
+#[case::public_subscribe(false, true, "public/subscribe")]
+#[case::private_subscribe(true, true, "private/subscribe")]
+#[case::public_unsubscribe(false, false, "public/unsubscribe")]
+#[case::private_unsubscribe(true, false, "private/unsubscribe")]
+#[tokio::test]
+async fn test_subscription_batches_exhaust_named_quota(
+    #[case] private: bool,
+    #[case] subscribe: bool,
+    #[case] method: &str,
+) {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws/api/v2");
+    let (message_handler, raw_rx) = channel_message_handler();
+    let config = WebSocketConfig::builder().url(ws_url).build().unwrap();
+    let ws_client = WebSocketClient::builder()
+        .config(config)
+        .message_handler(message_handler)
+        .keyed_quotas(vec![(
+            DERIBIT_WS_SUBSCRIPTION_KEY.to_string(),
+            *DERIBIT_WS_SUBSCRIPTION_QUOTA,
+        )])
+        .connect()
+        .await
+        .unwrap();
+    let signal = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let mut handler = DeribitWsFeedHandler::new(
+        signal.clone(),
+        cmd_rx,
+        raw_rx,
+        out_tx,
+        AuthTracker::new(),
+        SubscriptionState::new('.'),
+        Arc::new(AtomicSet::new()),
+        Arc::new(AtomicSet::new()),
+        Arc::new(AtomicSet::new()),
+        None,
+        true,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    cmd_tx.send(HandlerCommand::SetClient(ws_client)).unwrap();
+
+    let channels: Vec<String> = (0..11000)
+        .map(|i| {
+            if private {
+                format!("user.changes.BTC-27DEC30-{}-C.100ms", 100_000 + i)
+            } else {
+                format!("ticker.BTC-27DEC30-{}-C.100ms", 100_000 + i)
+            }
+        })
+        .collect();
+
+    let command = if subscribe {
+        HandlerCommand::Subscribe {
+            channels: channels.clone(),
+        }
+    } else {
+        HandlerCommand::Unsubscribe {
+            channels: channels.clone(),
+        }
+    };
+
+    cmd_tx.send(command).unwrap();
+    cmd_tx
+        .send(HandlerCommand::SetHeartbeat { interval: 37 })
+        .unwrap();
+    let started = Instant::now();
+
+    let task = tokio::spawn(async move { handler.next().await });
+    wait_until_async(
+        || async { state.heartbeat_enabled.load(Ordering::Relaxed) },
+        Duration::from_secs(10),
+    )
+    .await;
+    signal.store(true, Ordering::Relaxed);
+    assert!(task.await.unwrap().is_none());
+
+    let requests = state.requests.lock().await;
+
+    let batches: Vec<Value> = requests[..requests.len() - 1]
+        .iter()
+        .map(|(_, text)| {
+            assert!(text.len() <= 32_000);
+            serde_json::from_str(text).unwrap()
+        })
+        .collect();
+
+    let actual: Vec<String> = batches
+        .iter()
+        .flat_map(|request| {
+            assert_eq!(request["method"], method);
+            request["params"]["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|ch| ch.as_str().unwrap().to_string())
+        })
+        .collect();
+
+    let times = state.request_times.lock().await;
+    let burst = DERIBIT_WS_SUBSCRIPTION_QUOTA.burst_size().get() as usize;
+    assert!(batches.len() > burst + 1);
+    assert_eq!(times.len(), requests.len());
+    assert_eq!(actual, channels);
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests.last().unwrap().1).unwrap(),
+        json!({"jsonrpc":"2.0","id":batches.len() + 1,"method":"public/set_heartbeat","params":{"interval":37}})
+    );
+
+    for (index, time) in times.iter().take(batches.len()).enumerate().skip(burst) {
+        let minimum =
+            DERIBIT_WS_SUBSCRIPTION_QUOTA.replenish_interval() * (index - burst + 1) as u32;
+        assert!(
+            time.duration_since(started) >= minimum,
+            "Request {index} arrived before quota replenished: {:?} < {minimum:?}",
+            time.duration_since(started)
+        );
+    }
 }

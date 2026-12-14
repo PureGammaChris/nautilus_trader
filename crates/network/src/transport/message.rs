@@ -28,7 +28,7 @@ use bytes::Bytes;
 /// produce valid bytes; an in-house HFT backend may skip validation for
 /// performance and rely on the consumer's parser to catch malformed bytes.
 /// Use [`Self::as_text`] to view the payload as `&str`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     /// Text message. Payload is UTF-8 by contract, not by type guarantee.
     Text(Bytes),
@@ -184,7 +184,7 @@ impl From<Bytes> for Message {
 ///
 /// Mirrors the RFC 6455 close payload: a 16-bit status code followed by an
 /// optional UTF-8 reason string.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloseFrame {
     /// RFC 6455 close status code.
     pub code: u16,
@@ -284,14 +284,57 @@ mod tests {
 
     #[rstest]
     fn as_text_returns_none_for_invalid_utf8() {
-        let msg = Message::Text(Bytes::from_static(&[0xFF, 0xFE]));
+        let msg = Message::Text(Bytes::from_static(&[0xff, 0xfe]));
         assert!(msg.as_text().is_none());
     }
 
     #[rstest]
     fn as_text_returns_none_for_non_text() {
-        assert!(Message::binary(vec![1u8]).as_text().is_none());
+        assert!(Message::binary(vec![1_u8]).as_text().is_none());
         assert!(Message::ping(Bytes::new()).as_text().is_none());
         assert!(Message::Close(None).as_text().is_none());
+    }
+
+    #[rstest]
+    #[case(Message::text("text-17"), [true, false, false, false, false])]
+    #[case(Message::binary(b"binary-29".as_slice()), [false, true, false, false, false])]
+    #[case(Message::ping(b"ping-31".as_slice()), [false, false, true, false, false])]
+    #[case(Message::pong(b"pong-43".as_slice()), [false, false, false, true, false])]
+    #[case(Message::Close(None), [false, false, false, false, true])]
+    fn predicates_distinguish_variants(#[case] message: Message, #[case] expected: [bool; 5]) {
+        assert_eq!(
+            [
+                message.is_text(),
+                message.is_binary(),
+                message.is_ping(),
+                message.is_pong(),
+                message.is_close()
+            ],
+            expected
+        );
+    }
+
+    #[rstest]
+    fn text_conversions_preserve_payload() {
+        assert_eq!(
+            Message::from("borrowed-17"),
+            Message::Text(Bytes::from_static(b"borrowed-17"))
+        );
+        assert_eq!(
+            Message::from(String::from("owned-29")),
+            Message::Text(Bytes::from_static(b"owned-29"))
+        );
+    }
+
+    #[rstest]
+    fn binary_conversions_preserve_payload() {
+        assert_eq!(
+            Message::from(vec![0, 17, 255]),
+            Message::Binary(Bytes::from_static(&[0, 17, 255]))
+        );
+        assert_eq!(
+            Message::from(Bytes::from_static(&[128, 29])),
+            Message::Binary(Bytes::from_static(&[128, 29]))
+        );
     }
 }

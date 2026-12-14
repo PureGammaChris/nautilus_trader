@@ -159,6 +159,13 @@ pub fn quantity_from_decimal(value: Decimal, precision: u8) -> anyhow::Result<Qu
         .map_err(|e| anyhow::anyhow!("invalid quantity `{value}` at precision {precision}: {e}"))
 }
 
+/// Converts a Lighter funding rate quoted in percent (e.g. `0.0012` = 0.0012%)
+/// into a fractional rate.
+#[must_use]
+pub fn funding_rate_from_percent(percent: Decimal) -> Decimal {
+    percent / Decimal::ONE_HUNDRED
+}
+
 /// Converts a Unix millisecond timestamp into [`UnixNanos`].
 ///
 /// # Errors
@@ -172,6 +179,7 @@ pub fn parse_millis_to_nanos(millis: u64) -> anyhow::Result<UnixNanos> {
         .ok_or_else(|| {
             anyhow::anyhow!("millisecond timestamp {millis} overflows when scaled to nanoseconds")
         })?;
+
     Ok(UnixNanos::from(nanos))
 }
 
@@ -184,6 +192,7 @@ pub fn parse_micros_to_nanos(micros: u64) -> anyhow::Result<UnixNanos> {
     let nanos = micros.checked_mul(1_000).ok_or_else(|| {
         anyhow::anyhow!("microsecond timestamp {micros} overflows when scaled to nanoseconds")
     })?;
+
     Ok(UnixNanos::from(nanos))
 }
 
@@ -196,6 +205,7 @@ pub fn parse_secs_to_nanos(secs: u64) -> anyhow::Result<UnixNanos> {
     let nanos = secs.checked_mul(NANOSECONDS_IN_SECOND).ok_or_else(|| {
         anyhow::anyhow!("second timestamp {secs} overflows when scaled to nanoseconds")
     })?;
+
     Ok(UnixNanos::from(nanos))
 }
 

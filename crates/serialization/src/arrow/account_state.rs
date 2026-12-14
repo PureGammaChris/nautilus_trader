@@ -13,9 +13,15 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::collections::HashMap;
+
+use arrow::{datatypes::Schema, error::ArrowError, record_batch::RecordBatch};
 use nautilus_model::events::AccountState;
 
-use super::json::{JsonFieldSpec, impl_json_arrow};
+use super::{
+    ArrowSchemaProvider, DecodeTypedFromRecordBatch, EncodeToRecordBatch, EncodingError,
+    json::{JsonFieldSpec, decode_batch, encode_batch, metadata_for_type, schema_for_type},
+};
 
 const ACCOUNT_STATE_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("account_id", false),
@@ -25,35 +31,81 @@ const ACCOUNT_STATE_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8_json("margins", false),
     JsonFieldSpec::boolean("is_reported", false),
     JsonFieldSpec::utf8("event_id", false),
-    JsonFieldSpec::u64("ts_event", false),
-    JsonFieldSpec::u64("ts_init", false),
+    JsonFieldSpec::timestamp("ts_event", false),
+    JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::utf8_json("info", true),
 ];
 
-impl_json_arrow!(typed AccountState, "AccountState", ACCOUNT_STATE_FIELDS, &["info"]);
+impl ArrowSchemaProvider for AccountState {
+    fn get_schema(metadata: Option<HashMap<String, String>>) -> Schema {
+        schema_for_type("AccountState", metadata, ACCOUNT_STATE_FIELDS)
+    }
+}
+
+impl EncodeToRecordBatch for AccountState {
+    fn encode_batch<T>(
+        metadata: &HashMap<String, String>,
+        data: &[T],
+    ) -> Result<RecordBatch, ArrowError>
+    where
+        T: std::borrow::Borrow<Self>,
+    {
+        encode_batch(
+            "AccountState",
+            metadata,
+            data.iter().map(std::borrow::Borrow::borrow),
+            ACCOUNT_STATE_FIELDS,
+        )
+    }
+
+    fn metadata(&self) -> HashMap<String, String> {
+        metadata_for_type("AccountState")
+    }
+}
+
+impl DecodeTypedFromRecordBatch for AccountState {
+    fn decode_typed_batch(
+        metadata: &HashMap<String, String>,
+        record_batch: RecordBatch,
+    ) -> Result<Vec<Self>, EncodingError> {
+        let fields = if record_batch.schema().index_of("info").is_ok() {
+            ACCOUNT_STATE_FIELDS
+        } else {
+            &ACCOUNT_STATE_FIELDS[..ACCOUNT_STATE_FIELDS.len() - 1]
+        };
+        decode_batch(metadata, &record_batch, fields, Some("AccountState"))
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use nautilus_core::Params;
-    use nautilus_model::events::account::stubs::cash_account_state;
+    use nautilus_model::{
+        events::account::stubs::cash_account_state,
+        types::{AccountBalance, Money},
+    };
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
-    use crate::arrow::{DecodeTypedFromRecordBatch, EncodeToRecordBatch, json::encode_batch};
 
     #[rstest]
     fn test_account_state_round_trip(cash_account_state: AccountState) {
-        let mut info = Params::new();
-        info.insert(
-            "total_wallet_balance".to_string(),
-            json!("1525000.00000001"),
+        let info = Params::new(
+            [
+                (
+                    "total_wallet_balance".to_string(),
+                    json!("1525000.00000001"),
+                ),
+                ("can_trade".to_string(), json!(true)),
+            ]
+            .into(),
         );
-        info.insert("can_trade".to_string(), json!(true));
         let state = cash_account_state.with_info(Some(info));
         let metadata = state.metadata();
         let batch = AccountState::encode_batch(&metadata, std::slice::from_ref(&state)).unwrap();
-        let decoded = AccountState::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded =
+            AccountState::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].account_id, state.account_id);
@@ -61,6 +113,28 @@ mod tests {
         assert_eq!(decoded[0].margins, state.margins);
         assert_eq!(decoded[0].base_currency, state.base_currency);
         assert_eq!(decoded[0].info, state.info);
+    }
+
+    #[rstest]
+    fn test_account_state_exact_usd_round_trip(mut cash_account_state: AccountState) {
+        cash_account_state.balances = vec![AccountBalance::new(
+            Money::from_str_exact("1.0001 USD").unwrap(),
+            Money::from_str_exact("0.000001 USD").unwrap(),
+            Money::from_str_exact("1.000099 USD").unwrap(),
+        )];
+        let metadata = cash_account_state.metadata();
+        let batch =
+            AccountState::encode_batch(&metadata, std::slice::from_ref(&cash_account_state))
+                .unwrap();
+        let decoded =
+            AccountState::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
+
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].balances, cash_account_state.balances);
+        assert_eq!(
+            serde_json::to_value(&decoded[0]).unwrap(),
+            serde_json::to_value(&cash_account_state).unwrap(),
+        );
     }
 
     #[rstest]
@@ -74,7 +148,8 @@ mod tests {
             legacy_fields,
         )
         .unwrap();
-        let decoded = AccountState::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded =
+            AccountState::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded.len(), 1);
         assert!(decoded[0].info.is_none());

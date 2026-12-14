@@ -27,17 +27,20 @@ use ahash::AHashMap;
 use nautilus_core::UUID4;
 use ustr::Ustr;
 
-use crate::msgbus::{
-    Handler, IntoHandler, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
-    typed_handler::shareable_handler,
+use crate::{
+    messages::data::{DataResponse, DataResponseEnvelope},
+    msgbus::{
+        Handler, IntoHandler, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
+        typed_handler::shareable_handler,
+    },
 };
 
 /// Minimal message payload for message bus tests.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct StubMessage;
 
 /// No-op handler for message bus tests.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct StubMessageHandler {
     id: Ustr,
 }
@@ -57,7 +60,7 @@ pub fn get_stub_shareable_handler(id: Option<Ustr>) -> ShareableMessageHandler {
 }
 
 /// Handler that tracks whether it has been called.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct CallCheckHandler {
     id: Ustr,
     called: Arc<AtomicBool>,
@@ -67,6 +70,7 @@ impl CallCheckHandler {
     #[must_use]
     pub fn new(id: Option<Ustr>) -> Self {
         let unique_id = id.unwrap_or_else(|| Ustr::from(UUID4::new().as_str()));
+
         Self {
             id: unique_id,
             called: Arc::new(AtomicBool::new(false)),
@@ -105,7 +109,7 @@ pub fn get_call_check_handler(id: Option<Ustr>) -> (ShareableMessageHandler, Cal
 }
 
 /// Handler that saves messages it receives (for Any-based routing).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct AnySavingHandler<T> {
     id: Ustr,
     messages: Rc<RefCell<Vec<T>>>,
@@ -115,6 +119,7 @@ impl<T: Clone + 'static> AnySavingHandler<T> {
     #[must_use]
     pub fn new(id: Option<Ustr>) -> Self {
         let unique_id = id.unwrap_or_else(|| Ustr::from(UUID4::new().as_str()));
+
         Self {
             id: unique_id,
             messages: Rc::new(RefCell::new(Vec::new())),
@@ -169,8 +174,42 @@ pub fn get_any_saving_handler<T: Clone + 'static>(
 // Type alias for backward compatibility
 pub type MessageSavingHandler<T> = AnySavingHandler<T>;
 
+/// Saves typed payloads from terminal historical envelopes for payload-focused tests.
+#[must_use]
+pub fn get_response_saving_handler<T: Clone + 'static>(
+    id: Option<Ustr>,
+) -> (TypedHandler<DataResponseEnvelope>, AnySavingHandler<T>) {
+    let (payload_handler, saver) = get_any_saving_handler::<T>(id);
+
+    let handler = TypedHandler::from(move |envelope: &DataResponseEnvelope| {
+        if !envelope.completed() {
+            return;
+        }
+
+        let Some(response) = envelope.response() else {
+            return;
+        };
+
+        match response {
+            DataResponse::Data(r) => payload_handler.0.handle(r),
+            DataResponse::Instrument(r) => payload_handler.0.handle(r.as_ref()),
+            DataResponse::Instruments(r) => payload_handler.0.handle(r),
+            DataResponse::Book(r) => payload_handler.0.handle(r),
+            DataResponse::BookDeltas(r) => payload_handler.0.handle(r),
+            DataResponse::BookDepth(r) => payload_handler.0.handle(r),
+            DataResponse::Quotes(r) => payload_handler.0.handle(r),
+            DataResponse::Trades(r) => payload_handler.0.handle(r),
+            DataResponse::FundingRates(r) => payload_handler.0.handle(r),
+            DataResponse::OptionChainReferencePrice(r) => payload_handler.0.handle(r),
+            DataResponse::Bars(r) => payload_handler.0.handle(r),
+        }
+    });
+
+    (handler, saver)
+}
+
 /// Typed handler which saves the messages it receives (no downcast needed).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TypedMessageSavingHandler<T> {
     id: Ustr,
     messages: Rc<RefCell<Vec<T>>>,
@@ -180,6 +219,7 @@ impl<T: Clone + 'static> TypedMessageSavingHandler<T> {
     #[must_use]
     pub fn new(id: Option<Ustr>) -> Self {
         let unique_id = id.unwrap_or_else(|| Ustr::from(UUID4::new().as_str()));
+
         Self {
             id: unique_id,
             messages: Rc::new(RefCell::new(Vec::new())),
@@ -223,7 +263,7 @@ pub fn get_typed_message_saving_handler<T: Clone + 'static>(
 ///
 /// Unlike [`TypedMessageSavingHandler`] which borrows messages, this handler
 /// takes ownership which is required for `IntoEndpointMap` endpoints.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TypedIntoMessageSavingHandler<T> {
     id: Ustr,
     messages: Rc<RefCell<Vec<T>>>,
@@ -233,6 +273,7 @@ impl<T: 'static> TypedIntoMessageSavingHandler<T> {
     #[must_use]
     pub fn new(id: Option<Ustr>) -> Self {
         let unique_id = id.unwrap_or_else(|| Ustr::from(UUID4::new().as_str()));
+
         Self {
             id: unique_id,
             messages: Rc::new(RefCell::new(Vec::new())),
@@ -243,6 +284,7 @@ impl<T: 'static> TypedIntoMessageSavingHandler<T> {
     #[must_use]
     pub fn new_with_messages(id: Option<Ustr>, messages: Rc<RefCell<Vec<T>>>) -> Self {
         let unique_id = id.unwrap_or_else(|| Ustr::from(UUID4::new().as_str()));
+
         Self {
             id: unique_id,
             messages,
@@ -307,6 +349,7 @@ pub fn get_message_saving_handler<T: Clone + 'static>(id: Option<Ustr>) -> Share
     SAVING_HANDLERS.with(|handlers| {
         handlers.borrow_mut().insert(handler_id, Box::new(saver));
     });
+
     handler
 }
 
@@ -321,6 +364,7 @@ pub fn get_saved_messages<T: Clone + 'static>(handler: &ShareableMessageHandler)
         {
             return saver.get_messages();
         }
+
         Vec::new()
     })
 }

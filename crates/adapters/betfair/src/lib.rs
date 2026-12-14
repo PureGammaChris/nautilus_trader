@@ -15,21 +15,20 @@
 
 //! [NautilusTrader](https://nautilustrader.io) adapter for the [Betfair](https://www.betfair.com) betting exchange.
 //!
-//! The `nautilus-betfair` crate provides data and execution clients, streaming
-//! and REST API models, and full NautilusTrader integration for the Betfair
-//! betting exchange.
+//! The `nautilus-betfair` crate connects Betfair market data and order execution to NautilusTrader.
+//! It includes REST and streaming clients, instrument discovery, and historical file loading for
+//! backtesting, with shared protocol models and live-node factories.
 //!
-//! The official API reference can be found at <https://docs.developer.betfair.com/>.
+//! The official Betfair API reference can be found at <https://docs.developer.betfair.com/>.
 //!
 //! # NautilusTrader
 //!
-//! [NautilusTrader](https://nautilustrader.io) is an open-source, production-grade, Rust-native
-//! engine for multi-asset, multi-venue trading systems.
+//! [NautilusTrader](https://nautilustrader.io) is an open-source, production-grade, Rust-native trading engine
+//! with a deterministic, event-driven architecture for multi-asset, multi-venue systems.
 //!
-//! The system spans research, deterministic simulation, and live execution within a single
-//! event-driven architecture, providing research-to-live semantic parity.
+//! The system spans research, simulation, and live execution, providing research-to-live semantic parity.
 //!
-//! # Naming conventions
+//! # Naming Conventions
 //!
 //! Betfair's API uses British English spelling. This crate preserves those
 //! spellings in type names, method strings, and fixture files, e.g.
@@ -37,14 +36,21 @@
 //!
 //! # Feature Flags
 //!
-//! This crate provides feature flags to control source code inclusion during compilation:
+//! Feature flags control code inclusion for Rust builds and Python bindings:
 //!
+//! - `arrow`: Enables Apache Arrow data support.
 //! - `examples`: Enables the crate's example binaries.
 //! - `extension-module`: Builds as a Python extension module.
 //! - `high-precision`: Enables
 //!   [high-precision mode](https://nautilustrader.io/docs/nightly/getting_started/installation/#precision-mode)
 //!   to use 128-bit value types.
 //! - `python`: Enables Python bindings from [PyO3](https://pyo3.rs).
+//!
+//! # Documentation
+//!
+//! - [Integration guide](https://nautilustrader.io/docs/nightly/integrations/betfair/)
+//! - [Rust examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/adapters/betfair/examples)
+//! - [Python examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples/live/betfair)
 
 #![warn(rustc::all)]
 #![deny(unsafe_code)]
@@ -64,6 +70,8 @@ pub mod http;
 pub mod loader;
 pub mod provider;
 pub mod stream;
+
+pub(crate) mod book;
 
 #[cfg(feature = "python")]
 pub mod python;

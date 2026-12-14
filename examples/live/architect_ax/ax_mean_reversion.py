@@ -53,8 +53,8 @@ TRADE_SIZE = Decimal(1)
 BB_PERIOD = 20
 BB_STD = 2.0
 RSI_PERIOD = 14
-RSI_BUY_THRESHOLD = 0.30
-RSI_SELL_THRESHOLD = 0.70
+RSI_BUY_THRESHOLD = 30.0
+RSI_SELL_THRESHOLD = 70.0
 
 
 def main() -> None:
@@ -70,9 +70,9 @@ def main() -> None:
         )
         .with_reconciliation(reconciliation=True)
         .with_risk_engine_config(LiveRiskEngineConfig(bypass=True))
-        .with_timeout_connection(20)
-        .with_timeout_reconciliation(10)
-        .with_timeout_portfolio(10)
+        .with_timeout_connection_secs(20)
+        .with_timeout_reconciliation_secs(10)
+        .with_timeout_portfolio_secs(10)
         .with_timeout_disconnection_secs(10)
         .with_delay_post_stop_secs(5)
         .add_data_client(

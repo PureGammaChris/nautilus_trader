@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{backoff::ExponentialBackoff, dst};
 
 /// Configuration for retry behavior.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetryConfig {
     /// Maximum number of retry attempts (total attempts = 1 initial + `max_retries`).
@@ -105,9 +105,11 @@ impl Display for RetryError {
                 last_error,
             } => {
                 write!(f, "Retry budget exceeded ({attempt}/{max_attempts})")?;
+
                 if let Some(last_error) = last_error {
                     write!(f, ": last error: {last_error}")?;
                 }
+
                 Ok(())
             }
             Self::InvalidConfiguration { message } => {
@@ -154,10 +156,11 @@ where
 
     /// Returns a builder for a retry-managed invocation.
     ///
-    /// Set `retry_delay` to derive a minimum delay from an operation error. The retry loop uses the
-    /// greater of this minimum and the configured exponential backoff. Retry delays do not consume
-    /// the per-operation timeout. If the effective delay cannot fit within the remaining elapsed
-    /// budget, the original operation error is returned.
+    /// Set `retry_delay` to derive a minimum delay from an operation error, including errors
+    /// created by `create_error` for operation timeouts. The retry loop uses the greater of this
+    /// minimum and the configured exponential backoff. Retry delays do not consume the per-operation
+    /// timeout. If the effective delay cannot fit within the remaining elapsed budget, that error
+    /// is returned.
     ///
     /// Set `cancellation_token` to cancel the operation. Cancellation is checked at three points:
     ///
@@ -253,9 +256,11 @@ where
                     if let Some(e) = last_delayed_error {
                         return Err(e);
                     }
+
                     return Err(create_error(self.budget_exceeded_error(attempt, None)));
                 }
             }
+
             last_delayed_error = None;
 
             let attempt_future = async {
@@ -283,8 +288,10 @@ where
                     },
                     (None, None) => Ok(operation().await),
                 };
+
                 Ok(result)
             };
+
             let result = if let Some(deadline) = deadline {
                 tokio::select! {
                     biased;
@@ -301,7 +308,7 @@ where
                 attempt_future.await
             }?;
 
-            let (e, minimum_delay, timed_out) = match result {
+            let (e, timed_out) = match result {
                 Ok(Ok(success)) => {
                     if attempt > 0 {
                         log::trace!(
@@ -309,20 +316,19 @@ where
                             attempt + 1
                         );
                     }
+
                     return Ok(success);
                 }
-                Ok(Err(e)) => {
-                    let minimum_delay = retry_delay(&e);
-                    (e, minimum_delay, false)
-                }
+                Ok(Err(e)) => (e, false),
                 Err(_) => (
                     create_error(RetryError::OperationTimeout {
                         timeout_ms: self.config.operation_timeout_ms.unwrap_or(0),
                     }),
-                    None,
                     true,
                 ),
             };
+
+            let minimum_delay = retry_delay(&e);
 
             if !should_retry(&e) {
                 if timed_out {
@@ -330,6 +336,7 @@ where
                 } else {
                     log::trace!("Operation '{operation_name}' non-retryable error: {e}");
                 }
+
                 return Err(e);
             }
 
@@ -345,23 +352,23 @@ where
                         attempt + 1
                     );
                 }
+
                 return Err(e);
             }
 
             let mut delay = backoff.next_duration();
-
             if let Some(minimum_delay) = minimum_delay {
                 delay = delay.max(minimum_delay);
             }
 
-            if let Some(max_elapsed_ms) = self.config.max_elapsed_ms {
+            if let Some(max_elapsed) = max_elapsed {
                 let elapsed = start_time.elapsed();
-                let remaining = Duration::from_millis(max_elapsed_ms).saturating_sub(elapsed);
-
+                let remaining = max_elapsed.saturating_sub(elapsed);
                 if remaining.is_zero() {
                     if minimum_delay.is_some() {
                         return Err(e);
                     }
+
                     return Err(create_error(
                         self.budget_exceeded_error(attempt, Some(e.to_string())),
                     ));
@@ -370,6 +377,7 @@ where
                 if minimum_delay.is_some() && delay >= remaining {
                     return Err(e);
                 }
+
                 delay = delay.min(remaining);
             }
 
@@ -395,15 +403,7 @@ where
             // Yield even on zero-delay to avoid busy-wait loop
             if delay.is_zero() {
                 tokio::task::yield_now().await;
-
-                if minimum_delay.is_some() {
-                    last_delayed_error = Some(e);
-                }
-                attempt += 1;
-                continue;
-            }
-
-            if let Some(token) = cancellation_token {
+            } else if let Some(token) = cancellation_token {
                 tokio::select! {
                     biased;
                     () = dst::time::sleep(delay) => {},
@@ -450,6 +450,7 @@ where
         immediate_first: false,
         max_elapsed_ms: Some(180_000), // 3 minutes total budget
     };
+
     RetryManager::new(config)
 }
 
@@ -469,11 +470,12 @@ where
         immediate_first: true,
         max_elapsed_ms: Some(120_000), // 2 minutes total budget
     };
+
     RetryManager::new(config)
 }
 
 #[cfg(test)]
-mod test_utils {
+mod test_errors {
     use super::RetryError;
 
     #[derive(Debug, thiserror::Error)]
@@ -516,7 +518,7 @@ mod tests {
     #[cfg(not(all(feature = "simulation", madsim)))]
     use tokio::task::{spawn, yield_now};
 
-    use super::{test_utils::*, *};
+    use super::{test_errors::*, *};
     use crate::dst::time;
 
     const MAX_WAIT_ITERS: usize = 10_000;
@@ -541,6 +543,7 @@ mod tests {
             if condition() {
                 return;
             }
+
             yield_now().await;
         }
 
@@ -555,6 +558,7 @@ mod tests {
             if condition() {
                 return;
             }
+
             advance_clock(Duration::from_millis(1)).await;
             yield_now().await;
         }
@@ -573,6 +577,7 @@ mod tests {
         {
             assert_eq!(config.backoff_factor, 2.0);
         }
+
         assert_eq!(config.jitter_ms, 100);
         assert_eq!(config.operation_timeout_ms, Some(30_000));
         assert!(!config.immediate_first);
@@ -633,6 +638,7 @@ mod tests {
         let TestError::Timeout(reason) = error else {
             panic!("expected invalid configuration, was {error}");
         };
+
         assert_eq!(
             reason,
             RetryError::InvalidConfiguration {
@@ -691,6 +697,7 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         let result = manager
@@ -708,12 +715,17 @@ mod tests {
     }
 
     #[rstest]
+    #[case::error(false, 200)]
+    #[case::timeout(true, 250)]
     #[cfg_attr(
         not(all(feature = "simulation", madsim)),
         tokio::test(start_paused = true)
     )]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
-    async fn test_error_retry_delay_runs_outside_operation_timeout() {
+    async fn test_error_retry_delay_runs_outside_operation_timeout(
+        #[case] timeout: bool,
+        #[case] expected_elapsed_ms: u64,
+    ) {
         let config = RetryConfig {
             max_retries: 1,
             initial_delay_ms: 10,
@@ -724,25 +736,30 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(500),
         };
+
         let manager = RetryManager::new(config);
         let attempts = Arc::new(AtomicU32::new(0));
-        let attempts_clone = attempts.clone();
+        let attempts_clone = Arc::clone(&attempts);
         let start = time::Instant::now();
 
         let result = manager
             .invocation(
                 "test_error_delay",
                 move || {
-                    let attempts = attempts_clone.clone();
+                    let attempts = Arc::clone(&attempts_clone);
                     async move {
                         if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                            if timeout {
+                                std::future::pending::<()>().await;
+                            }
+
                             Err(TestError::Retryable("rate limit".to_string()))
                         } else {
                             Ok(42)
                         }
                     }
                 },
-                should_retry_test_error,
+                |_| true,
                 create_test_error,
             )
             .retry_delay(&|_| Some(Duration::from_millis(200)))
@@ -751,12 +768,13 @@ mod tests {
 
         assert_eq!(result.unwrap(), 42);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let expected_elapsed = Duration::from_millis(expected_elapsed_ms);
         #[cfg(not(all(feature = "simulation", madsim)))]
-        assert_eq!(start.elapsed(), Duration::from_millis(200));
+        assert_eq!(start.elapsed(), expected_elapsed);
         #[cfg(all(feature = "simulation", madsim))]
         assert!(
-            start.elapsed() >= Duration::from_millis(200)
-                && start.elapsed() < Duration::from_millis(201)
+            start.elapsed() >= expected_elapsed
+                && start.elapsed() < expected_elapsed + Duration::from_millis(1)
         );
     }
 
@@ -766,7 +784,7 @@ mod tests {
         tokio::test(start_paused = true)
     )]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
-    async fn test_error_retry_delay_observes_cancellation() {
+    async fn test_error_retry_delay_observes_cancellation(#[values(false, true)] timeout: bool) {
         let config = RetryConfig {
             max_retries: 1,
             initial_delay_ms: 10,
@@ -777,9 +795,10 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(500),
         };
+
         let manager = RetryManager::new(config);
         let attempts = Arc::new(AtomicU32::new(0));
-        let attempts_clone = attempts.clone();
+        let attempts_clone = Arc::clone(&attempts);
         let token = CancellationToken::new();
         let cancel = token.clone();
 
@@ -792,13 +811,18 @@ mod tests {
             .invocation(
                 "test_error_delay_cancellation",
                 move || {
-                    let attempts = attempts_clone.clone();
+                    let attempts = Arc::clone(&attempts_clone);
                     async move {
                         attempts.fetch_add(1, Ordering::SeqCst);
+
+                        if timeout {
+                            std::future::pending::<()>().await;
+                        }
+
                         Err::<i32, TestError>(TestError::Retryable("rate limit".to_string()))
                     }
                 },
-                should_retry_test_error,
+                |_| true,
                 create_test_error,
             )
             .retry_delay(&|_| Some(Duration::from_millis(200)))
@@ -828,15 +852,15 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(100),
         };
+
         let manager = RetryManager::new(config);
         let attempts = Arc::new(AtomicU32::new(0));
-        let attempts_clone = attempts.clone();
-
+        let attempts_clone = Arc::clone(&attempts);
         let error = manager
             .invocation(
                 "test_error_delay_budget",
                 move || {
-                    let attempts = attempts_clone.clone();
+                    let attempts = Arc::clone(&attempts_clone);
                     async move {
                         attempts.fetch_add(1, Ordering::SeqCst);
                         Err::<i32, TestError>(TestError::Retryable("rate limit".to_string()))
@@ -853,6 +877,7 @@ mod tests {
         let TestError::Retryable(message) = error else {
             panic!("expected original retryable error, was {error}");
         };
+
         assert_eq!(message, "rate limit");
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
@@ -874,17 +899,18 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(100),
         };
+
         let manager = RetryManager::new(config);
         let attempts = Arc::new(AtomicU32::new(0));
-        let attempts_clone = attempts.clone();
-        let attempts_wait = attempts.clone();
+        let attempts_clone = Arc::clone(&attempts);
+        let attempts_wait = Arc::clone(&attempts);
 
         let handle = spawn(async move {
             manager
                 .invocation(
                     "test_error_delay_overshoot",
                     move || {
-                        let attempts = attempts_clone.clone();
+                        let attempts = Arc::clone(&attempts_clone);
                         async move {
                             attempts.fetch_add(1, Ordering::SeqCst);
                             Err::<i32, TestError>(TestError::Retryable("rate limit".to_string()))
@@ -902,9 +928,11 @@ mod tests {
         advance_clock(Duration::from_millis(100)).await;
 
         let error = handle.await.unwrap().unwrap_err();
+
         let TestError::Retryable(message) = error else {
             panic!("expected original retryable error, was {error}");
         };
+
         assert_eq!(message, "rate limit");
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
@@ -922,6 +950,7 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         let result = manager
@@ -940,6 +969,7 @@ mod tests {
         let TestError::Timeout(reason) = result.unwrap_err() else {
             panic!("expected operation timeout");
         };
+
         assert_eq!(reason, RetryError::OperationTimeout { timeout_ms: 50 });
     }
 
@@ -956,6 +986,7 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(200),
         };
+
         let manager = RetryManager::new(config);
 
         let start = time::Instant::now();
@@ -995,6 +1026,7 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(100),
         };
+
         let manager = RetryManager::new(config);
         let attempts = Arc::new(AtomicU32::new(0));
         let attempts_clone = Arc::clone(&attempts);
@@ -1025,6 +1057,7 @@ mod tests {
         let TestError::Timeout(reason) = error else {
             panic!("expected retry budget timeout, was {error}");
         };
+
         assert_eq!(
             reason,
             RetryError::ElapsedBudgetExceeded {
@@ -1060,10 +1093,10 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(100),
         };
+
         let manager = RetryManager::new(config);
         let attempts = Arc::new(AtomicU32::new(0));
         let attempts_clone = Arc::clone(&attempts);
-
         let error = manager
             .invocation(
                 "test_later_in_flight_budget",
@@ -1087,6 +1120,7 @@ mod tests {
         let TestError::Timeout(reason) = error else {
             panic!("expected retry budget timeout, was {error}");
         };
+
         assert_eq!(
             reason,
             RetryError::ElapsedBudgetExceeded {
@@ -1114,6 +1148,7 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(100),
         };
+
         let manager = RetryManager::new(config);
         let token = CancellationToken::new();
         let mut operation = Box::pin(
@@ -1133,9 +1168,11 @@ mod tests {
         token.cancel();
 
         let error = operation.await.unwrap_err();
+
         let TestError::Timeout(reason) = error else {
             panic!("expected cancellation timeout, was {error}");
         };
+
         assert_eq!(reason, RetryError::Canceled);
     }
 
@@ -1152,6 +1189,7 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(35),
         };
+
         let manager = RetryManager::new(config);
 
         let result = manager
@@ -1201,17 +1239,18 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(100),
         };
+
         let manager = RetryManager::new(config);
 
         let attempt_count = Arc::new(AtomicU32::new(0));
-        let count_clone = attempt_count.clone();
+        let count_clone = Arc::clone(&attempt_count);
 
         let handle = spawn(async move {
             manager
                 .invocation(
                     "test_first_attempt",
                     move || {
-                        let count = count_clone.clone();
+                        let count = Arc::clone(&count_clone);
                         async move {
                             count.fetch_add(1, Ordering::SeqCst);
                             Err::<i32, TestError>(TestError::Retryable("test".to_string()))
@@ -1255,6 +1294,7 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(1),
         };
+
         let manager = RetryManager::new(config);
 
         let result = manager
@@ -1284,6 +1324,7 @@ mod tests {
         {
             assert_eq!(manager.config.backoff_factor, 2.0);
         }
+
         assert_eq!(manager.config.jitter_ms, 1_000);
         assert_eq!(manager.config.operation_timeout_ms, Some(60_000));
         assert_eq!(manager.config.max_retries, 3);
@@ -1300,6 +1341,7 @@ mod tests {
         {
             assert_eq!(manager.config.backoff_factor, 2.0);
         }
+
         assert_eq!(manager.config.jitter_ms, 1_000);
         assert_eq!(manager.config.operation_timeout_ms, Some(30_000));
         assert_eq!(manager.config.max_retries, 5);
@@ -1320,6 +1362,7 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         // Test with retry predicate that rejects timeouts
@@ -1343,7 +1386,10 @@ mod tests {
         assert!(matches!(result.unwrap_err(), TestError::Timeout(_)));
     }
 
-    #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn test_timeout_retries_when_predicate_allows() {
         let config = RetryConfig {
@@ -1356,18 +1402,17 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
-        // Test with retry predicate that allows timeouts
         let should_retry_timeouts = |error: &TestError| matches!(error, TestError::Timeout(_));
-
-        let start = time::Instant::now();
+        let mut attempts = 0;
         let result = manager
             .invocation(
                 "test_timeout_retryable",
-                || async {
-                    time::sleep(Duration::from_millis(100)).await;
-                    Ok::<i32, TestError>(42)
+                || {
+                    attempts += 1;
+                    std::future::pending::<Result<i32, TestError>>()
                 },
                 should_retry_timeouts,
                 create_test_error,
@@ -1375,13 +1420,12 @@ mod tests {
             .execute()
             .await;
 
-        let elapsed = start.elapsed();
+        let TestError::Timeout(reason) = result.unwrap_err() else {
+            panic!("expected operation timeout");
+        };
 
-        // Should fail after retries (not immediately)
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), TestError::Timeout(_)));
-        // Should have taken time for retries (at least 2 timeouts + delays)
-        assert!(elapsed.as_millis() > 80); // More than just one timeout
+        assert_eq!(reason, RetryError::OperationTimeout { timeout_ms: 50 });
+        assert_eq!(attempts, 3);
     }
 
     #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
@@ -1397,16 +1441,16 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         let attempt_counter = Arc::new(AtomicU32::new(0));
-        let counter_clone = attempt_counter.clone();
-
+        let counter_clone = Arc::clone(&attempt_counter);
         let result = manager
             .invocation(
                 "test_eventual_success",
                 move || {
-                    let counter = counter_clone.clone();
+                    let counter = Arc::clone(&counter_clone);
                     async move {
                         let attempts = counter.fetch_add(1, Ordering::SeqCst);
                         if attempts < 2 {
@@ -1442,20 +1486,21 @@ mod tests {
             immediate_first: true,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         let attempt_times = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let times_clone = attempt_times.clone();
+        let times_clone = Arc::clone(&attempt_times);
         let start = time::Instant::now();
 
         let handle = spawn({
-            let times_clone = times_clone.clone();
+            let times_clone = Arc::clone(&times_clone);
             async move {
                 let _ = manager
                     .invocation(
                         "test_immediate",
                         move || {
-                            let times = times_clone.clone();
+                            let times = Arc::clone(&times_clone);
                             async move {
                                 times.lock().push(start.elapsed());
                                 Err::<i32, TestError>(TestError::Retryable("fail".to_string()))
@@ -1504,9 +1549,11 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         let start = time::Instant::now();
+
         let result = manager
             .invocation(
                 "test_no_timeout",
@@ -1540,16 +1587,16 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         let attempt_counter = Arc::new(AtomicU32::new(0));
-        let counter_clone = attempt_counter.clone();
-
+        let counter_clone = Arc::clone(&attempt_counter);
         let result = manager
             .invocation(
                 "test_no_retries",
                 move || {
-                    let counter = counter_clone.clone();
+                    let counter = Arc::clone(&counter_clone);
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
                         Err::<i32, TestError>(TestError::Retryable("fail".to_string()))
@@ -1582,30 +1629,33 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         let delays = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let delays_clone = delays.clone();
+        let delays_clone = Arc::clone(&delays);
         let last_time = Arc::new(parking_lot::Mutex::new(time::Instant::now()));
-        let last_time_clone = last_time.clone();
+        let last_time_clone = Arc::clone(&last_time);
 
         let handle = spawn({
-            let delays_clone = delays_clone.clone();
+            let delays_clone = Arc::clone(&delays_clone);
             async move {
                 let _ = manager
                     .invocation(
                         "test_jitter",
                         move || {
-                            let delays = delays_clone.clone();
-                            let last_time = last_time_clone.clone();
+                            let delays = Arc::clone(&delays_clone);
+                            let last_time = Arc::clone(&last_time_clone);
                             async move {
                                 let now = time::Instant::now();
+
                                 let delay = {
                                     let mut last = last_time.lock();
                                     let d = now.duration_since(*last);
                                     *last = now;
                                     d
                                 };
+
                                 delays.lock().push(delay);
                                 Err::<i32, TestError>(TestError::Retryable("fail".to_string()))
                             }
@@ -1647,17 +1697,19 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: Some(150), // Should stop after ~3 attempts
         };
+
         let manager = RetryManager::new(config);
 
         let attempt_counter = Arc::new(AtomicU32::new(0));
-        let counter_clone = attempt_counter.clone();
+        let counter_clone = Arc::clone(&attempt_counter);
 
         let start = time::Instant::now();
+
         let result = manager
             .invocation(
                 "test_elapsed_limit",
                 move || {
-                    let counter = counter_clone.clone();
+                    let counter = Arc::clone(&counter_clone);
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
                         Err::<i32, TestError>(TestError::Retryable("fail".to_string()))
@@ -1692,16 +1744,16 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         let attempt_counter = Arc::new(AtomicU32::new(0));
-        let counter_clone = attempt_counter.clone();
-
+        let counter_clone = Arc::clone(&attempt_counter);
         let result = manager
             .invocation(
                 "test_mixed_errors",
                 move || {
-                    let counter = counter_clone.clone();
+                    let counter = Arc::clone(&counter_clone);
                     async move {
                         let attempts = counter.fetch_add(1, Ordering::SeqCst);
                         match attempts {
@@ -1739,6 +1791,7 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         let token = CancellationToken::new();
@@ -1751,14 +1804,15 @@ mod tests {
         });
 
         let attempt_counter = Arc::new(AtomicU32::new(0));
-        let counter_clone = attempt_counter.clone();
+        let counter_clone = Arc::clone(&attempt_counter);
 
         let start = time::Instant::now();
+
         let result = manager
             .invocation(
                 "test_cancellation",
                 move || {
-                    let counter = counter_clone.clone();
+                    let counter = Arc::clone(&counter_clone);
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
                         Err::<i32, TestError>(TestError::Retryable("fail".to_string()))
@@ -1801,6 +1855,7 @@ mod tests {
             immediate_first: false,
             max_elapsed_ms: None,
         };
+
         let manager = RetryManager::new(config);
 
         let token = CancellationToken::new();
@@ -1813,6 +1868,7 @@ mod tests {
         });
 
         let start = time::Instant::now();
+
         let result = manager
             .invocation(
                 "test_cancellation_during_op",
@@ -1884,7 +1940,7 @@ mod proptest_tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     use super::tests::{advance_until, yield_until};
-    use super::{test_utils::*, tests::advance_clock, *};
+    use super::{test_errors::*, tests::advance_clock, *};
     use crate::dst::time;
 
     // Each proptest case constructs a runtime to drive the manager via
@@ -1908,14 +1964,14 @@ mod proptest_tests {
     proptest! {
         #[rstest]
         fn test_retry_config_valid_ranges(
-            max_retries in 0u32..100,
-            initial_delay_ms in 1u64..10_000,
-            max_delay_ms in 1u64..60_000,
-            backoff_factor in 1.0f64..10.0,
-            jitter_ms in 0u64..1_000,
-            operation_timeout_ms in prop::option::of(1u64..120_000),
+            max_retries in 0_u32..100,
+            initial_delay_ms in 1_u64..10_000,
+            max_delay_ms in 1_u64..60_000,
+            backoff_factor in 1.0_f64..10.0,
+            jitter_ms in 0_u64..1_000,
+            operation_timeout_ms in prop::option::of(1_u64..120_000),
             immediate_first in any::<bool>(),
-            max_elapsed_ms in prop::option::of(1u64..300_000)
+            max_elapsed_ms in prop::option::of(1_u64..300_000)
         ) {
             // Ensure max_delay >= initial_delay for valid config
             let max_delay_ms = max_delay_ms.max(initial_delay_ms);
@@ -1937,9 +1993,9 @@ mod proptest_tests {
 
         #[rstest]
         fn test_retry_attempts_bounded(
-            max_retries in 0u32..5,
-            initial_delay_ms in 1u64..10,
-            backoff_factor in 1.0f64..2.0,
+            max_retries in 0_u32..5,
+            initial_delay_ms in 1_u64..10,
+            backoff_factor in 1.0_f64..2.0,
         ) {
             let rt = build_paused_runtime();
 
@@ -1956,12 +2012,12 @@ mod proptest_tests {
 
             let manager = RetryManager::new(config);
             let attempt_counter = Arc::new(AtomicU32::new(0));
-            let counter_clone = attempt_counter.clone();
+            let counter_clone = Arc::clone(&attempt_counter);
 
             let _result = rt.block_on(manager.invocation(
                 "prop_test",
                 move || {
-                    let counter = counter_clone.clone();
+                    let counter = Arc::clone(&counter_clone);
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
                         Err::<i32, TestError>(TestError::Retryable("fail".to_string()))
@@ -1978,12 +2034,15 @@ mod proptest_tests {
 
         #[rstest]
         fn test_error_retry_delay_obeys_selection_and_budget(
-            backoff_ms in 1u64..500,
-            minimum_ms in 0u64..1_000,
-            operation_timeout_ms in 1u64..50,
+            backoff_ms in 1_u64..500,
+            minimum_ms in 0_u64..1_000,
+            operation_timeout_ms in 1_u64..50,
+            timeout in any::<bool>(),
         ) {
             let rt = build_paused_runtime();
             let selected_ms = backoff_ms.max(minimum_ms);
+            let attempt_ms = if timeout { operation_timeout_ms } else { 0 };
+            let elapsed_ms = attempt_ms + selected_ms;
             let config = |max_elapsed_ms| RetryConfig {
                 max_retries: 1,
                 initial_delay_ms: backoff_ms,
@@ -1996,25 +2055,29 @@ mod proptest_tests {
             };
             let minimum_delay = Duration::from_millis(minimum_ms);
 
-            let manager = RetryManager::new(config(selected_ms + 1));
+            let manager = RetryManager::new(config(elapsed_ms + 1));
             let attempts = Arc::new(AtomicU32::new(0));
-            let attempts_clone = attempts.clone();
+            let attempts_clone = Arc::clone(&attempts);
             let (result, elapsed) = rt.block_on(async {
                 let start = time::Instant::now();
                 let result = manager
                     .invocation(
                         "prop_error_delay_selection",
                         move || {
-                            let attempts = attempts_clone.clone();
+                            let attempts = Arc::clone(&attempts_clone);
                             async move {
                                 if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    if timeout {
+                                        std::future::pending::<()>().await;
+                                    }
+
                                     Err(TestError::Retryable("rate limit".to_string()))
                                 } else {
                                     Ok(42)
                                 }
                             }
                         },
-                        should_retry_test_error,
+                        |_| true,
                         create_test_error,
                     )
                     .retry_delay(&|_| Some(minimum_delay))
@@ -2025,33 +2088,38 @@ mod proptest_tests {
 
             prop_assert_eq!(result.unwrap(), 42);
             prop_assert_eq!(attempts.load(Ordering::SeqCst), 2);
-            let selected = Duration::from_millis(selected_ms);
+            let expected_elapsed = Duration::from_millis(elapsed_ms);
             #[cfg(all(feature = "simulation", madsim))]
             {
-                prop_assert!(elapsed >= selected);
-                prop_assert!(elapsed < selected + Duration::from_millis(1));
+                prop_assert!(elapsed >= expected_elapsed);
+                prop_assert!(elapsed < expected_elapsed + Duration::from_millis(1));
             }
             #[cfg(not(all(feature = "simulation", madsim)))]
-            prop_assert_eq!(elapsed, selected);
+            prop_assert_eq!(elapsed, expected_elapsed);
 
-            let manager = RetryManager::new(config(selected_ms));
+            let manager = RetryManager::new(config(elapsed_ms));
             let attempts = Arc::new(AtomicU32::new(0));
-            let attempts_clone = attempts.clone();
+            let attempts_clone = Arc::clone(&attempts);
             let (error, elapsed) = rt.block_on(async {
                 let start = time::Instant::now();
                 let error = manager
                     .invocation(
                         "prop_error_delay_budget",
                         move || {
-                            let attempts = attempts_clone.clone();
+                            let attempts = Arc::clone(&attempts_clone);
                             async move {
                                 attempts.fetch_add(1, Ordering::SeqCst);
+
+                                if timeout {
+                                    std::future::pending::<()>().await;
+                                }
+
                                 Err::<i32, TestError>(TestError::Retryable(
                                     "rate limit".to_string(),
                                 ))
                             }
                         },
-                        should_retry_test_error,
+                        |_| true,
                         create_test_error,
                     )
                     .retry_delay(&|_| Some(minimum_delay))
@@ -2062,17 +2130,31 @@ mod proptest_tests {
             });
 
             match error {
-                TestError::Retryable(message) => prop_assert_eq!(message, "rate limit"),
-                error => prop_assert!(false, "expected original retryable error, was {error}"),
+                TestError::Retryable(message) if !timeout => {
+                    prop_assert_eq!(message, "rate limit");
+                }
+                TestError::Timeout(RetryError::OperationTimeout { timeout_ms }) if timeout => {
+                    prop_assert_eq!(timeout_ms, operation_timeout_ms);
+                }
+                e => prop_assert!(false, "expected original operation error, was {e}"),
             }
             prop_assert_eq!(attempts.load(Ordering::SeqCst), 1);
-            prop_assert_eq!(elapsed, Duration::ZERO);
+            let expected_elapsed = Duration::from_millis(attempt_ms);
+            #[cfg(all(feature = "simulation", madsim))]
+            if timeout {
+                prop_assert!(elapsed >= expected_elapsed);
+                prop_assert!(elapsed < expected_elapsed + Duration::from_millis(1));
+            } else {
+                prop_assert_eq!(elapsed, expected_elapsed);
+            }
+            #[cfg(not(all(feature = "simulation", madsim)))]
+            prop_assert_eq!(elapsed, expected_elapsed);
         }
 
         #[rstest]
         fn test_timeout_always_respected(
-            timeout_ms in 10u64..50,
-            operation_delay_ms in 60u64..100,
+            timeout_ms in 10_u64..50,
+            operation_delay_ms in 60_u64..100,
         ) {
             let rt = build_paused_runtime();
 
@@ -2112,9 +2194,9 @@ mod proptest_tests {
 
         #[rstest]
         fn test_max_elapsed_always_respected(
-            max_elapsed_ms in 20u64..50,
-            delay_per_retry in 15u64..30,
-            max_retries in 10u32..20,
+            max_elapsed_ms in 20_u64..50,
+            delay_per_retry in 15_u64..30,
+            max_retries in 10_u32..20,
         ) {
             let rt = build_paused_runtime();
 
@@ -2132,13 +2214,13 @@ mod proptest_tests {
 
             let manager = RetryManager::new(config);
             let attempt_counter = Arc::new(AtomicU32::new(0));
-            let counter_clone = attempt_counter.clone();
+            let counter_clone = Arc::clone(&attempt_counter);
 
             let result = rt.block_on(async {
                 let operation_future = manager.invocation(
                     "elapsed_test",
                     move || {
-                        let counter = counter_clone.clone();
+                        let counter = Arc::clone(&counter_clone);
                         async move {
                             counter.fetch_add(1, Ordering::SeqCst);
                             Err::<i32, TestError>(TestError::Retryable("fail".to_string()))
@@ -2165,8 +2247,8 @@ mod proptest_tests {
 
         #[rstest]
         fn test_jitter_bounds(
-            jitter_ms in 0u64..20,
-            base_delay_ms in 10u64..30,
+            jitter_ms in 0_u64..20,
+            base_delay_ms in 10_u64..30,
         ) {
             let rt = build_paused_runtime();
 
@@ -2183,13 +2265,13 @@ mod proptest_tests {
 
             let manager = RetryManager::new(config);
             let attempt_times = Arc::new(parking_lot::Mutex::new(Vec::new()));
-            let attempt_times_for_block = attempt_times.clone();
+            let attempt_times_for_block = Arc::clone(&attempt_times);
 
             rt.block_on(async move {
                 #[cfg(not(all(feature = "simulation", madsim)))]
-                let attempt_times_for_wait = attempt_times_for_block.clone();
+                let attempt_times_for_wait = Arc::clone(&attempt_times_for_block);
                 let handle = spawn({
-                    let attempt_times_for_task = attempt_times_for_block.clone();
+                    let attempt_times_for_task = Arc::clone(&attempt_times_for_block);
                     let manager = manager;
                     async move {
                         let start_time = time::Instant::now();
@@ -2197,7 +2279,7 @@ mod proptest_tests {
                             .invocation(
                                 "jitter_test",
                                 move || {
-                                    let attempt_times_inner = attempt_times_for_task.clone();
+                                    let attempt_times_inner = Arc::clone(&attempt_times_for_task);
                                     async move {
                                         attempt_times_inner
                                             .lock()
@@ -2263,7 +2345,7 @@ mod proptest_tests {
         #[rstest]
         fn test_immediate_first_property(
             immediate_first in any::<bool>(),
-            initial_delay_ms in 10u64..30,
+            initial_delay_ms in 10_u64..30,
         ) {
             let rt = build_paused_runtime();
 
@@ -2280,13 +2362,13 @@ mod proptest_tests {
 
             let manager = RetryManager::new(config);
             let attempt_times = Arc::new(parking_lot::Mutex::new(Vec::new()));
-            let attempt_times_for_block = attempt_times.clone();
+            let attempt_times_for_block = Arc::clone(&attempt_times);
 
             rt.block_on(async move {
                 #[cfg(not(all(feature = "simulation", madsim)))]
-                let attempt_times_for_wait = attempt_times_for_block.clone();
+                let attempt_times_for_wait = Arc::clone(&attempt_times_for_block);
                 let handle = spawn({
-                    let attempt_times_for_task = attempt_times_for_block.clone();
+                    let attempt_times_for_task = Arc::clone(&attempt_times_for_block);
                     let manager = manager;
                     async move {
                         let start = time::Instant::now();
@@ -2294,7 +2376,7 @@ mod proptest_tests {
                             .invocation(
                                 "immediate_test",
                                 move || {
-                                    let attempt_times_inner = attempt_times_for_task.clone();
+                                    let attempt_times_inner = Arc::clone(&attempt_times_for_task);
                                     async move {
                                         let elapsed = start.elapsed();
                                         attempt_times_inner.lock().push(elapsed);
@@ -2339,8 +2421,8 @@ mod proptest_tests {
 
         #[rstest]
         fn test_non_retryable_stops_immediately(
-            attempt_before_non_retryable in 0usize..3,
-            max_retries in 3u32..5,
+            attempt_before_non_retryable in 0_usize..3,
+            max_retries in 3_u32..5,
         ) {
             let rt = build_paused_runtime();
 
@@ -2357,12 +2439,12 @@ mod proptest_tests {
 
             let manager = RetryManager::new(config);
             let attempt_counter = Arc::new(AtomicU32::new(0));
-            let counter_clone = attempt_counter.clone();
+            let counter_clone = Arc::clone(&attempt_counter);
 
             let result: Result<i32, TestError> = rt.block_on(manager.invocation(
                 "non_retryable_test",
                 move || {
-                    let counter = counter_clone.clone();
+                    let counter = Arc::clone(&counter_clone);
                     async move {
                         let attempts = counter.fetch_add(1, Ordering::SeqCst) as usize;
                         if attempts == attempt_before_non_retryable {
@@ -2386,8 +2468,8 @@ mod proptest_tests {
 
         #[rstest]
         fn test_cancellation_stops_immediately(
-            cancel_after_ms in 10u64..100,
-            initial_delay_ms in 200u64..500,
+            cancel_after_ms in 10_u64..100,
+            initial_delay_ms in 200_u64..500,
         ) {
             use tokio_util::sync::CancellationToken;
 
@@ -2439,8 +2521,8 @@ mod proptest_tests {
 
         #[rstest]
         fn test_budget_clamp_prevents_overshoot(
-            max_elapsed_ms in 10u64..30,
-            delay_per_retry in 30u64..50,
+            max_elapsed_ms in 10_u64..30,
+            delay_per_retry in 30_u64..50,
         ) {
             let rt = build_paused_runtime();
 
@@ -2497,8 +2579,8 @@ mod proptest_tests {
 
         #[rstest]
         fn test_success_on_kth_attempt(
-            k in 1usize..5,
-            initial_delay_ms in 5u64..20,
+            k in 1_usize..5,
+            initial_delay_ms in 5_u64..20,
         ) {
             let rt = build_paused_runtime();
 
@@ -2515,7 +2597,7 @@ mod proptest_tests {
 
             let manager = RetryManager::new(config);
             let attempt_counter = Arc::new(AtomicU32::new(0));
-            let counter_clone = attempt_counter.clone();
+            let counter_clone = Arc::clone(&attempt_counter);
             let target_k = k;
 
             let (result, _elapsed) = rt.block_on(async {
@@ -2524,7 +2606,7 @@ mod proptest_tests {
                 let operation_future = manager.invocation(
                     "kth_attempt_test",
                     move || {
-                        let counter = counter_clone.clone();
+                        let counter = Arc::clone(&counter_clone);
                         async move {
                             let attempt = counter.fetch_add(1, Ordering::SeqCst) as usize;
                             if attempt + 1 == target_k {

@@ -37,6 +37,7 @@ from nautilus_trader.common import DataActor
 from nautilus_trader.common import LogLevel
 from nautilus_trader.config import DataActorConfig
 from nautilus_trader.config import LoggerConfig
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import AssetClass
 from nautilus_trader.model import Currency
@@ -58,6 +59,7 @@ from strategies import OrderBookImbalanceConfig
 
 OUT = Path(__file__).resolve().parent
 USD = Currency.from_str("USD")
+
 GC_DBN = Path(
     os.environ.get(
         "GC_DBN",
@@ -135,6 +137,7 @@ def apply_layout(fig: go.Figure, title: str, height: int = 480) -> None:
 
 def run_backtest() -> object:
     instrument_id = InstrumentId.from_str("XAU-PERP.AX")
+
     XAU_PERP = PerpetualContract(
         instrument_id=instrument_id,
         raw_symbol=Symbol("XAU-PERP"),
@@ -151,8 +154,6 @@ def run_backtest() -> object:
         lot_size=Quantity.from_int(1),
         margin_init=Decimal("0.08"),
         margin_maint=Decimal("0.04"),
-        maker_fee=Decimal("0.0002"),
-        taker_fee=Decimal("0.0005"),
         ts_event=0,
         ts_init=0,
     )
@@ -165,13 +166,17 @@ def run_backtest() -> object:
         / "publishers.json"
     )
     loader = DatabentoDataLoader(publishers_path)
-    quotes = loader.load_quotes(filepath=GC_DBN, instrument_id=instrument_id)
+    quotes = loader.load_quotes(
+        filepath=GC_DBN,
+        instrument_id=instrument_id,
+        price_precision=XAU_PERP.price_precision,
+    )
 
     engine = BacktestEngine(
         BacktestEngineConfig(
             trader_id=TraderId("BACKTESTER-001"),
             logging=LoggerConfig(stdout_level=LogLevel.ERROR),
-            cache=CacheConfig(bar_capacity=10_000, tick_capacity=10_000),
+            cache=CacheConfig(bar_capacity=10_000, data_capacity=10_000),
         ),
     )
 
@@ -182,6 +187,10 @@ def run_backtest() -> object:
         account_type=AccountType.MARGIN,
         base_currency=USD,
         starting_balances=[Money(100_000, USD)],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.0002"),
+            taker_rate=Decimal("0.0005"),
+        ),
     )
     engine.add_instrument(XAU_PERP)
     engine.add_data(quotes)
@@ -198,6 +207,7 @@ def run_backtest() -> object:
             min_seconds_between_triggers=5.0,
         ),
     )
+
     engine.add_strategy(strategy)
     engine.run()
 
@@ -263,6 +273,7 @@ def panel_a_top_book(
                 "close": [pd.Timestamp(c["ts"]) for c in closes],
             },
         )
+
         cycles_df["dur"] = cycles_df["close"] - cycles_df["open"]
         cycles_df = cycles_df[cycles_df["dur"] < pd.Timedelta(hours=2)]
         if not cycles_df.empty:
@@ -333,6 +344,7 @@ def panel_a_top_book(
                 },
             ),
         )
+
     if shorts:
         fig.add_trace(
             go.Scatter(
@@ -348,6 +360,7 @@ def panel_a_top_book(
                 },
             ),
         )
+
     if c_in:
         fig.add_trace(
             go.Scatter(
@@ -358,6 +371,7 @@ def panel_a_top_book(
                 marker={"symbol": "x", "size": 11, "color": "#eeeeee"},
             ),
         )
+
     if incremental:
         fig.add_trace(
             go.Scatter(
@@ -520,6 +534,7 @@ def panel_d_pnl(positions: pd.DataFrame, fills: pd.DataFrame) -> go.Figure:
 def main() -> None:
     samples, fills, positions = run_backtest()
     print(f"samples={len(samples)} fill_rows={len(fills)} positions={len(positions)}")
+
     panels = {
         "panel_a_top_book.png": panel_a_top_book(samples, fills, positions),
         "panel_b_imbalance_dist.png": panel_b_imbalance_dist(samples),

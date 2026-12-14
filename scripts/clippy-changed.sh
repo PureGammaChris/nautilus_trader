@@ -5,6 +5,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 -B "$SCRIPT_DIR/update-clippy-allowances.py" --check
 # One shared definition so this pass resolves the same feature graph as the Makefile
 # gates and the other changed-crate hook. A command substitution inside a here-string
 # does not trip errexit, so bind the list first and reject an empty one rather than
@@ -86,8 +87,7 @@ for file in $changed_files; do
   if [[ "$file" =~ ^crates/adapters/([^/]+)/ ]]; then
     pkg="nautilus-${BASH_REMATCH[1]}"
     pkg="${pkg//_/-}"
-  elif [[ "$file" =~ ^crates/persistence/macros/ ]]; then
-    pkg="nautilus-persistence-macros"
+
   elif [[ "$file" =~ ^crates/([^/]+)/ ]]; then
     name="${BASH_REMATCH[1]}"
     [[ "$name" == "adapters" ]] && continue
@@ -113,6 +113,12 @@ if [ ${#seen_list[@]} -eq 0 ]; then
   run_full
 fi
 
+# The stub generator uses the Python binding crate's feature flags.
+if [[ " $seen " == *" nautilus-pyo3-stubgen "* && " $seen " != *" nautilus-pyo3 "* ]]; then
+  seen="$seen nautilus-pyo3"
+  seen_list+=("nautilus-pyo3")
+fi
+
 # Build package args and resolve applicable features per package
 pkg_args=()
 feat_seen=""
@@ -133,7 +139,7 @@ for p in data['packages']:
   desired_features="${DESIRED_FEATURES[*]}"
   if [ "$pkg" = "nautilus-serialization" ]; then
     # The crate has no default features, so compile each core format when its source changes
-    desired_features="$desired_features arrow arrow-display capnp sbe"
+    desired_features="$desired_features arrow arrow-display sbe"
   fi
 
   for feat in $desired_features; do
@@ -147,6 +153,11 @@ for p in data['packages']:
     esac
   done
 done
+
+# Blockchain enables DeFi in dependencies without exposing a local defi feature
+if [[ " $seen " == *" nautilus-blockchain "* && " $feat_seen " != *" defi "* ]]; then
+  feat_seen="$feat_seen defi"
+fi
 
 # When 'defi' is enabled for any selected package, Cargo feature unification adds
 # DeFi variants to shared enums for all consumers. Backtest and live gate match

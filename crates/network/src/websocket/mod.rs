@@ -55,6 +55,12 @@
 //! connection it was issued on, so a failed Ping, Pong, or Close is dropped instead of replayed.
 //! Ownership-bound sends carry an expected connection epoch and never enter that replay buffer.
 //!
+//! [`WebSocketConfig::writer_capacity`] limits the combined number of ordinary messages queued,
+//! in flight, or retained for replay (default 1,024). Ownership-bound sends, keepalives, and control
+//! frames share a separate allowance of the same size so authentication can unblock replay. A full allowance
+//! rejects new sends with [`crate::error::SendError::BufferFull`] before enqueueing. Accepted
+//! messages retain their replay policy. These are message-count limits, not payload-byte limits.
+//!
 //! The initial connection has epoch `0`. The writer advances the epoch when it installs a
 //! replacement sink. Epoch-aware handlers receive that epoch on messages from the replacement
 //! reader and on its reconnect notification. Epochs identify transport ownership; they do not
@@ -66,8 +72,9 @@
 //! [`TransportError`](crate::transport::TransportError) types keep lifecycle code independent of
 //! the concrete library. [`tokio-tungstenite`](https://crates.io/crates/tokio-tungstenite) is
 //! always available. [`sockudo-ws`](https://crates.io/crates/sockudo-ws) is enabled and selected
-//! by default through the `transport-sockudo` feature. Both accept custom upgrade headers. Proxy
-//! connections use Tungstenite; selecting Sockudo with a proxy falls back to that backend.
+//! by default through the `transport-sockudo` feature. Both accept custom upgrade headers. When
+//! `proxy_url` is set, both backends use an HTTP `CONNECT` tunnel. Unsupported schemes, including
+//! SOCKS, return an error without falling back to a direct connection.
 
 pub mod auth;
 pub mod client;
@@ -76,6 +83,8 @@ pub mod consts;
 pub mod proxy;
 pub mod subscription;
 pub mod types;
+
+mod frame;
 
 // Re-export main types for convenience
 pub use auth::AuthTracker;
@@ -86,6 +95,6 @@ pub use config::{InitialConnectRetryPolicy, TransportBackend, WebSocketConfig};
 pub use consts::{AUTHENTICATION_TIMEOUT_SECS, TEXT_PING, TEXT_PONG};
 pub use subscription::{SubscriptionSnapshot, SubscriptionState, split_topic};
 pub use types::{
-    EpochMessageHandler, EpochPingHandler, MessageHandler, MessageReader, PingHandler,
-    channel_epoch_message_handler, channel_message_handler,
+    CloseHandler, EpochMessageHandler, EpochPingHandler, MessageHandler, MessageReader,
+    PingHandler, channel_epoch_message_handler, channel_message_handler,
 };

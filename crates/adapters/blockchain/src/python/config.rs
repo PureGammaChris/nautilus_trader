@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use nautilus_common::python::config_error_to_pyvalue_err;
 use nautilus_core::{
     python::to_pyvalue_err,
     string::secret::{REDACTED, SecretString},
@@ -35,8 +36,8 @@ use crate::config::{
     DexPoolFilters, QuoteSpendLimit,
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl DexPoolFilters {
     /// Defines filtering criteria for the DEX pool universe that the data client will operate on.
     #[new]
@@ -48,8 +49,8 @@ impl DexPoolFilters {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl QuoteSpendLimit {
     /// Defines the maximum quote-token spend for a directed BUY swap pair.
     #[new]
@@ -71,8 +72,8 @@ impl QuoteSpendLimit {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainProviderIdentity {
     /// Stable local identity for one RPC provider and its failure domains.
     #[new]
@@ -86,8 +87,8 @@ impl BlockchainProviderIdentity {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainVerificationProviderConfig {
     /// Configuration for one read-only verification RPC provider.
     #[new]
@@ -107,8 +108,8 @@ impl BlockchainVerificationProviderConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainChainAnchorConfig {
     /// Locally trusted finalized chain checkpoint and freshness policy.
     #[new]
@@ -137,8 +138,8 @@ impl BlockchainChainAnchorConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainVerificationConfig {
     /// Independent verification topology and reviewed local deployment identity.
     #[new]
@@ -148,9 +149,9 @@ impl BlockchainVerificationConfig {
         chain_anchor: BlockchainChainAnchorConfig,
         manifest_version: String,
         manifest_digest: String,
-        deployment_manifest_json: String,
+        deployment_manifest_json: &str,
     ) -> PyResult<Self> {
-        let deployment_manifest = serde_json::from_str(&deployment_manifest_json)
+        let deployment_manifest = serde_json::from_str(deployment_manifest_json)
             .map_err(|_| to_pyvalue_err("Invalid deployment manifest JSON"))?;
         Ok(Self::builder()
             .authoritative(authoritative)
@@ -168,8 +169,8 @@ impl BlockchainVerificationConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainDataClientConfig {
     /// Configuration for blockchain data clients.
     #[new]
@@ -206,8 +207,8 @@ impl BlockchainDataClientConfig {
         postgres_cache_database_config: Option<PostgresConnectOptions>,
         proxy_url: Option<String>,
         transport_backend: Option<TransportBackend>,
-    ) -> Self {
-        Self::builder()
+    ) -> PyResult<Self> {
+        let config = Self::builder()
             .chain(Arc::new(chain.clone()))
             .dex_ids(dex_ids)
             .http_rpc_url(SecretString::from(http_rpc_url))
@@ -220,7 +221,9 @@ impl BlockchainDataClientConfig {
             .maybe_postgres_cache_database_config(postgres_cache_database_config)
             .maybe_proxy_url(proxy_url.map(SecretString::from))
             .transport_backend(transport_backend.unwrap_or_default())
-            .build()
+            .build();
+        config.validate().map_err(config_error_to_pyvalue_err)?;
+        Ok(config)
     }
 
     /// Returns the chain configuration.
@@ -276,8 +279,8 @@ impl BlockchainDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods(module = "nautilus_trader.adapters.blockchain")]
+#[pymethods]
 impl BlockchainExecutionClientConfig {
     /// Configuration for blockchain execution clients.
     #[new]
@@ -324,8 +327,8 @@ impl BlockchainExecutionClientConfig {
         payload_key_retired_env: Option<Vec<String>>,
         payload_deployment_id: Option<String>,
         verification: Option<BlockchainVerificationConfig>,
-    ) -> Self {
-        Self::builder()
+    ) -> PyResult<Self> {
+        let config = Self::builder()
             .client_id(client_id)
             .chain(chain.clone())
             .wallet_address(wallet_address)
@@ -354,7 +357,9 @@ impl BlockchainExecutionClientConfig {
             .unlimited_approval(unlimited_approval)
             .maybe_postgres_cache_database_config(postgres_cache_database_config)
             .transport_backend(transport_backend.unwrap_or_default())
-            .build()
+            .build();
+        config.validate().map_err(config_error_to_pyvalue_err)?;
+        Ok(config)
     }
 
     /// Returns the allowed (input token, output token) address pairs.

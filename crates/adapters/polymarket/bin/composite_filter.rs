@@ -17,8 +17,8 @@
 //!
 //! This example combines:
 //!
-//! - [`EventQueryFilter`] - two-phase fetch: resolves an event slug to
-//!   condition IDs, then queries `/markets` with sorting and limiting.
+//! - [`EventQueryFilter`] - fetches an event's embedded markets, then sorts
+//!   and limits them client-side.
 //!   Here we fetch the top 20 markets by liquidity from the 2028
 //!   presidential election event.
 //! - [`PredicateFilter`] - post-fetch refinement (keeps only outcome "Yes")
@@ -53,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     );
+
     let predicate = PredicateFilter::outcome("Yes");
 
     let http_client = PolymarketGammaHttpClient::new(None, 60, RetryConfig::default())?;
@@ -60,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         http_client,
         None,
         vec![Arc::new(event_query), Arc::new(predicate)],
-    );
+    )?;
 
     log::info!("Loading top-20 presidential election markets by liquidity (outcome='Yes')...");
     provider.load_all(None).await?;
@@ -73,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (i, instrument) in instruments.into_iter().enumerate() {
         let id = Instrument::id(instrument);
+
         let expiration = Instrument::expiration_ns(instrument).map_or("N/A".to_string(), |ns| {
             ns.to_datetime_utc()
                 .strftime("%Y-%m-%d %H:%M UTC")

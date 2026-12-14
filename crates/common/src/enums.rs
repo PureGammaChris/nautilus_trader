@@ -22,24 +22,28 @@ use strum::{Display, EnumIter, EnumString, FromRepr};
 /// The state of a component within the system.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -50,10 +54,6 @@ use strum::{Display, EnumIter, EnumString, FromRepr};
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
 )]
 pub enum ComponentState {
     /// When a component is instantiated, but not yet ready to fulfill its specification.
@@ -97,23 +97,27 @@ impl ComponentState {
 /// A trigger condition for a component within the system.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -124,10 +128,6 @@ impl ComponentState {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
 )]
 pub enum ComponentTrigger {
     /// A trigger for the component to initialize.
@@ -165,23 +165,27 @@ pub enum ComponentTrigger {
 /// Represents the environment context for a Nautilus system.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -192,10 +196,6 @@ pub enum ComponentTrigger {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
 )]
 pub enum Environment {
     Backtest,
@@ -206,23 +206,27 @@ pub enum Environment {
 /// The log level for log messages.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
 #[strum(ascii_case_insensitive)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -233,10 +237,6 @@ pub enum Environment {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
 )]
 pub enum LogLevel {
     /// The **OFF** log level. A level lower than all other log levels (off).
@@ -268,23 +268,27 @@ pub enum LogLevel {
 /// The log color for log messages.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -295,10 +299,6 @@ pub enum LogLevel {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
 )]
 pub enum LogColor {
     /// The default/normal log color.
@@ -368,9 +368,13 @@ impl From<Level> for LogColor {
 /// An ANSI log line format specifier.
 /// This is used for formatting log messages with ANSI escape codes.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, FromRepr, EnumString, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Display, EnumString, FromRepr)]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -381,10 +385,6 @@ impl From<Level> for LogColor {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
 )]
 pub enum LogFormat {
     /// Header log format. This ANSI escape code is used for magenta text color,
@@ -409,24 +409,28 @@ pub enum LogFormat {
 /// The serialization encoding.
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
-    FromRepr,
+    Hash,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]
 #[strum(ascii_case_insensitive)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -438,10 +442,6 @@ pub enum LogFormat {
         rename_all = "SCREAMING_SNAKE_CASE",
     )
 )]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.common")
-)]
 pub enum SerializationEncoding {
     /// The JavaScript Object Notation (JSON) encoding.
     #[default]
@@ -450,9 +450,6 @@ pub enum SerializationEncoding {
     /// The MessagePack encoding.
     #[serde(rename = "msgpack")]
     MsgPack = 1,
-    /// The Cap'n Proto encoding.
-    #[serde(rename = "capnp")]
-    Capnp = 2,
     /// The Simple Binary Encoding (SBE) encoding.
     #[serde(rename = "sbe")]
     Sbe = 3,
@@ -476,7 +473,6 @@ mod tests {
     fn serialization_encoding_repr_values_are_stable() {
         assert_eq!(SerializationEncoding::Json as u8, 0);
         assert_eq!(SerializationEncoding::MsgPack as u8, 1);
-        assert_eq!(SerializationEncoding::Capnp as u8, 2);
         assert_eq!(SerializationEncoding::Sbe as u8, 3);
     }
 }

@@ -28,6 +28,7 @@ use nautilus_common::{
         QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList, TradingCommand,
     },
     msgbus::{self, MessagingSwitchboard},
+    runner::DispatchQueue,
 };
 use nautilus_core::{Params, UnixNanos, WeakCell};
 use nautilus_execution::client::core::ExecutionClientCore;
@@ -61,7 +62,7 @@ pub struct BacktestExecutionClient {
     /// the msgbus during `submit_order` because the exec engine holds a
     /// borrow via its `execute` handler. Instead, events are buffered here
     /// and drained by the engine after the execute borrow is released.
-    queued_events: Rc<RefCell<Vec<OrderEventAny>>>,
+    queued_events: Rc<RefCell<DispatchQueue<OrderEventAny>>>,
     routing: bool,
     _frozen_account: bool,
 }
@@ -112,7 +113,7 @@ impl BacktestExecutionClient {
             exchange: WeakCell::from(Rc::downgrade(exchange)),
             cache,
             clock,
-            queued_events: Rc::new(RefCell::new(Vec::new())),
+            queued_events: Rc::new(RefCell::new(DispatchQueue::new())),
             routing,
             _frozen_account: frozen_account,
         }
@@ -124,11 +125,34 @@ impl BacktestExecutionClient {
 
     /// Drain buffered order events, sending each to the exec engine.
     pub fn drain_queued_events(&self) {
-        let events: Vec<OrderEventAny> = self.queued_events.borrow_mut().drain(..).collect();
-        let endpoint = MessagingSwitchboard::exec_engine_process();
-        for event in events {
-            msgbus::send_order_event(endpoint, event);
-        }
+        DispatchQueue::drain(&self.queued_events, |events| {
+            let endpoint = MessagingSwitchboard::exec_engine_process();
+            for event in events {
+                msgbus::send_order_event(endpoint, event);
+            }
+        });
+    }
+
+    // The engine delivers callbacks in `send` after each event; an error drops the unsent events
+    pub(crate) fn try_drain_queued_events<E>(
+        &self,
+        mut send: impl FnMut(OrderEventAny) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut result = Ok(());
+        DispatchQueue::drain(&self.queued_events, |events| {
+            for event in events {
+                result = send(event);
+                if result.is_err() {
+                    break;
+                }
+            }
+        });
+
+        result
+    }
+
+    pub(crate) fn discard_queued_events(&self) {
+        self.queued_events.borrow_mut().clear();
     }
 
     pub(crate) fn order_event_handler(&self) -> Rc<dyn Fn(OrderEventAny)> {
@@ -189,6 +213,11 @@ impl ExecutionClient for BacktestExecutionClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         self.core.set_disconnected();
         log::info!("Backtest execution client stopped");
+        Ok(())
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.queued_events.borrow_mut().clear();
         Ok(())
     }
 
@@ -299,11 +328,17 @@ impl ExecutionClient for BacktestExecutionClient {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_common::{clock::TestClock, messages::execution::QueryOrder};
+    use nautilus_common::{
+        clock::VirtualClock, messages::execution::QueryOrder, msgbus::TypedIntoHandler,
+    };
     use nautilus_core::{DurationNanos, UUID4};
-    use nautilus_execution::models::latency::{LatencyModelHandle, StaticLatencyModel};
+    use nautilus_execution::models::{
+        fee::{FeeModelAny, MakerTakerFeeModel},
+        latency::{LatencyModelHandle, StaticLatencyModel},
+    };
     use nautilus_model::{
         enums::{AccountType, BookType, OmsType},
+        events::OrderSubmitted,
         identifiers::{InstrumentId, StrategyId},
         stubs::TestDefault,
         types::{Currency, Money},
@@ -315,7 +350,7 @@ mod tests {
 
     fn setup_client_with_latency() -> (BacktestExecutionClient, Rc<RefCell<SimulatedExchange>>) {
         let cache = Rc::new(RefCell::new(Cache::default()));
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(TestClock::new()));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let latency_model = StaticLatencyModel::new(
             DurationNanos::default(),
             DurationNanos::default(),
@@ -329,6 +364,7 @@ mod tests {
             .book_type(BookType::L2_MBP)
             .starting_balances(vec![Money::new(1_000.0, Currency::USD())])
             .latency_model(LatencyModelHandle::new(latency_model))
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
             .build()
             .unwrap();
         let exchange = Rc::new(RefCell::new(
@@ -389,6 +425,62 @@ mod tests {
             .into();
 
         assert!(Rc::ptr_eq(&upgraded, &exchange));
+    }
+
+    #[rstest]
+    fn test_reset_clears_buffered_order_events_across_clones() {
+        let (client, _exchange) = setup_client_with_latency();
+        let mut cloned = client.clone();
+        let event = OrderEventAny::Submitted(OrderSubmitted::test_default());
+        let handler = client.order_event_handler();
+        handler(event);
+        assert!(!client.queued_events.borrow().is_empty());
+
+        cloned.reset().unwrap();
+
+        assert!(client.queued_events.borrow().is_empty());
+        assert!(cloned.queued_events.borrow().is_empty());
+    }
+
+    #[rstest]
+    fn test_drain_queued_events_defers_events_enqueued_during_dispatch() {
+        let (client, _exchange) = setup_client_with_latency();
+
+        let event = |id| {
+            OrderEventAny::Submitted(OrderSubmitted {
+                event_id: UUID4::from(id),
+                ..OrderSubmitted::test_default()
+            })
+        };
+
+        let first = event("00000000-0000-4000-8000-000000000001");
+        let second = event("00000000-0000-4000-8000-000000000002");
+        let deferred = event("00000000-0000-4000-8000-000000000003");
+        let enqueue = client.order_event_handler();
+        enqueue(first.clone());
+        enqueue(second.clone());
+
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let observed = Rc::clone(&received);
+        let trigger = first.clone();
+        let follow_up = deferred.clone();
+        msgbus::register_order_event_endpoint(
+            MessagingSwitchboard::exec_engine_process(),
+            TypedIntoHandler::from(move |event| {
+                if event == trigger {
+                    enqueue(follow_up.clone());
+                }
+
+                observed.borrow_mut().push(event);
+            }),
+        );
+
+        client.drain_queued_events();
+        let first_batch = received.borrow().clone();
+        client.drain_queued_events();
+
+        assert_eq!(first_batch, [first.clone(), second.clone()]);
+        assert_eq!(*received.borrow(), [first, second, deferred]);
     }
 
     #[rstest]

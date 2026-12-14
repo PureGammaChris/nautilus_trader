@@ -35,7 +35,7 @@ use super::{MessageHeader, PriceLevel, StreamDecodeError};
 use crate::spot::sbe::cursor::SbeCursor;
 
 /// Depth diff stream event (incremental order book updates).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct DepthDiffStreamEvent {
     /// Event timestamp in microseconds.
     pub event_time_us: i64,
@@ -63,8 +63,8 @@ impl DepthDiffStreamEvent {
     ///
     /// # Errors
     ///
-    /// Returns error if buffer is too short, group size exceeds limits,
-    /// or data is otherwise invalid.
+    /// Returns an error if buffer is too short, group size exceeds limits, or data is otherwise
+    /// invalid.
     pub fn decode(buf: &[u8]) -> Result<Self, StreamDecodeError> {
         let header = MessageHeader::decode(buf)?;
         header.validate_schema()?;
@@ -85,11 +85,8 @@ impl DepthDiffStreamEvent {
         let price_exponent = cursor.read_i8()?;
         let qty_exponent = cursor.read_i8()?;
 
-        let (bid_block_length, num_bids) = cursor.read_group_header_16()?;
-        let bids = cursor.read_group(bid_block_length, u32::from(num_bids), PriceLevel::decode)?;
-
-        let (ask_block_length, num_asks) = cursor.read_group_header_16()?;
-        let asks = cursor.read_group(ask_block_length, u32::from(num_asks), PriceLevel::decode)?;
+        let bids = PriceLevel::decode_group(cursor)?;
+        let asks = PriceLevel::decode_group(cursor)?;
 
         let symbol = Ustr::from(cursor.read_var_string8_ref()?);
 
@@ -128,28 +125,28 @@ mod tests {
     use crate::spot::sbe::stream::{STREAM_SCHEMA_ID, template_id};
 
     fn make_valid_buffer(num_bids: usize, num_asks: usize) -> Vec<u8> {
-        let level_block_len = 16u16;
+        let level_block_len = 16_u16;
         let body_size = 26
             + 4
             + (num_bids * level_block_len as usize)
             + 4
             + (num_asks * level_block_len as usize)
             + 8;
-        let mut buf = vec![0u8; 8 + body_size];
+        let mut buf = vec![0_u8; 8 + body_size];
 
         // Header
-        buf[0..2].copy_from_slice(&26u16.to_le_bytes()); // block_length
+        buf[0..2].copy_from_slice(&26_u16.to_le_bytes()); // block_length
         buf[2..4].copy_from_slice(&template_id::DEPTH_DIFF_STREAM_EVENT.to_le_bytes());
         buf[4..6].copy_from_slice(&STREAM_SCHEMA_ID.to_le_bytes());
-        buf[6..8].copy_from_slice(&0u16.to_le_bytes()); // version
+        buf[6..8].copy_from_slice(&0_u16.to_le_bytes()); // version
 
         // Body
         let body = &mut buf[8..];
-        body[0..8].copy_from_slice(&1000000i64.to_le_bytes()); // event_time_us
-        body[8..16].copy_from_slice(&12345i64.to_le_bytes()); // first_book_update_id
-        body[16..24].copy_from_slice(&12350i64.to_le_bytes()); // last_book_update_id
-        body[24] = (-2i8) as u8; // price_exponent
-        body[25] = (-8i8) as u8; // qty_exponent
+        body[0..8].copy_from_slice(&1_000_000_i64.to_le_bytes()); // event_time_us
+        body[8..16].copy_from_slice(&12345_i64.to_le_bytes()); // first_book_update_id
+        body[16..24].copy_from_slice(&12350_i64.to_le_bytes()); // last_book_update_id
+        body[24] = (-2_i8) as u8; // price_exponent
+        body[25] = (-8_i8) as u8; // qty_exponent
 
         let mut offset = 26;
 
@@ -160,8 +157,9 @@ mod tests {
 
         // Bids
         for i in 0..num_bids {
-            body[offset..offset + 8].copy_from_slice(&(4200000i64 - i as i64 * 100).to_le_bytes());
-            body[offset + 8..offset + 16].copy_from_slice(&100000000i64.to_le_bytes());
+            body[offset..offset + 8]
+                .copy_from_slice(&(4_200_000_i64 - i as i64 * 100).to_le_bytes());
+            body[offset + 8..offset + 16].copy_from_slice(&100_000_000_i64.to_le_bytes());
             offset += level_block_len as usize;
         }
 
@@ -172,8 +170,9 @@ mod tests {
 
         // Asks
         for i in 0..num_asks {
-            body[offset..offset + 8].copy_from_slice(&(4200100i64 + i as i64 * 100).to_le_bytes());
-            body[offset + 8..offset + 16].copy_from_slice(&200000000i64.to_le_bytes());
+            body[offset..offset + 8]
+                .copy_from_slice(&(4_200_100_i64 + i as i64 * 100).to_le_bytes());
+            body[offset + 8..offset + 16].copy_from_slice(&200_000_000_i64.to_le_bytes());
             offset += level_block_len as usize;
         }
 
@@ -189,7 +188,7 @@ mod tests {
         let buf = make_valid_buffer(3, 2);
         let event = DepthDiffStreamEvent::decode(&buf).unwrap();
 
-        assert_eq!(event.event_time_us, 1000000);
+        assert_eq!(event.event_time_us, 1_000_000);
         assert_eq!(event.first_book_update_id, 12345);
         assert_eq!(event.last_book_update_id, 12350);
         assert_eq!(event.bids.len(), 3);
@@ -207,6 +206,81 @@ mod tests {
     }
 
     #[rstest]
+    #[case::bids(false)]
+    #[case::asks(true)]
+    fn test_decode_rejects_undersized_depth_blocks(
+        #[case] asks: bool,
+        #[values(0, 1, 10_000)] count: u16,
+    ) {
+        for block_length in 0..PriceLevel::ENCODED_LENGTH as u16 {
+            let mut buf = make_valid_buffer(1, 1);
+
+            let offset = MessageHeader::ENCODED_LENGTH
+                + DepthDiffStreamEvent::BLOCK_LENGTH
+                + if asks {
+                    4 + PriceLevel::ENCODED_LENGTH
+                } else {
+                    0
+                };
+
+            buf[offset..offset + 2].copy_from_slice(&block_length.to_le_bytes());
+            buf[offset + 2..offset + 4].copy_from_slice(&u16::to_le_bytes(count));
+
+            let expected = StreamDecodeError::InvalidBlockLength {
+                expected: PriceLevel::ENCODED_LENGTH as u16,
+                actual: block_length,
+            };
+
+            assert_eq!(DepthDiffStreamEvent::decode(&buf).unwrap_err(), expected);
+            assert_eq!(
+                DepthDiffStreamEvent::decode_validated(&buf).unwrap_err(),
+                expected
+            );
+        }
+    }
+
+    #[rstest]
+    fn test_decode_depth_extensions_and_symbol() {
+        let mut buf = make_valid_buffer(2, 2);
+        let width = PriceLevel::ENCODED_LENGTH;
+        let bids_header = MessageHeader::ENCODED_LENGTH + DepthDiffStreamEvent::BLOCK_LENGTH;
+        let asks_header = bids_header + 4 + 2 * width;
+        for header in [asks_header, bids_header] {
+            for index in (0..2).rev() {
+                let end = header + 4 + (index + 1) * width;
+                buf.splice(end..end, [0xff; 3]);
+            }
+
+            buf[header..header + 2].copy_from_slice(&((width + 3) as u16).to_le_bytes());
+        }
+
+        let event = DepthDiffStreamEvent::decode(&buf).unwrap();
+
+        assert_eq!(event.event_time_us, 1_000_000);
+        assert_eq!(event.first_book_update_id, 12_345);
+        assert_eq!(event.last_book_update_id, 12_350);
+        assert_eq!(event.price_exponent, -2);
+        assert_eq!(event.qty_exponent, -8);
+        assert_eq!(
+            event
+                .bids
+                .iter()
+                .map(|level| (level.price_mantissa, level.qty_mantissa))
+                .collect::<Vec<_>>(),
+            vec![(4_200_000, 100_000_000), (4_199_900, 100_000_000)]
+        );
+        assert_eq!(
+            event
+                .asks
+                .iter()
+                .map(|level| (level.price_mantissa, level.qty_mantissa))
+                .collect::<Vec<_>>(),
+            vec![(4_200_100, 200_000_000), (4_200_200, 200_000_000)]
+        );
+        assert_eq!(event.symbol, "BTCUSDT");
+    }
+
+    #[rstest]
     fn test_decode_truncated() {
         let mut buf = make_valid_buffer(5, 5);
         buf.truncate(60); // Truncate in the middle
@@ -217,7 +291,7 @@ mod tests {
     #[rstest]
     fn test_decode_wrong_schema() {
         let mut buf = make_valid_buffer(3, 2);
-        buf[4..6].copy_from_slice(&99u16.to_le_bytes());
+        buf[4..6].copy_from_slice(&99_u16.to_le_bytes());
         let err = DepthDiffStreamEvent::decode(&buf).unwrap_err();
         assert!(matches!(err, StreamDecodeError::SchemaMismatch { .. }));
     }

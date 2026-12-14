@@ -25,10 +25,10 @@ __all__ = [
 
 LIGHTER: str
 LIGHTER_CLIENT_ID: model.ClientId
-LIGHTER_VENUE: model.Venue
 LIGHTER_ROBINHOOD: str
 LIGHTER_ROBINHOOD_CLIENT_ID: model.ClientId
 LIGHTER_ROBINHOOD_VENUE: model.Venue
+LIGHTER_VENUE: model.Venue
 
 @typing.final
 class LighterDataClientConfig:
@@ -53,11 +53,15 @@ class LighterDataClientConfig:
     @property
     def update_instruments_interval_mins(self) -> int: ...
     @property
+    def book_snapshot_timeout_secs(self) -> int: ...
+    @property
     def rest_quota_per_min(self) -> int | None: ...
     @property
     def transport_backend(self) -> network.TransportBackend: ...
-    def __init__(
-        self,
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
         base_url_http: str | None = None,
         base_url_ws: str | None = None,
         proxy_url: str | None = None,
@@ -72,13 +76,12 @@ class LighterDataClientConfig:
         transport_backend: network.TransportBackend | None = None,
         deployment: LighterDeployment | None = None,
         venue: model.Venue | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
+        book_snapshot_timeout_secs: int | None = None,
+    ) -> LighterDataClientConfig: ...
 
 @typing.final
 class LighterDataClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> LighterDataClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final
@@ -111,8 +114,14 @@ class LighterExecutionClientConfig:
     def sendtx_quota_per_min(self) -> int | None: ...
     @property
     def transport_backend(self) -> network.TransportBackend: ...
-    def __init__(
-        self,
+    @property
+    def use_gtd(self) -> bool: ...
+    @property
+    def scheduled_cancel_timeout_secs(self) -> int | None: ...
+    @property
+    def has_proxy_url(self) -> bool: ...
+    def __new__(
+        cls,
         account_id: model.AccountId,
         account_index: int | None = None,
         api_key_index: int | None = None,
@@ -129,13 +138,13 @@ class LighterExecutionClientConfig:
         transport_backend: network.TransportBackend | None = None,
         deployment: LighterDeployment | None = None,
         venue: model.Venue | None = None,
-    ) -> None: ...
-    @property
-    def has_proxy_url(self) -> bool: ...
+        use_gtd: bool = True,
+        scheduled_cancel_timeout_secs: int | None = None,
+    ) -> LighterExecutionClientConfig: ...
 
 @typing.final
 class LighterExecutionClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> LighterExecutionClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final

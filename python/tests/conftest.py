@@ -16,7 +16,9 @@
 Test conftest behavior.
 """
 
+import gc
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -38,6 +40,7 @@ collect_ignore = ["memleak"]
 
 # Add tests/ to sys.path so test strategies are importable by the engine
 _TESTS_DIR = Path(__file__).resolve().parent
+
 if str(_TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(_TESTS_DIR))
 
@@ -141,3 +144,12 @@ def usdjpy_id() -> object:
     Usdjpy id.
     """
     return InstrumentId.from_str("USD/JPY.SIM")
+
+
+@pytest.fixture
+def collect_node_cycles() -> Iterator[None]:
+    """
+    Collect unreachable node reference cycles after each test.
+    """
+    yield
+    gc.collect()

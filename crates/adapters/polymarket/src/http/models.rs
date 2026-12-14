@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
-use nautilus_core::string::secret::SecretString;
+use nautilus_core::{
+    serialization::deserialize_empty_string_as_none, string::secret::SecretString,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use ustr::Ustr;
@@ -27,15 +29,15 @@ use ustr::Ustr;
 use crate::common::{
     enums::{
         PolymarketLiquiditySide, PolymarketOrderSide, PolymarketOrderStatus, PolymarketOrderType,
-        PolymarketOutcome, PolymarketTradeStatus, SignatureType,
+        PolymarketOutcome, PolymarketSignatureType, PolymarketTradeStatus,
     },
     models::PolymarketMakerOrder,
     parse::{
         deserialize_decimal_from_json, deserialize_decimal_from_json_number,
         deserialize_decimal_from_str, deserialize_optional_decimal_from_json,
-        deserialize_optional_decimal_from_json_number, deserialize_optional_polymarket_game_id,
-        serialize_decimal_as_json_number, serialize_decimal_as_str,
-        serialize_optional_decimal_as_json_number,
+        deserialize_optional_decimal_from_json_number, deserialize_optional_decimal_from_str,
+        deserialize_optional_polymarket_game_id, serialize_decimal_as_json_number,
+        serialize_decimal_as_str, serialize_optional_decimal_as_json_number,
     },
 };
 
@@ -76,7 +78,7 @@ macro_rules! impl_gamma_response_serde {
 /// `expiration` is part of the wire body but NOT part of the EIP-712 signed
 /// struct in V2 (the protocol enforces it server-side). `"0"` means no
 /// expiration. All other fields appear inside the signed struct.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolymarketOrder {
     pub salt: u64,
@@ -94,7 +96,7 @@ pub struct PolymarketOrder {
     )]
     pub taker_amount: Decimal,
     pub side: PolymarketOrderSide,
-    pub signature_type: SignatureType,
+    pub signature_type: PolymarketSignatureType,
     /// Unix seconds timestamp when a GTD order auto-expires. `"0"` for non-GTD.
     /// Not included in the EIP-712 signed hash; protocol enforces this value.
     pub expiration: String,
@@ -144,6 +146,9 @@ pub struct PolymarketOpenOrder {
 
 /// A trade report returned by REST GET /trades.
 ///
+/// Missing, null, and empty `transaction_hash` values deserialize as `None` and are
+/// omitted on serialization.
+///
 /// References: <https://docs.polymarket.com/#get-trades>
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolymarketTradeReport {
@@ -174,7 +179,12 @@ pub struct PolymarketTradeReport {
     pub bucket_index: u64,
     pub owner: String,
     pub maker_address: String,
-    pub transaction_hash: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_empty_string_as_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub transaction_hash: Option<String>,
     pub maker_orders: Vec<PolymarketMakerOrder>,
     pub trader_side: PolymarketLiquiditySide,
 }
@@ -182,7 +192,7 @@ pub struct PolymarketTradeReport {
 /// A market response from the Gamma API `GET /markets`.
 ///
 /// References: <https://docs.polymarket.com/developers/gamma-markets-api/get-markets>
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase")]
 pub struct GammaMarket {
     /// Original Gamma response as a JSON string, before normalization or enrichment.
@@ -190,14 +200,18 @@ pub struct GammaMarket {
     pub raw: String,
     /// Internal Gamma market ID.
     pub id: String,
-    /// On-chain condition ID for the CTF contracts.
+    /// On-chain condition ID for the market protocol.
     pub condition_id: String,
     /// Hash used for resolution.
     #[serde(rename = "questionID")]
     pub question_id: Option<String>,
-    /// JSON-encoded array of two CLOB token IDs (Yes, No).
+    /// JSON-encoded CTF outcome IDs, selected only for protocol `v1`.
     #[serde(default)]
     pub clob_token_ids: String,
+    /// Protocol V2 outcome position IDs in outcome order.
+    pub position_ids: Option<Vec<String>>,
+    /// Protocol V2 resolution state: inactive, active, or resolved.
+    pub resolution_status: Option<String>,
     /// JSON-encoded outcome labels (e.g. `["Yes", "No"]`).
     #[serde(default)]
     pub outcomes: String,
@@ -366,6 +380,14 @@ pub struct GammaMarket {
     pub neg_risk_market_id: Option<String>,
     /// Fee schedule for this market.
     pub fee_schedule: Option<FeeSchedule>,
+    /// Whether fees are enabled for this market.
+    pub fees_enabled: Option<bool>,
+    /// Fee type identifier (e.g. `crypto_fees`, `sports_fees_v2`).
+    pub fee_type: Option<String>,
+    /// Tags associated with this market.
+    pub tags: Option<Vec<GammaTag>>,
+    /// Sports market type (e.g. `moneyline`), present for sports markets.
+    pub sports_market_type: Option<String>,
     /// Game ID for sport markets, kept verbatim because Gamma emits both
     /// numeric and composite `<uuid>:<away>:<home>` forms. `null` and `-1`
     /// both mean "no game" and surface as `None`. Reference shape:
@@ -378,11 +400,13 @@ pub struct GammaMarket {
     pub parent_event: Option<Arc<GammaEvent>>,
     /// Events linked to this gamma market.
     pub events: Option<Vec<GammaEvent>>,
+    /// Market protocol version, independent of the CLOB service version.
+    pub version: Option<String>,
 }
 
 impl_gamma_response_serde!(GammaMarket);
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeeSchedule {
     #[serde(
@@ -415,7 +439,7 @@ impl FeeSchedule {
 }
 
 /// Crypto market resolution configuration returned by Gamma.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CryptoMarketConfig {
     pub id: String,
@@ -442,7 +466,7 @@ where
 /// Events are parent containers grouping related markets (e.g., an election
 /// event contains multiple outcome markets). Each event's `markets` array
 /// contains full [`GammaMarket`] objects.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase")]
 pub struct GammaEvent {
     /// Original Gamma response as a JSON string, before normalization or enrichment.
@@ -490,6 +514,8 @@ pub struct GammaEvent {
     pub volume_24hr: Option<Decimal>,
     /// Event category.
     pub category: Option<String>,
+    /// Tags associated with this event.
+    pub tags: Option<Vec<GammaTag>>,
     /// Whether event uses neg-risk.
     pub neg_risk: Option<bool>,
     /// Neg-risk market ID.
@@ -508,7 +534,7 @@ pub struct GammaEvent {
 impl_gamma_response_serde!(GammaEvent);
 
 /// A tag from the Gamma API `GET /tags`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GammaTag {
     /// Tag identifier.
     pub id: String,
@@ -519,7 +545,7 @@ pub struct GammaTag {
 }
 
 /// Response from the Gamma API `GET /public-search`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchResponse {
     /// Matching markets.
     #[serde(default)]
@@ -541,10 +567,11 @@ pub struct TickSizeResponse {
 
 /// Fee rate response from CLOB `GET /fee-rate`.
 ///
-/// Returns the taker fee rate in basis points for a given token.
+/// This legacy base fee is distinct from the effective `FeeSchedule::rate`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct FeeRateResponse {
-    /// Fee rate in basis points.
+    /// Base fee in basis points.
+    #[serde(deserialize_with = "deserialize_decimal_from_json")]
     pub base_fee: Decimal,
 }
 
@@ -564,8 +591,16 @@ pub struct ClobBookResponse {
     pub asks: Vec<ClobBookLevel>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct ClobMarketOrderBook {
+    pub(crate) bids: Vec<ClobBookLevel>,
+    pub(crate) asks: Vec<ClobBookLevel>,
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_str")]
+    pub(crate) tick_size: Option<Decimal>,
+}
+
 /// A single outcome token in a CLOB market response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketToken {
     pub token_id: String,
     pub outcome: String,
@@ -579,7 +614,7 @@ pub struct ClobMarketToken {
 }
 
 /// A daily reward rate in a CLOB market response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketRewardRate {
     pub asset_address: String,
     #[serde(
@@ -590,7 +625,7 @@ pub struct ClobMarketRewardRate {
 }
 
 /// Reward configuration in a CLOB market response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketRewards {
     pub rates: Option<Vec<ClobMarketRewardRate>>,
     #[serde(
@@ -608,7 +643,7 @@ pub struct ClobMarketRewards {
 }
 
 /// Response from CLOB `GET /markets/{condition_id}`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClobMarketResponse {
     pub enable_order_book: Option<bool>,
     pub active: Option<bool>,
@@ -649,30 +684,35 @@ pub struct ClobMarketResponse {
     pub is_50_50_outcome: Option<bool>,
     pub tokens: Vec<ClobMarketToken>,
     pub tags: Option<Vec<String>>,
+    pub version: Option<String>,
 }
 
-/// A position from the Polymarket Data API `GET /positions` endpoint.
+/// A position row from the Polymarket Data API v2 `GET /v2/positions` endpoint.
+///
+/// References: <https://docs.polymarket.com/api-reference/data-api/migrating-from-v1>
 #[derive(Clone, Debug, Deserialize)]
 pub struct DataApiPosition {
+    #[serde(rename = "token_id")]
     pub asset: String,
-    #[serde(alias = "conditionId", alias = "condition_id")]
     pub condition_id: String,
-    #[serde(deserialize_with = "deserialize_decimal_from_json")]
-    pub size: Decimal,
     #[serde(
-        default,
-        alias = "avgPrice",
-        alias = "avg_price",
-        deserialize_with = "deserialize_optional_decimal_from_json"
+        rename = "current_size",
+        deserialize_with = "deserialize_decimal_from_json"
     )]
+    pub size: Decimal,
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_from_json")]
     pub avg_price: Option<Decimal>,
+    #[serde(default)]
+    pub redeemable: bool,
 }
 
-/// A trade from the Polymarket Data API `GET /trades` endpoint.
+/// A trade row from the Polymarket Data API v2 `GET /v2/trades` endpoint.
+///
+/// References: <https://docs.polymarket.com/api-reference/data-api/migrating-from-v1>
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DataApiTrade {
     pub proxy_wallet: Option<String>,
+    #[serde(rename = "token_id")]
     pub asset: String,
     pub condition_id: String,
     pub side: PolymarketOrderSide,
@@ -695,13 +735,46 @@ pub struct DataApiTrade {
     pub transaction_hash: String,
 }
 
+/// The `pagination` object shared by every paginated Data API v2 response.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DataApiPagination {
+    /// Exact: `true` iff another page exists, never inferred from page fullness.
+    pub has_more: bool,
+    /// Opaque cursor for the next page; `null` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+/// The `{ data, pagination }` envelope shared by every Data API v2 response.
+///
+/// A documented miss is `data: null` or an empty list, never an error.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(bound = "T: Deserialize<'de>")]
+pub struct DataApiPage<T> {
+    #[serde(
+        default = "Vec::new",
+        deserialize_with = "deserialize_nullable_vec_as_empty"
+    )]
+    pub data: Vec<T>,
+    pub pagination: DataApiPagination,
+}
+
+fn deserialize_nullable_vec_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
     use rust_decimal_macros::dec;
 
     use super::*;
-    use crate::common::enums::{PolymarketOrderStatus, PolymarketTradeStatus, SignatureType};
+    use crate::common::enums::{
+        PolymarketOrderStatus, PolymarketSignatureType, PolymarketTradeStatus,
+    };
 
     fn load<T: serde::de::DeserializeOwned>(filename: &str) -> T {
         let path = format!("test_data/{filename}");
@@ -718,6 +791,7 @@ mod tests {
         } else {
             serde_json::to_string(&serde_json::from_str::<GammaMarket>(raw).unwrap()).unwrap()
         };
+
         let expected: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
             serde_json::from_str(raw).unwrap();
         let actual: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
@@ -790,7 +864,7 @@ mod tests {
         assert_eq!(order.original_size, dec!(100.0000));
         assert_eq!(order.price, dec!(0.5000));
         assert_eq!(order.size_matched, dec!(25.0000));
-        assert_eq!(order.created_at, 1703875200);
+        assert_eq!(order.created_at, 1_703_875_200);
         assert!(order.expiration.is_none());
         assert_eq!(order.associate_trades, Some(vec!["0xabc001".to_string()]));
     }
@@ -834,6 +908,10 @@ mod tests {
         assert_eq!(trade.bucket_index, 0);
         assert_eq!(trade.trader_side, PolymarketLiquiditySide::Taker);
         assert_eq!(trade.maker_orders.len(), 2);
+        assert_eq!(
+            trade.transaction_hash.as_deref(),
+            Some("0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab")
+        );
     }
 
     #[rstest]
@@ -841,7 +919,7 @@ mod tests {
         let trade: PolymarketTradeReport = load("http_trade_report.json");
 
         let first = &trade.maker_orders[0];
-        assert_eq!(first.matched_amount, dec!(25.0000));
+        assert_eq!(first.matched_amount, dec!(20.0000));
         assert_eq!(first.price, dec!(0.5000));
         assert_eq!(first.outcome, PolymarketOutcome::yes());
 
@@ -858,11 +936,59 @@ mod tests {
     }
 
     #[rstest]
+    #[case::failed_missing("FAILED", None)]
+    #[case::failed_null("FAILED", Some(serde_json::Value::Null))]
+    #[case::failed_empty("FAILED", Some(serde_json::json!("")))]
+    #[case::not_broadcast_missing("TRADE_STATUS_MATCHED_NOT_BROADCASTED", None)]
+    #[case::not_broadcast_null(
+        "TRADE_STATUS_MATCHED_NOT_BROADCASTED",
+        Some(serde_json::Value::Null)
+    )]
+    #[case::not_broadcast_empty("TRADE_STATUS_MATCHED_NOT_BROADCASTED", Some(serde_json::json!("")))]
+    fn test_trade_report_unavailable_transaction_hash(
+        #[case] status: &str,
+        #[case] hash: Option<serde_json::Value>,
+    ) {
+        let baseline: PolymarketTradeReport = load("http_trade_report.json");
+        let mut expected = serde_json::to_value(baseline).unwrap();
+        expected["status"] = serde_json::to_value(
+            serde_json::from_value::<PolymarketTradeStatus>(serde_json::json!(status)).unwrap(),
+        )
+        .unwrap();
+        expected.as_object_mut().unwrap().remove("transaction_hash");
+        let mut payload = expected.clone();
+        payload["status"] = serde_json::json!(status);
+        if let Some(hash) = hash {
+            payload["transaction_hash"] = hash;
+        }
+
+        let trade: PolymarketTradeReport = serde_json::from_value(payload).unwrap();
+
+        assert_eq!(serde_json::to_value(trade).unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case::number(serde_json::json!(123))]
+    #[case::boolean(serde_json::json!(false))]
+    #[case::array(serde_json::json!([]))]
+    #[case::object(serde_json::json!({}))]
+    fn test_trade_report_rejects_invalid_transaction_hash(#[case] hash: serde_json::Value) {
+        let baseline: PolymarketTradeReport = load("http_trade_report.json");
+        let mut payload = serde_json::to_value(baseline).unwrap();
+        payload["transaction_hash"] = hash;
+
+        let error = serde_json::from_value::<PolymarketTradeReport>(payload).unwrap_err();
+
+        assert_eq!(error.classify(), serde_json::error::Category::Data);
+        assert!(error.to_string().contains("expected a string"));
+    }
+
+    #[rstest]
     fn test_signed_order_camel_case_fields() {
         let order: PolymarketOrder = load("http_signed_order.json");
         let debug = format!("{order:?}");
 
-        assert_eq!(order.salt, 123456789);
+        assert_eq!(order.salt, 123_456_789);
         assert_eq!(order.maker, "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266");
         assert_eq!(order.maker_amount, dec!(100000000));
         assert_eq!(order.taker_amount, dec!(50000000));
@@ -877,7 +1003,7 @@ mod tests {
             "0x0000000000000000000000000000000000000000000000000000000000000000"
         );
         assert_eq!(order.side, PolymarketOrderSide::Buy);
-        assert_eq!(order.signature_type, SignatureType::Eoa);
+        assert_eq!(order.signature_type, PolymarketSignatureType::Eoa);
         assert!(debug.contains(REDACTED));
         assert!(!debug.contains(order.signature.expose_secret()));
     }
@@ -954,7 +1080,7 @@ mod tests {
         assert_eq!(order.maker_amount, dec!(1000000));
         assert_eq!(order.taker_amount, dec!(2000000));
         assert_eq!(order.side, PolymarketOrderSide::Buy);
-        assert_eq!(order.signature_type, SignatureType::PolyProxy);
+        assert_eq!(order.signature_type, PolymarketSignatureType::PolyProxy);
         assert_eq!(order.expiration, "0");
         assert_eq!(order.timestamp, "1713398400000");
 
@@ -1141,7 +1267,7 @@ mod tests {
             "asset": "eth",
             "duration": "15m",
             "twapEnabled": true,
-            "twapLookbackSeconds": 9_223_372_036_854_775_808u64,
+            "twapLookbackSeconds": 9_223_372_036_854_775_808_u64,
         });
 
         let result = serde_json::from_value::<CryptoMarketConfig>(crypto_market_config);
@@ -1506,8 +1632,17 @@ mod tests {
     }
 
     #[rstest]
+    fn test_fee_rate_response_numeric() {
+        let response: FeeRateResponse =
+            serde_json::from_value(serde_json::json!({"base_fee": 1000})).unwrap();
+
+        assert_eq!(response.base_fee, dec!(1000));
+    }
+
+    #[rstest]
     fn test_data_api_position_deserialization() {
-        let positions: Vec<DataApiPosition> = load("data_api_positions_response.json");
+        let positions: Vec<DataApiPosition> =
+            load::<DataApiPage<DataApiPosition>>("data_api_positions_response.json").data;
 
         assert_eq!(positions.len(), 4);
         assert_eq!(
@@ -1520,10 +1655,12 @@ mod tests {
         );
         assert_eq!(positions[0].size, dec!(150.5));
         assert_eq!(positions[0].avg_price, Some(dec!(0.55)));
+        assert!(!positions[0].redeemable);
 
         // Zero-size position
         assert_eq!(positions[1].size, dec!(0));
         assert_eq!(positions[1].avg_price, Some(dec!(0.45)));
+        assert!(!positions[1].redeemable);
 
         // Third position
         assert_eq!(
@@ -1532,15 +1669,37 @@ mod tests {
         );
         assert_eq!(positions[2].size, dec!(42));
         assert_eq!(positions[2].avg_price, Some(dec!(0.3)));
+        assert!(positions[2].redeemable);
 
         // Dust position (below DUST_POSITION_THRESHOLD)
         assert_eq!(positions[3].size, dec!(0.005));
         assert_eq!(positions[3].avg_price, Some(dec!(0.7)));
+        assert!(!positions[3].redeemable);
+    }
+
+    #[rstest]
+    fn test_data_api_page_deserializes_null_and_missing_data_as_empty() {
+        // A documented miss is `data: null` or an empty list, never an error.
+        let null_data = r#"{
+            "data": null,
+            "pagination": {"limit": 500, "offset": 0, "has_more": false, "next_cursor": null}
+        }"#;
+        let page: DataApiPage<DataApiTrade> = serde_json::from_str(null_data).unwrap();
+        assert!(page.data.is_empty());
+        assert!(!page.pagination.has_more);
+        assert!(page.pagination.next_cursor.is_none());
+
+        let missing_data = r#"{
+            "pagination": {"limit": 500, "offset": 0, "has_more": false, "next_cursor": null}
+        }"#;
+        let page: DataApiPage<DataApiTrade> = serde_json::from_str(missing_data).unwrap();
+        assert!(page.data.is_empty());
     }
 
     #[rstest]
     fn test_data_api_trade_deserialization() {
-        let trades: Vec<DataApiTrade> = load("data_api_trades_captured_response.json");
+        let trades: Vec<DataApiTrade> =
+            load::<DataApiPage<DataApiTrade>>("data_api_trades_captured_response.json").data;
 
         assert_eq!(trades.len(), 3);
         assert_eq!(
@@ -1554,7 +1713,7 @@ mod tests {
         assert_eq!(trades[0].side, PolymarketOrderSide::Sell);
         assert_eq!(trades[0].price, dec!(0.7));
         assert_eq!(trades[0].size, dec!(92.59));
-        assert_eq!(trades[0].timestamp, 1786179735);
+        assert_eq!(trades[0].timestamp, 1_786_179_735);
         assert_eq!(
             trades[0].transaction_hash,
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1565,7 +1724,7 @@ mod tests {
         assert_eq!(trades[1].side, PolymarketOrderSide::Buy);
         assert_eq!(trades[1].price, dec!(0.709999959));
         assert_eq!(trades[1].size, dec!(1.464786));
-        assert_eq!(trades[1].timestamp, 1786179730);
+        assert_eq!(trades[1].timestamp, 1_786_179_730);
         assert_eq!(
             trades[1].transaction_hash,
             "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -1578,7 +1737,7 @@ mod tests {
         assert_eq!(trades[2].side, PolymarketOrderSide::Buy);
         assert_eq!(trades[2].price, dec!(0.2972581967));
         assert_eq!(trades[2].size, dec!(244));
-        assert_eq!(trades[2].timestamp, 1786179726);
+        assert_eq!(trades[2].timestamp, 1_786_179_726);
         assert_eq!(
             trades[2].transaction_hash,
             "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -1622,13 +1781,13 @@ mod tests {
     #[rstest]
     fn test_data_api_trade_decimal_fields_preserve_precision() {
         let json = r#"{
-            "asset":"token-1",
-            "conditionId":"0xcondition",
+            "token_id":"token-1",
+            "condition_id":"0xcondition",
             "side":"BUY",
             "price":0.1234567890123456789012345678,
             "size":123456789.1234567890123456789,
             "timestamp":1786179735,
-            "transactionHash":"0xtransaction"
+            "transaction_hash":"0xtransaction"
         }"#;
         let trade: DataApiTrade = serde_json::from_str(json).unwrap();
 
@@ -1640,5 +1799,31 @@ mod tests {
             trade.size,
             Decimal::from_str_exact("123456789.1234567890123456789").unwrap()
         );
+    }
+
+    #[rstest]
+    fn test_gamma_market_fee_fields() {
+        let market: GammaMarket = load("gamma_market.json");
+
+        assert_eq!(market.fees_enabled, Some(true));
+        assert_eq!(market.fee_type.as_deref(), Some("crypto_fees"));
+        assert!(market.tags.is_none());
+        assert!(market.sports_market_type.is_none());
+    }
+
+    #[rstest]
+    fn test_gamma_market_sports_fee_fields() {
+        let market: GammaMarket = load("gamma_market_sports_market_money_line.json");
+
+        assert_eq!(market.fees_enabled, Some(true));
+        assert_eq!(market.fee_type.as_deref(), Some("sports_fees_v2"));
+    }
+
+    #[rstest]
+    fn test_gamma_event_tags() {
+        let events: Vec<GammaEvent> = load("gamma_event_sports_composite_game_id.json");
+        let tags = events[0].tags.as_ref().unwrap();
+
+        assert!(tags.iter().any(|tag| tag.slug.as_deref() == Some("sports")));
     }
 }

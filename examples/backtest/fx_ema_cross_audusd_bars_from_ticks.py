@@ -27,6 +27,7 @@ from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import FXRolloverInterestModule
 from nautilus_trader.backtest import InterestRateRecord
 from nautilus_trader.config import BacktestEngineConfig
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import BarType
 from nautilus_trader.model import Currency
@@ -47,6 +48,7 @@ from ema_cross import EMACrossConfig
 if __name__ == "__main__":
     provider = TestDataProvider()
     rates = provider.read_csv("short-term-interest.csv")
+
     rollover = FXRolloverInterestModule(
         records=[
             InterestRateRecord(location=row[0], time=row[1], value=row[2])
@@ -57,6 +59,7 @@ if __name__ == "__main__":
     engine = BacktestEngine(
         BacktestEngineConfig(trader_id=TraderId.from_str("BACKTESTER-001")),
     )
+
     SIM = Venue("SIM")
     USD = Currency.from_str("USD")
     engine.add_venue(
@@ -65,6 +68,10 @@ if __name__ == "__main__":
         account_type=AccountType.MARGIN,
         base_currency=USD,
         starting_balances=[Money(1_000_000, USD)],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal("0.00002"),
+            taker_rate=Decimal("0.00002"),
+        ),
         modules=[rollover],
     )
 
@@ -86,6 +93,7 @@ if __name__ == "__main__":
             slow_ema_period=20,
         ),
     )
+
     engine.add_strategy(strategy)
     engine.run()
 

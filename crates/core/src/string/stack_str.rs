@@ -148,7 +148,7 @@ impl StackStr {
             });
         }
 
-        let mut value = [0u8; STACKSTR_BUFFER_SIZE];
+        let mut value = [0_u8; STACKSTR_BUFFER_SIZE];
         value[..s.len()].copy_from_slice(bytes);
         // Null terminator is already set (array initialized to 0)
 
@@ -168,11 +168,7 @@ impl StackStr {
     /// - `bytes` exceeds 36 bytes (excluding trailing null terminator).
     pub fn from_bytes(bytes: &[u8]) -> CorrectnessResult<Self> {
         // Strip trailing null terminator if present
-        let bytes = if bytes.last() == Some(&0) {
-            &bytes[..bytes.len() - 1]
-        } else {
-            bytes
-        };
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
 
         let s = std::str::from_utf8(bytes).map_err(|e| CorrectnessError::PredicateViolation {
             message: format!("Invalid UTF-8: {e}"),
@@ -186,6 +182,11 @@ impl StackStr {
     /// For untrusted input from C code, use [`from_c_ptr_checked`](Self::from_c_ptr_checked)
     /// to avoid panics crossing FFI boundaries.
     ///
+    /// # Panics
+    ///
+    /// Panics if the C string contains invalid UTF-8 or violates any of the
+    /// safety invariants listed below.
+    ///
     /// # Safety
     ///
     /// - `ptr` must be a valid, non-null pointer to a null-terminated C string.
@@ -194,11 +195,6 @@ impl StackStr {
     ///
     /// Violating these requirements causes a panic. If this function is called
     /// from C code, such a panic is undefined behavior.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the C string contains invalid UTF-8 or violates any of the
-    /// safety invariants listed above.
     #[must_use]
     pub unsafe fn from_c_ptr(ptr: *const c_char) -> Self {
         // SAFETY: Caller guarantees ptr is valid and null-terminated
@@ -303,7 +299,7 @@ impl Hash for StackStr {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         // Only hash actual content, not padding
-        self.value[..self.len as usize].hash(state);
+        self.as_str().hash(state);
     }
 }
 
@@ -369,7 +365,7 @@ impl Default for StackStr {
     /// an empty placeholder. Use [`is_empty`](StackStr::is_empty) to check for this state.
     fn default() -> Self {
         Self {
-            value: [0u8; STACKSTR_BUFFER_SIZE],
+            value: [0_u8; STACKSTR_BUFFER_SIZE],
             len: 0,
         }
     }
@@ -407,7 +403,7 @@ impl TryFrom<&[u8]> for StackStr {
 mod tests {
     use std::hash::{DefaultHasher, Hasher};
 
-    use ahash::AHashMap;
+    use ahash::{AHashMap, AHashSet};
     use rstest::rstest;
 
     use super::*;
@@ -490,12 +486,44 @@ mod tests {
     }
 
     #[rstest]
+    fn test_from_c_ptr_valid() {
+        let cstring = std::ffi::CString::new("hello").unwrap();
+        let s = unsafe { StackStr::from_c_ptr(cstring.as_ptr()) };
+        assert_eq!(s.as_str(), "hello");
+    }
+
+    #[rstest]
+    #[should_panic(expected = "Invalid UTF-8 in C string")]
+    fn test_from_c_ptr_invalid_utf8_panics() {
+        let bytes = vec![0xff];
+        let cstring = unsafe { std::ffi::CString::from_vec_unchecked(bytes) };
+        let _ = unsafe { StackStr::from_c_ptr(cstring.as_ptr()) };
+    }
+
+    #[rstest]
+    #[should_panic(
+        expected = "Condition failed: String exceeds maximum length of 36 characters, was 37"
+    )]
+    fn test_from_c_ptr_too_long_panics() {
+        let long = "x".repeat(37);
+        let cstring = std::ffi::CString::new(long).unwrap();
+        let _ = unsafe { StackStr::from_c_ptr(cstring.as_ptr()) };
+    }
+
+    #[rstest]
     fn test_equality() {
         let a = StackStr::new("test");
         let b = StackStr::new("test");
         let c = StackStr::new("other");
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[rstest]
+    fn test_inequality_same_length() {
+        let a = StackStr::new("test");
+        let b = StackStr::new("tent");
+        assert_ne!(a, b);
     }
 
     #[rstest]
@@ -510,6 +538,7 @@ mod tests {
             a.hash(&mut h);
             h.finish()
         };
+
         let hash_b = {
             let mut h = DefaultHasher::new();
             b.hash(&mut h);
@@ -517,6 +546,20 @@ mod tests {
         };
 
         assert_eq!(hash_a, hash_b);
+    }
+
+    #[rstest]
+    #[case("key1")]
+    #[case("ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890")]
+    fn test_hash_matches_borrowed_str(#[case] text: &str) {
+        let value = StackStr::new(text);
+        let mut owned_hasher = DefaultHasher::new();
+        let mut borrowed_hasher = DefaultHasher::new();
+
+        value.hash(&mut owned_hasher);
+        text.hash(&mut borrowed_hasher);
+
+        assert_eq!(owned_hasher.finish(), borrowed_hasher.finish());
     }
 
     #[rstest]
@@ -528,6 +571,18 @@ mod tests {
         assert_eq!(map.get(&StackStr::new("key1")), Some(&1));
         assert_eq!(map.get(&StackStr::new("key2")), Some(&2));
         assert_eq!(map.get(&StackStr::new("key3")), None);
+        assert_eq!(map.get("key1"), Some(&1));
+        assert_eq!(map.get("key2"), Some(&2));
+        assert_eq!(map.get("key3"), None);
+    }
+
+    #[rstest]
+    fn test_hashset_borrowed_lookup() {
+        let set = AHashSet::from([StackStr::new("key1"), StackStr::new("key2")]);
+
+        assert!(set.contains("key1"));
+        assert!(set.contains("key2"));
+        assert!(!set.contains("key3"));
     }
 
     #[rstest]
@@ -729,6 +784,7 @@ mod tests {
             a.hash(&mut h);
             h.finish()
         };
+
         let hash_b = {
             let mut h = DefaultHasher::new();
             b.hash(&mut h);
@@ -748,6 +804,7 @@ mod tests {
             a.hash(&mut h);
             h.finish()
         };
+
         let hash_b = {
             let mut h = DefaultHasher::new();
             b.hash(&mut h);
@@ -869,6 +926,13 @@ mod tests {
         let s = StackStr::new("hello");
         assert_eq!(s, "hello");
         assert!(s != "world");
+    }
+
+    #[rstest]
+    fn test_partial_eq_str_unsized() {
+        let s = StackStr::new("hello");
+        assert_eq!(s, *"hello");
+        assert!(s != *"world");
     }
 
     #[rstest]

@@ -15,30 +15,32 @@
 
 //! Arrow serialization for Equity instruments.
 
-use std::{collections::HashMap, str::FromStr, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, str::FromStr, sync::Arc};
 
 use arrow::{
-    array::{
-        Array, BinaryArray, BinaryBuilder, StringArray, StringBuilder, UInt8Array, UInt64Array,
-    },
+    array::{StringArray, StringBuilder, UInt8Array, UInt64Array},
     datatypes::{DataType, Field, Schema},
     error::ArrowError,
     record_batch::RecordBatch,
 };
-use nautilus_core::Params;
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol},
     instruments::equity::Equity,
-    types::{price::Price, quantity::Quantity},
+    types::price::Price,
 };
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
-use super::KEY_CLASS;
+use super::{
+    decode_info, encode_info, optional_parsed_value, optional_str_value,
+    validate_required_instrument_columns,
+};
 use crate::arrow::{
     ArrowSchemaProvider, EncodeToRecordBatch, EncodingError, KEY_INSTRUMENT_ID,
-    KEY_PRICE_PRECISION, extract_column, extract_column_by_name_or_index,
-    extract_optional_string_column_by_name, optional_ustr_value,
+    KEY_PRICE_PRECISION, extract_column, extract_column_by_name,
+    extract_optional_string_column_by_name, json_string_field, metadata_with_type_name,
+    optional_ustr_value, record_batch_with_timestamps, record_batch_with_u64_timestamps,
+    timestamp_data_type,
 };
 
 impl ArrowSchemaProvider for Equity {
@@ -57,30 +59,24 @@ impl ArrowSchemaProvider for Equity {
             Field::new("min_price", DataType::Utf8, true), // nullable
             Field::new("margin_init", DataType::Utf8, false),
             Field::new("margin_maint", DataType::Utf8, false),
-            Field::new("maker_fee", DataType::Utf8, false),
-            Field::new("taker_fee", DataType::Utf8, false),
             Field::new("tick_scheme", DataType::Utf8, true),
-            Field::new("info", DataType::Binary, true), // nullable
-            Field::new("ts_event", DataType::UInt64, false),
-            Field::new("ts_init", DataType::UInt64, false),
+            json_string_field("info", true),
+            Field::new("ts_event", timestamp_data_type(), false),
+            Field::new("ts_init", timestamp_data_type(), false),
         ];
 
-        let mut final_metadata = HashMap::new();
-        final_metadata.insert(KEY_CLASS.to_string(), "Equity".to_string());
-
-        if let Some(meta) = metadata {
-            final_metadata.extend(meta);
-        }
-
-        Schema::new_with_metadata(fields, final_metadata)
+        Schema::new_with_metadata(fields, metadata_with_type_name("Equity", metadata))
     }
 }
 
 impl EncodeToRecordBatch for Equity {
-    fn encode_batch(
+    fn encode_batch<T>(
         #[allow(unused)] metadata: &HashMap<String, String>,
-        data: &[Self],
-    ) -> Result<RecordBatch, ArrowError> {
+        data: &[T],
+    ) -> Result<RecordBatch, ArrowError>
+    where
+        T: std::borrow::Borrow<Self>,
+    {
         let mut id_builder = StringBuilder::new();
         let mut raw_symbol_builder = StringBuilder::new();
         let mut currency_builder = StringBuilder::new();
@@ -94,92 +90,45 @@ impl EncodeToRecordBatch for Equity {
         let mut min_price_builder = StringBuilder::new();
         let mut margin_init_builder = StringBuilder::new();
         let mut margin_maint_builder = StringBuilder::new();
-        let mut maker_fee_builder = StringBuilder::new();
-        let mut taker_fee_builder = StringBuilder::new();
         let mut tick_scheme_builder = StringBuilder::new();
-        let mut info_builder = BinaryBuilder::new();
+        let mut info_builder = StringBuilder::new();
         let mut ts_event_builder = UInt64Array::builder(data.len());
         let mut ts_init_builder = UInt64Array::builder(data.len());
 
-        for equity in data {
+        for equity in data.iter().map(Borrow::borrow) {
             id_builder.append_value(equity.id.to_string());
             raw_symbol_builder.append_value(equity.raw_symbol);
             currency_builder.append_value(equity.currency.to_string());
             price_precision_builder.append_value(equity.price_precision);
             price_increment_builder.append_value(equity.price_increment.to_string());
 
-            if let Some(lot_size) = equity.lot_size {
-                lot_size_builder.append_value(lot_size.to_string());
-            } else {
-                lot_size_builder.append_null();
-            }
+            lot_size_builder.append_option(equity.lot_size.map(|lot_size| lot_size.to_string()));
 
-            if let Some(isin) = equity.isin {
-                isin_builder.append_value(isin);
-            } else {
-                isin_builder.append_null();
-            }
+            isin_builder.append_option(equity.isin);
 
-            if let Some(max_qty) = equity.max_quantity {
-                max_quantity_builder.append_value(max_qty.to_string());
-            } else {
-                max_quantity_builder.append_null();
-            }
+            max_quantity_builder
+                .append_option(equity.max_quantity.map(|max_qty| max_qty.to_string()));
 
-            if let Some(min_qty) = equity.min_quantity {
-                min_quantity_builder.append_value(min_qty.to_string());
-            } else {
-                min_quantity_builder.append_null();
-            }
+            min_quantity_builder
+                .append_option(equity.min_quantity.map(|min_qty| min_qty.to_string()));
 
-            if let Some(max_p) = equity.max_price {
-                max_price_builder.append_value(max_p.to_string());
-            } else {
-                max_price_builder.append_null();
-            }
+            max_price_builder.append_option(equity.max_price.map(|max_p| max_p.to_string()));
 
-            if let Some(min_p) = equity.min_price {
-                min_price_builder.append_value(min_p.to_string());
-            } else {
-                min_price_builder.append_null();
-            }
+            min_price_builder.append_option(equity.min_price.map(|min_p| min_p.to_string()));
 
             margin_init_builder.append_value(equity.margin_init.to_string());
             margin_maint_builder.append_value(equity.margin_maint.to_string());
-            maker_fee_builder.append_value(equity.maker_fee.to_string());
-            taker_fee_builder.append_value(equity.taker_fee.to_string());
 
-            if let Some(tick_scheme) = equity.tick_scheme {
-                tick_scheme_builder.append_value(tick_scheme);
-            } else {
-                tick_scheme_builder.append_null();
-            }
+            tick_scheme_builder.append_option(equity.tick_scheme);
 
-            // Encode info dict as JSON bytes (matching Python's msgspec.json.encode)
-            if let Some(ref info) = equity.info {
-                match serde_json::to_vec(info) {
-                    Ok(json_bytes) => {
-                        info_builder.append_value(json_bytes);
-                    }
-                    Err(e) => {
-                        return Err(ArrowError::InvalidArgumentError(format!(
-                            "Failed to serialize info dict to JSON: {e}"
-                        )));
-                    }
-                }
-            } else {
-                info_builder.append_null();
-            }
+            info_builder.append_option(encode_info(equity.info.as_ref())?);
 
             ts_event_builder.append_value(equity.ts_event.as_u64());
             ts_init_builder.append_value(equity.ts_init.as_u64());
         }
 
-        let mut final_metadata = metadata.clone();
-        final_metadata.insert(KEY_CLASS.to_string(), "Equity".to_string());
-
-        RecordBatch::try_new(
-            Self::get_schema(Some(final_metadata)).into(),
+        record_batch_with_timestamps(
+            Self::get_schema(Some(metadata.clone())).into(),
             vec![
                 Arc::new(id_builder.finish()),
                 Arc::new(raw_symbol_builder.finish()),
@@ -194,8 +143,6 @@ impl EncodeToRecordBatch for Equity {
                 Arc::new(min_price_builder.finish()),
                 Arc::new(margin_init_builder.finish()),
                 Arc::new(margin_maint_builder.finish()),
-                Arc::new(maker_fee_builder.finish()),
-                Arc::new(taker_fee_builder.finish()),
                 Arc::new(tick_scheme_builder.finish()),
                 Arc::new(info_builder.finish()),
                 Arc::new(ts_event_builder.finish()),
@@ -221,13 +168,16 @@ impl EncodeToRecordBatch for Equity {
 ///
 /// # Errors
 ///
-/// Returns an `EncodingError` if the record batch cannot be decoded.
+/// Returns an error if the record batch cannot be decoded.
 ///
 /// [`DecodeFromRecordBatch`]: crate::arrow::DecodeFromRecordBatch
 pub fn decode_equity_batch(
-    #[allow(unused)] metadata: &HashMap<String, String>,
+    metadata: &HashMap<String, String>,
     record_batch: &RecordBatch,
 ) -> Result<Vec<Equity>, EncodingError> {
+    validate_required_instrument_columns::<Equity>(metadata, record_batch)?;
+    let record_batch = record_batch_with_u64_timestamps(record_batch)?;
+    let record_batch = &record_batch;
     let cols = record_batch.columns();
     let num_rows = record_batch.num_rows();
 
@@ -261,23 +211,12 @@ pub fn decode_equity_batch(
         extract_column::<StringArray>(cols, "margin_init", 11, DataType::Utf8)?;
     let margin_maint_values =
         extract_column::<StringArray>(cols, "margin_maint", 12, DataType::Utf8)?;
-    let maker_fee_values = extract_column::<StringArray>(cols, "maker_fee", 13, DataType::Utf8)?;
-    let taker_fee_values = extract_column::<StringArray>(cols, "taker_fee", 14, DataType::Utf8)?;
     let tick_scheme_values = extract_optional_string_column_by_name(record_batch, "tick_scheme")?;
-    let info_values =
-        extract_column_by_name_or_index::<BinaryArray>(record_batch, "info", 15, DataType::Binary)?;
-    let ts_event_values = extract_column_by_name_or_index::<UInt64Array>(
-        record_batch,
-        "ts_event",
-        16,
-        DataType::UInt64,
-    )?;
-    let ts_init_values = extract_column_by_name_or_index::<UInt64Array>(
-        record_batch,
-        "ts_init",
-        17,
-        DataType::UInt64,
-    )?;
+    let info_values = extract_column_by_name::<StringArray>(record_batch, "info", DataType::Utf8)?;
+    let ts_event_values =
+        extract_column_by_name::<UInt64Array>(record_batch, "ts_event", DataType::UInt64)?;
+    let ts_init_values =
+        extract_column_by_name::<UInt64Array>(record_batch, "ts_init", DataType::UInt64)?;
 
     let mut result = Vec::with_capacity(num_rows);
 
@@ -292,126 +231,24 @@ pub fn decode_equity_batch(
         let price_increment = Price::from_str(price_increment_values.value(i))
             .map_err(|e| EncodingError::ParseError("price_increment", format!("row {i}: {e}")))?;
 
-        let lot_size = if lot_size_values.is_null(i) {
-            None
-        } else {
-            let lot_size_str = lot_size_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("lot_size", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(
-                Quantity::from_str(lot_size_str)
-                    .map_err(|e| EncodingError::ParseError("lot_size", format!("row {i}: {e}")))?,
-            )
-        };
+        let lot_size = optional_parsed_value(Some(lot_size_values), "lot_size", i)?;
 
-        let isin = if isin_values.is_null(i) {
-            None
-        } else {
-            let isin_str = isin_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| EncodingError::ParseError("isin", format!("row {i}: invalid type")))?
-                .value(i);
-            Some(Ustr::from(isin_str))
-        };
+        let isin = optional_str_value(Some(isin_values), "isin", i)?.map(Ustr::from);
 
-        let max_quantity =
-            if max_quantity_values.is_null(i) {
-                None
-            } else {
-                let max_qty_str = max_quantity_values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        EncodingError::ParseError("max_quantity", format!("row {i}: invalid type"))
-                    })?
-                    .value(i);
-                Some(Quantity::from_str(max_qty_str).map_err(|e| {
-                    EncodingError::ParseError("max_quantity", format!("row {i}: {e}"))
-                })?)
-            };
+        let max_quantity = optional_parsed_value(Some(max_quantity_values), "max_quantity", i)?;
 
-        let min_quantity =
-            if min_quantity_values.is_null(i) {
-                None
-            } else {
-                let min_qty_str = min_quantity_values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| {
-                        EncodingError::ParseError("min_quantity", format!("row {i}: invalid type"))
-                    })?
-                    .value(i);
-                Some(Quantity::from_str(min_qty_str).map_err(|e| {
-                    EncodingError::ParseError("min_quantity", format!("row {i}: {e}"))
-                })?)
-            };
+        let min_quantity = optional_parsed_value(Some(min_quantity_values), "min_quantity", i)?;
 
-        let max_price = if max_price_values.is_null(i) {
-            None
-        } else {
-            let max_p_str = max_price_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("max_price", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(
-                Price::from_str(max_p_str)
-                    .map_err(|e| EncodingError::ParseError("max_price", format!("row {i}: {e}")))?,
-            )
-        };
+        let max_price = optional_parsed_value(Some(max_price_values), "max_price", i)?;
 
-        let min_price = if min_price_values.is_null(i) {
-            None
-        } else {
-            let min_p_str = min_price_values
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    EncodingError::ParseError("min_price", format!("row {i}: invalid type"))
-                })?
-                .value(i);
-            Some(
-                Price::from_str(min_p_str)
-                    .map_err(|e| EncodingError::ParseError("min_price", format!("row {i}: {e}")))?,
-            )
-        };
+        let min_price = optional_parsed_value(Some(min_price_values), "min_price", i)?;
 
         let margin_init = Decimal::from_str(margin_init_values.value(i))
             .map_err(|e| EncodingError::ParseError("margin_init", format!("row {i}: {e}")))?;
         let margin_maint = Decimal::from_str(margin_maint_values.value(i))
             .map_err(|e| EncodingError::ParseError("margin_maint", format!("row {i}: {e}")))?;
-        let maker_fee = Decimal::from_str(maker_fee_values.value(i))
-            .map_err(|e| EncodingError::ParseError("maker_fee", format!("row {i}: {e}")))?;
-        let taker_fee = Decimal::from_str(taker_fee_values.value(i))
-            .map_err(|e| EncodingError::ParseError("taker_fee", format!("row {i}: {e}")))?;
 
-        // Decode info dict from JSON bytes (matching Python's msgspec.json.decode)
-        let info = if info_values.is_null(i) {
-            None
-        } else {
-            let info_bytes = info_values
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .ok_or_else(|| EncodingError::ParseError("info", format!("row {i}: invalid type")))?
-                .value(i);
-
-            match serde_json::from_slice::<Params>(info_bytes) {
-                Ok(info_dict) => Some(info_dict),
-                Err(e) => {
-                    return Err(EncodingError::ParseError(
-                        "info",
-                        format!("row {i}: failed to deserialize JSON: {e}"),
-                    ));
-                }
-            }
-        };
+        let info = decode_info(info_values, i)?;
 
         let ts_event = nautilus_core::UnixNanos::from(ts_event_values.value(i));
         let ts_init = nautilus_core::UnixNanos::from(ts_init_values.value(i));
@@ -432,8 +269,6 @@ pub fn decode_equity_batch(
             .maybe_min_price(min_price)
             .margin_init(margin_init)
             .margin_maint(margin_maint)
-            .maker_fee(maker_fee)
-            .taker_fee(taker_fee)
             .maybe_tick_scheme(tick_scheme)
             .maybe_info(info)
             .ts_event(ts_event)

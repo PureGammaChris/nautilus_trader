@@ -51,7 +51,7 @@ impl Default for MarkerWriterConfig {
 }
 
 /// A message sent to the data marker writer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkerMsg {
     /// Cursor snapshot marker.
     Snapshot(DataCursorSnapshot),
@@ -102,7 +102,7 @@ mod imp {
         closed: AtomicBool,
     }
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     struct DroppedRange {
         from_marker_seq: u64,
         to_marker_seq: u64,
@@ -153,8 +153,8 @@ mod imp {
         ///
         /// # Errors
         ///
-        /// Returns [`EventStoreError::Backend`] when the backend has no open run or when the
-        /// writer thread cannot be spawned.
+        /// Returns an error if the backend has no open run or when the writer thread cannot be
+        /// spawned.
         pub fn spawn(
             backend: Box<dyn MarkerBackend + Send>,
             _clock: &'static AtomicTime,
@@ -190,8 +190,8 @@ mod imp {
         ///
         /// # Errors
         ///
-        /// Returns [`EventStoreError::Closed`] when the writer is closed, and
-        /// [`EventStoreError::Backend`] when `msg` is not a `Snapshot` or `HiFi` marker.
+        /// Returns an error if the writer is closed, or if `msg` is not a `Snapshot` or `HiFi`
+        /// marker.
         pub fn submit(&self, msg: MarkerMsg, marker_seq: u64) -> Result<bool, EventStoreError> {
             if self.closed.load(Ordering::Acquire) {
                 return Err(EventStoreError::Closed);
@@ -241,7 +241,7 @@ mod imp {
         ///
         /// # Errors
         ///
-        /// Returns [`EventStoreError::Closed`] when the writer is closed.
+        /// Returns an error if the writer is closed.
         pub fn put_dict(&self, entry: StreamDictEntry) -> Result<bool, EventStoreError> {
             if self.closed.load(Ordering::Acquire) {
                 return Err(EventStoreError::Closed);
@@ -445,7 +445,7 @@ mod imp {
         ///
         /// # Errors
         ///
-        /// Returns [`EventStoreError::Backend`] when the backend has no open run.
+        /// Returns an error if the backend has no open run.
         pub fn spawn(
             backend: Box<dyn MarkerBackend + Send>,
             _clock: &'static AtomicTime,
@@ -465,8 +465,8 @@ mod imp {
         ///
         /// # Errors
         ///
-        /// Returns [`EventStoreError::Closed`] when the writer is closed, and
-        /// [`EventStoreError::Backend`] when `msg` is not a `Snapshot` or `HiFi` marker.
+        /// Returns an error if the writer is closed, or if `msg` is not a `Snapshot` or `HiFi`
+        /// marker.
         pub fn submit(&self, msg: MarkerMsg, marker_seq: u64) -> Result<bool, EventStoreError> {
             let mut inner = self.inner.lock();
 
@@ -496,7 +496,7 @@ mod imp {
         ///
         /// # Errors
         ///
-        /// Returns [`EventStoreError::Closed`] when the writer is closed.
+        /// Returns an error if the writer is closed.
         #[expect(
             clippy::needless_pass_by_value,
             reason = "matches the threaded writer API, which transfers ownership"
@@ -585,7 +585,7 @@ mod tests {
             ts_event: UnixNanos::from(1_700_000_000_000_000_100 + marker_seq),
             ts_init: UnixNanos::from(1_700_000_000_000_000_200 + marker_seq),
             same_ts_ordinal: 0,
-            record_fingerprint: [7u8; 32],
+            record_fingerprint: [7_u8; 32],
         }
     }
 

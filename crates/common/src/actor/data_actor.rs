@@ -34,7 +34,7 @@ use nautilus_model::defi::{
 use nautilus_model::{
     data::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
-        MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, OrderBookDepth10, QuoteTick, TradeTick,
+        MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         close::InstrumentClose,
         option_chain::{OptionChainSlice, OptionGreeks, StrikeRange},
     },
@@ -49,8 +49,12 @@ use ustr::Ustr;
 use super::{
     Actor,
     binding::DataActorBinding,
+    dispatch::queued,
     indicators::{Indicators, SharedActorIndicator},
-    registry::try_get_actor_unchecked,
+    registry::{
+        ActorEntry, actor_exists, advance_lifecycle, reserve_actor, try_get_actor_unchecked,
+    },
+    storage::Payload,
 };
 #[cfg(feature = "defi")]
 use crate::defi;
@@ -60,28 +64,32 @@ use crate::defi::data_actor as _; // Brings DeFi impl blocks into scope
 #[cfg(feature = "python")]
 use crate::python::msgbus::PyMessageBusScope;
 use crate::{
+    actor::requests::{RequestLifecycle, ResponseScope},
     cache::{Cache, CacheApi},
     clock::{Clock, ClockApi},
-    component::Component,
+    component::{Component, ComponentAccessError, DetachedHook, Lifecycle, Retired},
     enums::{ComponentState, ComponentTrigger},
     logging::{CMD, RECV, REQ, SEND},
     messages::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, BookResponse, CustomDataResponse,
-            DataCommand, FundingRatesResponse, InstrumentResponse, InstrumentsResponse,
+            DataCommand, DataResponse, DataResponseEnvelope, FundingRatesResponse,
+            InstrumentResponse, InstrumentsResponse, IntoBarTypes, IntoInstrumentIds,
             QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot,
             RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument,
             RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas,
-            SubscribeBookDepth10, SubscribeBookSnapshots, SubscribeCommand, SubscribeCustomData,
+            SubscribeBookDepth, SubscribeBookSnapshots, SubscribeCommand, SubscribeCustomData,
             SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeInstruments,
             SubscribeMarkPrices, SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes,
             SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
-            UnsubscribeBookDepth10, UnsubscribeBookSnapshots, UnsubscribeCommand,
+            UnsubscribeBookDepth, UnsubscribeBookSnapshots, UnsubscribeCommand,
             UnsubscribeCustomData, UnsubscribeFundingRates, UnsubscribeIndexPrices,
             UnsubscribeInstrument, UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus,
             UnsubscribeInstruments, UnsubscribeMarkPrices, UnsubscribeOptionChain,
-            UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades, is_parent_subscription,
+            UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
+            ensure_routable_bar_types, ensure_routable_instrument_ids, ensure_subscription_routes,
+            is_parent_subscription, quote_routing,
         },
         system::{QueueStateChanged, ShutdownSystem, SocketStateChanged},
     },
@@ -89,11 +97,12 @@ use crate::{
         self, MStr, Pattern, ShareableMessageHandler, Topic, TypedHandler, get_message_bus,
         switchboard::{
             MessagingSwitchboard, get_bars_topic, get_book_deltas_pattern, get_book_deltas_topic,
-            get_book_depth10_pattern, get_book_depth10_topic, get_book_snapshots_topic,
-            get_custom_topic, get_funding_rate_topic, get_index_price_topic,
-            get_instrument_close_topic, get_instrument_status_topic, get_instrument_topic,
-            get_instruments_pattern, get_mark_price_topic, get_option_chain_topic,
-            get_option_greeks_topic, get_quotes_topic, get_signal_pattern, get_trades_topic,
+            get_book_depth_pattern, get_book_depth_topic, get_book_snapshots_topic,
+            get_custom_subscription_topics, get_custom_topic, get_funding_rate_topic,
+            get_index_price_topic, get_instrument_close_topic, get_instrument_status_topic,
+            get_instrument_topic, get_instruments_pattern, get_mark_price_topic,
+            get_option_chain_topic, get_option_greeks_topic, get_quotes_topic, get_signal_pattern,
+            get_trades_topic,
         },
     },
     runner::SystemChannel,
@@ -110,15 +119,15 @@ use crate::{
 };
 
 /// Common configuration for [`DataActor`] based components.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.common", subclass, from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")
+    pyo3::pyclass(module = "nautilus_trader.common", subclass, from_py_object)
 )]
 pub struct DataActorConfig {
     /// The custom identifier for the Actor.
@@ -140,7 +149,7 @@ impl Default for DataActorConfig {
 }
 
 /// Configuration for creating actors from importable paths.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -158,8 +167,6 @@ pub struct ImportableActorConfig {
     /// The actor configuration as a dictionary.
     pub config: HashMap<String, serde_json::Value>,
 }
-
-type RequestCallback = Arc<dyn Fn(UUID4) + Send + Sync>;
 
 /// Explicit native-only access for data actor runtime state.
 ///
@@ -179,22 +186,48 @@ pub trait DataActorNative {
     /// Returns the mutable actor core.
     fn core_mut(&mut self) -> &mut DataActorCore;
 
+    /// Dispatches framework startup and the user-facing start callback.
+    ///
+    /// Overrides call [`DataActor::on_start`] once after successful framework startup.
+    /// The default implementation only calls [`DataActor::on_start`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if framework startup or the user callback fails.
+    fn dispatch_start(&mut self) -> anyhow::Result<()>
+    where
+        Self: DataActor,
+    {
+        DataActor::on_start(self)
+    }
+
     /// Returns the mutable clock borrow for the actor.
     ///
     /// # Panics
     ///
-    /// Panics if the actor has not been registered with a trader.
+    /// Panics if the actor is unregistered or the clock is already borrowed.
     fn clock_mut(&mut self) -> RefMut<'_, dyn Clock> {
-        let core = self.core_mut();
-        core.clock
+        self.try_clock_mut().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Returns a mutable clock borrow without panicking on an access conflict.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor is unregistered or the clock is already borrowed.
+    fn try_clock_mut(&mut self) -> Result<RefMut<'_, dyn Clock>, ComponentAccessError> {
+        self.core_mut()
+            .clock
             .as_ref()
-            .unwrap_or_else(|| {
-                panic!(
-                    "DataActor {} must be registered before calling `clock_mut()` - trader_id: {:?}",
-                    core.actor_id, core.trader_id
-                )
+            .ok_or(ComponentAccessError::NotRegistered {
+                resource: "clock",
+                operation: "clock_mut",
+            })?
+            .try_borrow_mut()
+            .map_err(|_| ComponentAccessError::WriteConflict {
+                resource: "clock",
+                operation: "clock_mut",
             })
-            .borrow_mut()
     }
 
     /// Returns a clone of the reference-counted clock.
@@ -214,13 +247,29 @@ pub trait DataActorNative {
     ///
     /// # Panics
     ///
-    /// Panics if the actor has not yet been registered.
+    /// Panics if the actor is unregistered or the cache is already mutably borrowed.
     fn cache_ref(&self) -> Ref<'_, Cache> {
+        self.try_cache_ref().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Returns a cache borrow without panicking on an access conflict.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor is unregistered or the cache is already mutably borrowed.
+    fn try_cache_ref(&self) -> Result<Ref<'_, Cache>, ComponentAccessError> {
         self.core()
             .cache
             .as_ref()
-            .expect("DataActor must be registered before accessing cache")
-            .borrow()
+            .ok_or(ComponentAccessError::NotRegistered {
+                resource: "cache",
+                operation: "cache_ref",
+            })?
+            .try_borrow()
+            .map_err(|_| ComponentAccessError::ReadConflict {
+                resource: "cache",
+                operation: "cache_ref",
+            })
     }
 
     /// Returns a clone of the reference-counted cache.
@@ -248,7 +297,7 @@ pub trait DataActor {
     ///
     /// # Panics
     ///
-    /// Panics when a callback-scoped binding is used outside an active callback.
+    /// Panics if a callback-scoped binding is used outside an active callback.
     fn actor_id(&self) -> ActorId
     where
         Self: DataActorBinding,
@@ -452,13 +501,13 @@ pub trait DataActor {
         Ok(())
     }
 
-    /// Actions to be performed when receiving an order book depth10 snapshot.
+    /// Actions to be performed when receiving an order book depth snapshot.
     ///
     /// # Errors
     ///
     /// Returns an error if handling the book depth fails.
     #[allow(unused_variables)]
-    fn on_book_depth(&mut self, depth: &OrderBookDepth10) -> anyhow::Result<()> {
+    fn on_book_depth(&mut self, depth: &OrderBookDepth) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -667,7 +716,7 @@ pub trait DataActor {
     ///
     /// Returns an error if handling the historical book depth fails.
     #[allow(unused_variables)]
-    fn on_historical_book_depth(&mut self, depths: &[OrderBookDepth10]) -> anyhow::Result<()> {
+    fn on_historical_book_depth(&mut self, depths: &[OrderBookDepth]) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -800,10 +849,12 @@ pub trait DataActor {
     // panics-doc-ok
     /// Adds the `synthetic` instrument to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if a synthetic with the same ID already exists, or if the
-    /// backing cache fails to persist it.
+    /// Returns an error if a synthetic with the same ID already exists or the backing reports
+    /// a DeFi currency integrity error.
     ///
     /// # Panics
     ///
@@ -818,10 +869,12 @@ pub trait DataActor {
     // panics-doc-ok
     /// Updates the `synthetic` instrument in the cache, replacing the existing entry.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if no synthetic with the same ID already exists, or if the
-    /// backing cache fails to persist the replacement.
+    /// Returns an error if no synthetic with the same ID already exists or the backing reports
+    /// a DeFi currency integrity error.
     ///
     /// # Panics
     ///
@@ -839,7 +892,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&event);
-
         if self.not_running() {
             log_not_running(&event);
             return;
@@ -856,7 +908,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&data);
-
         if self.not_running() {
             log_not_running(&data);
             return;
@@ -873,7 +924,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&signal);
-
         if self.not_running() {
             log_not_running(&signal);
             return;
@@ -890,7 +940,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&event);
-
         if self.not_running() {
             log_not_running(&event);
             return;
@@ -907,7 +956,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&event);
-
         if self.not_running() {
             log_not_running(&event);
             return;
@@ -924,7 +972,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&instrument);
-
         if self.not_running() {
             log_not_running(&instrument);
             return;
@@ -941,7 +988,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&deltas);
-
         if self.not_running() {
             log_not_running(&deltas);
             return;
@@ -952,13 +998,12 @@ pub trait DataActor {
         }
     }
 
-    /// Handles a received order book depth10 snapshot.
-    fn handle_book_depth(&mut self, depth: &OrderBookDepth10)
+    /// Handles a received order book depth snapshot.
+    fn handle_book_depth(&mut self, depth: &OrderBookDepth)
     where
         Self: Component,
     {
         log_received(&depth);
-
         if self.not_running() {
             log_not_running(&depth);
             return;
@@ -975,7 +1020,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&book);
-
         if self.not_running() {
             log_not_running(&book);
             return;
@@ -992,7 +1036,6 @@ pub trait DataActor {
         Self: DataActorNative + Component,
     {
         log_received(&quote);
-
         if let Err(e) = self.core().handle_indicators_for_quote(quote) {
             log_error(&e);
             return;
@@ -1014,7 +1057,6 @@ pub trait DataActor {
         Self: DataActorNative + Component,
     {
         log_received(&trade);
-
         if let Err(e) = self.core().handle_indicators_for_trade(trade) {
             log_error(&e);
             return;
@@ -1036,7 +1078,6 @@ pub trait DataActor {
         Self: DataActorNative + Component,
     {
         log_received(&bar);
-
         if let Err(e) = self.core().handle_indicators_for_bar(bar) {
             log_error(&e);
             return;
@@ -1058,7 +1099,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&mark_price);
-
         if self.not_running() {
             log_not_running(&mark_price);
             return;
@@ -1075,7 +1115,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&index_price);
-
         if self.not_running() {
             log_not_running(&index_price);
             return;
@@ -1092,7 +1131,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&funding_rate);
-
         if self.not_running() {
             log_not_running(&funding_rate);
             return;
@@ -1109,7 +1147,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&greeks);
-
         if self.not_running() {
             log_not_running(&greeks);
             return;
@@ -1126,7 +1163,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&slice);
-
         if self.not_running() {
             log_not_running(&slice);
             return;
@@ -1143,7 +1179,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&status);
-
         if self.not_running() {
             log_not_running(&status);
             return;
@@ -1160,7 +1195,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&close);
-
         if self.not_running() {
             log_not_running(&close);
             return;
@@ -1178,7 +1212,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&block);
-
         if self.not_running() {
             log_not_running(&block);
             return;
@@ -1196,7 +1229,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&pool);
-
         if self.not_running() {
             log_not_running(&pool);
             return;
@@ -1214,7 +1246,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&swap);
-
         if self.not_running() {
             log_not_running(&swap);
             return;
@@ -1232,7 +1263,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&update);
-
         if self.not_running() {
             log_not_running(&update);
             return;
@@ -1250,7 +1280,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&collect);
-
         if self.not_running() {
             log_not_running(&collect);
             return;
@@ -1268,7 +1297,6 @@ pub trait DataActor {
         Self: Component,
     {
         log_received(&flash);
-
         if self.not_running() {
             log_not_running(&flash);
             return;
@@ -1282,10 +1310,165 @@ pub trait DataActor {
     /// Handles received historical data.
     fn handle_historical_data(&mut self, data: &dyn Any) {
         log_received(&data);
-
         if let Err(e) = self.on_historical_data(data) {
             log_error(&e);
         }
+    }
+
+    /// Handles a historical payload before its generic completion hook.
+    fn handle_response(&mut self, envelope: &DataResponseEnvelope)
+    where
+        Self: DataActorNative,
+    {
+        let Some(scope) = self.core().begin_response(envelope.correlation_id()) else {
+            return;
+        };
+
+        if let Some(response) = envelope.response() {
+            match response {
+                DataResponse::Data(r) => self.handle_data_response(r),
+                DataResponse::Instrument(r) => self.handle_instrument_response(r),
+                DataResponse::Instruments(r) => self.handle_instruments_response(r),
+                DataResponse::Book(r) => self.handle_book_response(r),
+                DataResponse::BookDeltas(r) => self.handle_book_deltas_response(r),
+                DataResponse::BookDepth(r) => self.handle_book_depth_response(r),
+                DataResponse::Quotes(r) => self.handle_quotes_response(r),
+                DataResponse::Trades(r) => self.handle_trades_response(r),
+                DataResponse::FundingRates(r) => self.handle_funding_rates_response(r),
+                DataResponse::Bars(r) => self.handle_bars_response(r),
+                DataResponse::OptionChainReferencePrice(_) => {}
+            }
+        }
+
+        if self.core().complete_request(envelope, &scope)
+            && let Err(e) = self.on_data_response(envelope)
+        {
+            log_error(&e);
+        }
+
+        drop(scope);
+        self.drain_request_groups();
+    }
+
+    /// Delivers ready completion groups after the active response hook returns.
+    #[doc(hidden)]
+    fn drain_request_groups(&mut self)
+    where
+        Self: DataActorNative,
+    {
+        while let Some((envelope, _handler)) = self.core().next_group_response() {
+            let Some(scope) = self.core().begin_response(envelope.correlation_id()) else {
+                continue;
+            };
+
+            if self.core().complete_request(&envelope, &scope)
+                && let Err(e) = self.on_data_response(&envelope)
+            {
+                log_error(&e);
+            }
+        }
+    }
+
+    /// Receives each historical envelope after its typed payload hook.
+    ///
+    /// Terminal envelopes have already cleared pending request state. A failure can include
+    /// partial data; a payload-free terminal envelope does not invoke a typed payload hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor's response hook fails.
+    fn on_data_response(&mut self, _response: &DataResponseEnvelope) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Builds the response handler for this actor's binding.
+    #[doc(hidden)]
+    fn response_handler(&self) -> TypedHandler<DataResponseEnvelope>
+    where
+        Self: DataActorNative + Debug + Sized + 'static,
+    {
+        let actor_id = self.core().actor_id().inner();
+        TypedHandler::from(move |response: &DataResponseEnvelope| {
+            deliver_actor(actor_id, response, "response", Self::handle_response);
+        })
+    }
+
+    /// Queues `event` for delivery to the registered actor `actor_id` at a later callback drain.
+    ///
+    /// The provided implementation holds checked access to the actor while `handler` runs. A
+    /// component whose hooks run Python must override this to queue a
+    /// [`DetachedCallback`](super::registry::DetachedCallback), which runs each hook after that
+    /// access is released.
+    ///
+    /// Returns `false` when no actor is registered under `actor_id`.
+    #[doc(hidden)]
+    fn queue<E: Payload>(actor_id: Ustr, event: &E, handler: fn(&mut Self, &E)) -> bool
+    where
+        Self: DataActorNative + Debug + Sized + 'static,
+    {
+        let heap_bytes = event.heap_bytes();
+
+        // A rejected admission is not a missing destination
+        let Some(admission) = reserve_actor::<Self, Queued<Self, E>>(actor_id, heap_bytes) else {
+            return actor_exists(&actor_id);
+        };
+
+        let queued = Queued {
+            event: event.clone(),
+            handler,
+        };
+
+        admission.commit(queued, |actor, queued, current| {
+            actor.core_mut().stale_delivery = !current;
+            let delivery = StaleDelivery(actor);
+            (queued.handler)(&mut *delivery.0, &queued.event);
+        });
+
+        true
+    }
+
+    /// Returns the author hook of `operation` when it must run while no access to this actor is
+    /// held.
+    ///
+    /// The provided implementation returns `None`: the lifecycle hooks of a native actor borrow it
+    /// for the whole call. A component whose hooks run Python must override this. The override
+    /// runs the native part of the hook, then returns the Python call.
+    #[doc(hidden)]
+    fn detached_hook(&mut self, _operation: Lifecycle) -> Option<DetachedHook> {
+        None
+    }
+
+    /// Calls [`on_save`](Self::on_save) for a synchronous entry.
+    ///
+    /// The provided implementation holds shared access to the actor while the hook runs. A
+    /// component whose hooks run Python must override this to call the hook after releasing
+    /// that access.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor cannot be accessed or the hook fails.
+    #[doc(hidden)]
+    fn save_state(entry: &ActorEntry<Self>) -> anyhow::Result<IndexMap<String, Vec<u8>>>
+    where
+        Self: Actor + Sized,
+    {
+        entry.read(Self::on_save)?
+    }
+
+    /// Calls [`on_load`](Self::on_load) for a synchronous entry.
+    ///
+    /// The provided implementation holds access to the actor while the hook runs. A component
+    /// whose hooks run Python must override this to call the hook after releasing that access.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor cannot be accessed or the hook fails.
+    #[doc(hidden)]
+    fn load_state(entry: &ActorEntry<Self>, state: IndexMap<String, Vec<u8>>) -> anyhow::Result<()>
+    where
+        Self: Actor + Sized,
+    {
+        entry.step(|actor| actor.on_load(state))?
     }
 
     /// Handles a data response.
@@ -1305,7 +1488,6 @@ pub trait DataActor {
     /// Handles an instrument response.
     fn handle_instrument_response(&mut self, resp: &InstrumentResponse) {
         log_received(&resp);
-
         if let Err(e) = self.on_instrument(&resp.data) {
             log_error(&e);
         }
@@ -1326,7 +1508,6 @@ pub trait DataActor {
     /// Handles a book response.
     fn handle_book_response(&mut self, resp: &BookResponse) {
         log_received(&resp);
-
         if let Err(e) = self.on_book(&resp.data) {
             log_error(&e);
         }
@@ -1432,11 +1613,7 @@ pub trait DataActor {
     {
         let actor_id = self.core().actor_id().inner();
         let handler = ShareableMessageHandler::from_typed(move |data: &CustomData| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_data(data);
-            } else {
-                log::error!("Actor {actor_id} not found for data handling");
-            }
+            deliver_actor(actor_id, data, "data", Self::handle_data);
         });
 
         DataActorCore::subscribe_data(self.core_mut(), handler, data_type, client_id, params);
@@ -1462,15 +1639,12 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
+
         // Signals are published as `CustomData` wrapping a `Signal`; downcast
         // the inner value so subscribers receive the typed `Signal` in `on_signal`.
         let handler = ShareableMessageHandler::from_typed(move |data: &CustomData| {
             if let Some(signal) = data.data.as_any().downcast_ref::<Signal>() {
-                if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                    actor.handle_signal(signal);
-                } else {
-                    log::error!("Actor {actor_id} not found for signal handling");
-                }
+                deliver_actor(actor_id, signal, "signal", Self::handle_signal);
             }
         });
 
@@ -1490,12 +1664,14 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
+
         let handler = ShareableMessageHandler::from_typed(move |event: &QueueStateChanged| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_queue_state(event);
-            } else {
-                log::error!("Actor {actor_id} not found for queue state change handling");
-            }
+            deliver_actor(
+                actor_id,
+                event,
+                "queue state change",
+                Self::handle_queue_state,
+            );
         });
 
         DataActorCore::subscribe_queue_state(self.core_mut(), handler, channel, priority);
@@ -1519,12 +1695,14 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
+
         let handler = ShareableMessageHandler::from_typed(move |event: &SocketStateChanged| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_socket_state(event);
-            } else {
-                log::error!("Actor {actor_id} not found for socket state change handling");
-            }
+            deliver_actor(
+                actor_id,
+                event,
+                "socket state change",
+                Self::handle_socket_state,
+            );
         });
 
         DataActorCore::subscribe_socket_state(
@@ -1536,10 +1714,19 @@ pub trait DataActor {
         );
     }
 
-    /// Subscribe to streaming [`QuoteTick`] data for the `instrument_id`.
+    /// Subscribe to streaming [`QuoteTick`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The identifier collection is empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list mixes client, synthetic, or spread quote routes.
     fn subscribe_quotes(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -1547,24 +1734,18 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let topic = get_quotes_topic(instrument_id);
-
         let handler = TypedHandler::from(move |quote: &QuoteTick| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_quote(quote);
-            } else {
-                log::error!("Actor {actor_id} not found for quote handling");
-            }
+            deliver_actor(actor_id, quote, "quote", Self::handle_quote);
         });
 
         DataActorCore::subscribe_quotes(
             self.core_mut(),
-            topic,
             handler,
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid quote subscription identifier list");
     }
 
     /// Subscribe to streaming [`InstrumentAny`] data for the `venue`.
@@ -1581,11 +1762,7 @@ pub trait DataActor {
         let pattern = get_instruments_pattern(venue);
 
         let handler = TypedHandler::from(move |instrument: &InstrumentAny| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_instrument(instrument);
-            } else {
-                log::error!("Actor {actor_id} not found for instruments handling");
-            }
+            deliver_actor(actor_id, instrument, "instruments", Self::handle_instrument);
         });
 
         DataActorCore::subscribe_instruments(
@@ -1598,10 +1775,19 @@ pub trait DataActor {
         );
     }
 
-    /// Subscribe to streaming [`InstrumentAny`] data for the `instrument_id`.
+    /// Subscribe to streaming [`InstrumentAny`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     fn subscribe_instrument(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -1609,34 +1795,37 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let topic = get_instrument_topic(instrument_id);
-
         let handler = TypedHandler::from(move |instrument: &InstrumentAny| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_instrument(instrument);
-            } else {
-                log::error!("Actor {actor_id} not found for instrument handling");
-            }
+            deliver_actor(actor_id, instrument, "instrument", Self::handle_instrument);
         });
 
         DataActorCore::subscribe_instrument(
             self.core_mut(),
-            topic,
             handler,
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Subscribe to streaming [`OrderBookDeltas`] data for the `instrument_id`.
+    /// Subscribe to streaming [`OrderBookDeltas`] data for one or more instruments.
     ///
     /// When `managed` is true, the data engine maintains an [`OrderBook`] in the cache for each
     /// instrument the subscription resolves to, applying each batch of deltas as it arrives.
     /// A parent subscription resolves to every matching underlying instrument.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     fn subscribe_book_deltas(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         book_type: BookType,
         depth: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
@@ -1647,43 +1836,45 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let is_parent = is_parent_subscription(params.as_ref());
-        let pattern = if is_parent {
-            get_book_deltas_pattern(instrument_id)
-        } else {
-            get_book_deltas_topic(instrument_id).into()
-        };
-
         let handler = TypedHandler::from(move |deltas: &OrderBookDeltas| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_book_deltas(deltas);
-            } else {
-                log::error!("Actor {actor_id} not found for book deltas handling");
-            }
+            deliver_actor(actor_id, deltas, "book deltas", Self::handle_book_deltas);
         });
 
         DataActorCore::subscribe_book_deltas(
             self.core_mut(),
-            pattern,
             handler,
-            instrument_id,
+            instrument_ids,
             book_type,
             depth,
             client_id,
             managed,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Subscribe to streaming [`OrderBookDepth10`] data for the `instrument_id`.
+    /// Subscribe to streaming [`OrderBookDepth`] data for one or more instruments.
+    ///
+    /// `depth` limits the number of levels per side; `None` uses the adapter default.
+    /// Venue channel limits still apply.
     ///
     /// When `managed` is true, the data engine maintains an [`OrderBook`] in the cache for each
     /// instrument the subscription resolves to, applying each update as it arrives.
     /// A parent subscription resolves to every matching underlying instrument.
-    fn subscribe_book_depth10(
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
+    fn subscribe_book_depth(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         book_type: BookType,
+        depth: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         managed: bool,
         params: Option<Params>,
@@ -1692,36 +1883,36 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let pattern = if is_parent_subscription(params.as_ref()) {
-            get_book_depth10_pattern(instrument_id)
-        } else {
-            get_book_depth10_topic(instrument_id).into()
-        };
-
-        let handler = TypedHandler::from(move |depth: &OrderBookDepth10| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_book_depth(depth);
-            } else {
-                log::error!("Actor {actor_id} not found for book depth handling");
-            }
+        let handler = TypedHandler::from(move |depth: &OrderBookDepth| {
+            deliver_actor(actor_id, depth, "book depth", Self::handle_book_depth);
         });
 
-        DataActorCore::subscribe_book_depth10(
+        DataActorCore::subscribe_book_depth(
             self.core_mut(),
-            pattern,
             handler,
-            instrument_id,
+            instrument_ids,
             book_type,
+            depth,
             client_id,
             managed,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Subscribe to [`OrderBook`] snapshots at a specified interval for the `instrument_id`.
+    /// Subscribe to [`OrderBook`] snapshots at a specified interval for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     fn subscribe_book_at_interval(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         book_type: BookType,
         depth: Option<NonZeroUsize>,
         interval_ms: NonZeroUsize,
@@ -1732,33 +1923,35 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let topic = get_book_snapshots_topic(instrument_id, interval_ms);
-
         let handler = TypedHandler::from(move |book: &OrderBook| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_book(book);
-            } else {
-                log::error!("Actor {actor_id} not found for book handling");
-            }
+            deliver_actor(actor_id, book, "book", Self::handle_book);
         });
 
         DataActorCore::subscribe_book_at_interval(
             self.core_mut(),
-            topic,
             handler,
-            instrument_id,
+            instrument_ids,
             book_type,
             depth,
             interval_ms,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Subscribe to streaming [`TradeTick`] data for the `instrument_id`.
+    /// Subscribe to streaming [`TradeTick`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The identifier collection is empty.
+    /// - The IDs span venues without an explicit client.
     fn subscribe_trades(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -1766,30 +1959,30 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let topic = get_trades_topic(instrument_id);
-
         let handler = TypedHandler::from(move |trade: &TradeTick| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_trade(trade);
-            } else {
-                log::error!("Actor {actor_id} not found for trade handling");
-            }
+            deliver_actor(actor_id, trade, "trade", Self::handle_trade);
         });
 
         DataActorCore::subscribe_trades(
             self.core_mut(),
-            topic,
             handler,
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid trade subscription identifier list");
     }
 
-    /// Subscribe to streaming [`Bar`] data for the `bar_type`.
+    /// Subscribe to streaming [`Bar`] data for one or more bar types.
+    ///
+    /// Duplicate types are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the list is empty or spans venues without an explicit client.
     fn subscribe_bars(
         &mut self,
-        bar_type: BarType,
+        bar_types: impl IntoBarTypes,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -1797,24 +1990,26 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        // Aggregators publish emitted bars under the standard type, so subscribe on that topic
-        let topic = get_bars_topic(bar_type.standard());
-
         let handler = TypedHandler::from(move |bar: &Bar| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_bar(bar);
-            } else {
-                log::error!("Actor {actor_id} not found for bar handling");
-            }
+            deliver_actor(actor_id, bar, "bar", Self::handle_bar);
         });
 
-        DataActorCore::subscribe_bars(self.core_mut(), topic, handler, bar_type, client_id, params);
+        DataActorCore::subscribe_bars(self.core_mut(), handler, bar_types, client_id, params)
+            .expect("invalid bar subscription type list");
     }
 
-    /// Subscribe to streaming [`MarkPriceUpdate`] data for the `instrument_id`.
+    /// Subscribe to streaming [`MarkPriceUpdate`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn subscribe_mark_prices(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -1822,30 +2017,32 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let topic = get_mark_price_topic(instrument_id);
-
         let handler = TypedHandler::from(move |mark_price: &MarkPriceUpdate| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_mark_price(mark_price);
-            } else {
-                log::error!("Actor {actor_id} not found for mark price handling");
-            }
+            deliver_actor(actor_id, mark_price, "mark price", Self::handle_mark_price);
         });
 
         DataActorCore::subscribe_mark_prices(
             self.core_mut(),
-            topic,
             handler,
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Subscribe to streaming [`IndexPriceUpdate`] data for the `instrument_id`.
+    /// Subscribe to streaming [`IndexPriceUpdate`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn subscribe_index_prices(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -1853,30 +2050,38 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let topic = get_index_price_topic(instrument_id);
 
         let handler = TypedHandler::from(move |index_price: &IndexPriceUpdate| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_index_price(index_price);
-            } else {
-                log::error!("Actor {actor_id} not found for index price handling");
-            }
+            deliver_actor(
+                actor_id,
+                index_price,
+                "index price",
+                Self::handle_index_price,
+            );
         });
 
         DataActorCore::subscribe_index_prices(
             self.core_mut(),
-            topic,
             handler,
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Subscribe to streaming [`FundingRateUpdate`] data for the `instrument_id`.
+    /// Subscribe to streaming [`FundingRateUpdate`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn subscribe_funding_rates(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -1884,30 +2089,39 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let topic = get_funding_rate_topic(instrument_id);
 
         let handler = TypedHandler::from(move |funding_rate: &FundingRateUpdate| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_funding_rate(funding_rate);
-            } else {
-                log::error!("Actor {actor_id} not found for funding rate handling");
-            }
+            deliver_actor(
+                actor_id,
+                funding_rate,
+                "funding rate",
+                Self::handle_funding_rate,
+            );
         });
 
         DataActorCore::subscribe_funding_rates(
             self.core_mut(),
-            topic,
             handler,
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Subscribe to streaming [`OptionGreeks`] data for the `instrument_id`.
+    /// Subscribe to streaming [`OptionGreeks`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     fn subscribe_option_greeks(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -1915,30 +2129,39 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let topic = get_option_greeks_topic(instrument_id);
 
         let handler = TypedHandler::from(move |option_greeks: &OptionGreeks| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_option_greeks(option_greeks);
-            } else {
-                log::error!("Actor {actor_id} not found for option greeks handling");
-            }
+            deliver_actor(
+                actor_id,
+                option_greeks,
+                "option greeks",
+                Self::handle_option_greeks,
+            );
         });
 
         DataActorCore::subscribe_option_greeks(
             self.core_mut(),
-            topic,
             handler,
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Subscribe to streaming [`InstrumentStatus`] data for the `instrument_id`.
+    /// Subscribe to streaming [`InstrumentStatus`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     fn subscribe_instrument_status(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -1946,30 +2169,39 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let topic = get_instrument_status_topic(instrument_id);
 
         let handler = ShareableMessageHandler::from_typed(move |status: &InstrumentStatus| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_instrument_status(status);
-            } else {
-                log::error!("Actor {actor_id} not found for instrument status handling");
-            }
+            deliver_actor(
+                actor_id,
+                status,
+                "instrument status",
+                Self::handle_instrument_status,
+            );
         });
 
         DataActorCore::subscribe_instrument_status(
             self.core_mut(),
-            topic,
             handler,
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Subscribe to streaming [`InstrumentClose`] data for the `instrument_id`.
+    /// Subscribe to streaming [`InstrumentClose`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     fn subscribe_instrument_close(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -1977,30 +2209,39 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
-        let topic = get_instrument_close_topic(instrument_id);
 
         let handler = ShareableMessageHandler::from_typed(move |close: &InstrumentClose| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_instrument_close(close);
-            } else {
-                log::error!("Actor {actor_id} not found for instrument close handling");
-            }
+            deliver_actor(
+                actor_id,
+                close,
+                "instrument close",
+                Self::handle_instrument_close,
+            );
         });
 
         DataActorCore::subscribe_instrument_close(
             self.core_mut(),
-            topic,
             handler,
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
     /// Subscribe to streaming [`OptionChainSlice`] snapshots for the option `series_id`.
     ///
-    /// The ATM price is always derived from the exchange-provided forward price
-    /// embedded in each option greeks/ticker update.
+    /// Repeated subscriptions to the same series retain the first configuration.
+    /// Unsubscribe before changing the range, interval, client, or parameters.
+    ///
+    /// A requested reference price can seed ATM for a dynamic range. Forward prices in the
+    /// selected Greeks convention update ATM. See [`SubscribeOptionChain::greeks_convention`]
+    /// for the default and accepted values.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot interval is zero or the Greeks convention parameter
+    /// is invalid.
     fn subscribe_option_chain(
         &mut self,
         series_id: OptionSeriesId,
@@ -2008,20 +2249,20 @@ pub trait DataActor {
         snapshot_interval_ms: Option<u64>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) where
+    ) -> anyhow::Result<()>
+    where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
         let actor_id = self.core().actor_id().inner();
         let topic = get_option_chain_topic(series_id);
 
-        let handler = TypedHandler::from(move |slice: &OptionChainSlice| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_option_chain(slice);
-            } else {
-                log::error!("Actor {actor_id} not found for option chain handling");
-            }
-        });
+        let handler = TypedHandler::from_with_id(
+            format!("OptionChainActor({actor_id},{series_id})"),
+            move |slice: &OptionChainSlice| {
+                deliver_actor(actor_id, slice, "option chain", Self::handle_option_chain);
+            },
+        );
 
         DataActorCore::subscribe_option_chain(
             self.core_mut(),
@@ -2032,7 +2273,7 @@ pub trait DataActor {
             snapshot_interval_ms,
             client_id,
             params,
-        );
+        )
     }
 
     #[cfg(feature = "defi")]
@@ -2050,11 +2291,7 @@ pub trait DataActor {
         let topic = defi::switchboard::get_defi_blocks_topic(chain);
 
         let handler = TypedHandler::from(move |block: &Block| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_block(block);
-            } else {
-                log::error!("Actor {actor_id} not found for block handling");
-            }
+            deliver_actor(actor_id, block, "block", Self::handle_block);
         });
 
         DataActorCore::subscribe_blocks(self.core_mut(), topic, handler, chain, client_id, params);
@@ -2075,11 +2312,7 @@ pub trait DataActor {
         let topic = defi::switchboard::get_defi_pool_topic(instrument_id);
 
         let handler = TypedHandler::from(move |pool: &Pool| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_pool(pool);
-            } else {
-                log::error!("Actor {actor_id} not found for pool handling");
-            }
+            deliver_actor(actor_id, pool, "pool", Self::handle_pool);
         });
 
         DataActorCore::subscribe_pool(
@@ -2107,11 +2340,7 @@ pub trait DataActor {
         let topic = defi::switchboard::get_defi_pool_swaps_topic(instrument_id);
 
         let handler = TypedHandler::from(move |swap: &PoolSwap| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_pool_swap(swap);
-            } else {
-                log::error!("Actor {actor_id} not found for pool swap handling");
-            }
+            deliver_actor(actor_id, swap, "pool swap", Self::handle_pool_swap);
         });
 
         DataActorCore::subscribe_pool_swaps(
@@ -2139,11 +2368,12 @@ pub trait DataActor {
         let topic = defi::switchboard::get_defi_liquidity_topic(instrument_id);
 
         let handler = TypedHandler::from(move |update: &PoolLiquidityUpdate| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_pool_liquidity_update(update);
-            } else {
-                log::error!("Actor {actor_id} not found for pool liquidity update handling");
-            }
+            deliver_actor(
+                actor_id,
+                update,
+                "pool liquidity update",
+                Self::handle_pool_liquidity_update,
+            );
         });
 
         DataActorCore::subscribe_pool_liquidity_updates(
@@ -2171,11 +2401,12 @@ pub trait DataActor {
         let topic = defi::switchboard::get_defi_collect_topic(instrument_id);
 
         let handler = TypedHandler::from(move |collect: &PoolFeeCollect| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_pool_fee_collect(collect);
-            } else {
-                log::error!("Actor {actor_id} not found for pool fee collect handling");
-            }
+            deliver_actor(
+                actor_id,
+                collect,
+                "pool fee collect",
+                Self::handle_pool_fee_collect,
+            );
         });
 
         DataActorCore::subscribe_pool_fee_collects(
@@ -2203,11 +2434,7 @@ pub trait DataActor {
         let topic = defi::switchboard::get_defi_flash_topic(instrument_id);
 
         let handler = TypedHandler::from(move |flash: &PoolFlash| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_pool_flash(flash);
-            } else {
-                log::error!("Actor {actor_id} not found for pool flash handling");
-            }
+            deliver_actor(actor_id, flash, "pool flash", Self::handle_pool_flash);
         });
 
         DataActorCore::subscribe_pool_flash_events(
@@ -2277,49 +2504,84 @@ pub trait DataActor {
         DataActorCore::unsubscribe_instruments(self.core_mut(), venue, client_id, params);
     }
 
-    /// Unsubscribe from streaming [`InstrumentAny`] data for the `instrument_id`.
+    /// Unsubscribe from streaming [`InstrumentAny`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_instrument(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        DataActorCore::unsubscribe_instrument(self.core_mut(), instrument_id, client_id, params);
+        DataActorCore::unsubscribe_instrument(self.core_mut(), instrument_ids, client_id, params)
+            .expect("invalid instrument subscription identifier list");
     }
 
-    /// Unsubscribe from streaming [`OrderBookDeltas`] data for the `instrument_id`.
+    /// Unsubscribe from streaming [`OrderBookDeltas`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_book_deltas(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        DataActorCore::unsubscribe_book_deltas(self.core_mut(), instrument_id, client_id, params);
+        DataActorCore::unsubscribe_book_deltas(self.core_mut(), instrument_ids, client_id, params)
+            .expect("invalid instrument subscription identifier list");
     }
 
-    /// Unsubscribe from streaming [`OrderBookDepth10`] data for the `instrument_id`.
-    fn unsubscribe_book_depth10(
+    /// Unsubscribe from streaming [`OrderBookDepth`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    fn unsubscribe_book_depth(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        DataActorCore::unsubscribe_book_depth10(self.core_mut(), instrument_id, client_id, params);
+        DataActorCore::unsubscribe_book_depth(self.core_mut(), instrument_ids, client_id, params)
+            .expect("invalid instrument subscription identifier list");
     }
 
-    /// Unsubscribe from [`OrderBook`] snapshots at a specified interval for the `instrument_id`.
+    /// Unsubscribe from [`OrderBook`] snapshots at a specified interval for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_book_at_interval(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         interval_ms: NonZeroUsize,
         client_id: Option<ClientId>,
         params: Option<Params>,
@@ -2329,108 +2591,188 @@ pub trait DataActor {
     {
         DataActorCore::unsubscribe_book_at_interval(
             self.core_mut(),
-            instrument_id,
+            instrument_ids,
             interval_ms,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Unsubscribe from streaming [`QuoteTick`] data for the `instrument_id`.
+    /// Unsubscribe from streaming [`QuoteTick`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The identifier collection is empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_quotes(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        DataActorCore::unsubscribe_quotes(self.core_mut(), instrument_id, client_id, params);
+        DataActorCore::unsubscribe_quotes(self.core_mut(), instrument_ids, client_id, params)
+            .expect("invalid quote subscription identifier list");
     }
 
-    /// Unsubscribe from streaming [`TradeTick`] data for the `instrument_id`.
+    /// Unsubscribe from streaming [`TradeTick`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The identifier collection is empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_trades(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        DataActorCore::unsubscribe_trades(self.core_mut(), instrument_id, client_id, params);
+        DataActorCore::unsubscribe_trades(self.core_mut(), instrument_ids, client_id, params)
+            .expect("invalid trade subscription identifier list");
     }
 
-    /// Unsubscribe from streaming [`Bar`] data for the `bar_type`.
+    /// Unsubscribe from streaming [`Bar`] data for one or more bar types.
+    ///
+    /// Duplicate types are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the list is empty or spans venues without an explicit client.
     fn unsubscribe_bars(
         &mut self,
-        bar_type: BarType,
+        bar_types: impl IntoBarTypes,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        DataActorCore::unsubscribe_bars(self.core_mut(), bar_type, client_id, params);
+        DataActorCore::unsubscribe_bars(self.core_mut(), bar_types, client_id, params)
+            .expect("invalid bar subscription type list");
     }
 
-    /// Unsubscribe from streaming [`MarkPriceUpdate`] data for the `instrument_id`.
+    /// Unsubscribe from streaming [`MarkPriceUpdate`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_mark_prices(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        DataActorCore::unsubscribe_mark_prices(self.core_mut(), instrument_id, client_id, params);
+        DataActorCore::unsubscribe_mark_prices(self.core_mut(), instrument_ids, client_id, params)
+            .expect("invalid instrument subscription identifier list");
     }
 
-    /// Unsubscribe from streaming [`IndexPriceUpdate`] data for the `instrument_id`.
+    /// Unsubscribe from streaming [`IndexPriceUpdate`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_index_prices(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        DataActorCore::unsubscribe_index_prices(self.core_mut(), instrument_id, client_id, params);
+        DataActorCore::unsubscribe_index_prices(self.core_mut(), instrument_ids, client_id, params)
+            .expect("invalid instrument subscription identifier list");
     }
 
-    /// Unsubscribe from streaming [`FundingRateUpdate`] data for the `instrument_id`.
+    /// Unsubscribe from streaming [`FundingRateUpdate`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_funding_rates(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        DataActorCore::unsubscribe_funding_rates(self.core_mut(), instrument_id, client_id, params);
+        DataActorCore::unsubscribe_funding_rates(
+            self.core_mut(),
+            instrument_ids,
+            client_id,
+            params,
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Unsubscribe from streaming [`OptionGreeks`] data for the `instrument_id`.
+    /// Unsubscribe from streaming [`OptionGreeks`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_option_greeks(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        DataActorCore::unsubscribe_option_greeks(self.core_mut(), instrument_id, client_id, params);
+        DataActorCore::unsubscribe_option_greeks(
+            self.core_mut(),
+            instrument_ids,
+            client_id,
+            params,
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Unsubscribe from streaming [`InstrumentStatus`] data for the `instrument_id`.
+    /// Unsubscribe from streaming [`InstrumentStatus`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_instrument_status(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -2439,16 +2781,25 @@ pub trait DataActor {
     {
         DataActorCore::unsubscribe_instrument_status(
             self.core_mut(),
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
-    /// Unsubscribe from streaming [`InstrumentClose`] data for the `instrument_id`.
+    /// Unsubscribe from streaming [`InstrumentClose`] data for one or more instruments.
+    ///
+    /// Duplicate IDs are removed in first-occurrence order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     fn unsubscribe_instrument_close(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
@@ -2457,10 +2808,11 @@ pub trait DataActor {
     {
         DataActorCore::unsubscribe_instrument_close(
             self.core_mut(),
-            instrument_id,
+            instrument_ids,
             client_id,
             params,
-        );
+        )
+        .expect("invalid instrument subscription identifier list");
     }
 
     /// Unsubscribe from streaming [`OptionChainSlice`] snapshots for the option `series_id`.
@@ -2589,14 +2941,7 @@ pub trait DataActor {
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |resp: &CustomDataResponse| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_data_response(resp);
-            } else {
-                log::error!("Actor {actor_id} not found for data response handling");
-            }
-        });
+        let handler = self.response_handler();
 
         DataActorCore::request_data(
             self.core_mut(),
@@ -2610,14 +2955,14 @@ pub trait DataActor {
         )
     }
 
-    /// Request historical [`InstrumentResponse`] data for the given `instrument_id`.
+    /// Request historical [`InstrumentResponse`] data for the given `instrument_ids`.
     ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
     fn request_instrument(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         client_id: Option<ClientId>,
@@ -2627,18 +2972,11 @@ pub trait DataActor {
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |resp: &InstrumentResponse| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_instrument_response(resp);
-            } else {
-                log::error!("Actor {actor_id} not found for instrument response handling");
-            }
-        });
+        let handler = self.response_handler();
 
         DataActorCore::request_instrument(
             self.core_mut(),
-            instrument_id,
+            instrument_ids,
             start,
             end,
             client_id,
@@ -2664,14 +3002,7 @@ pub trait DataActor {
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |resp: &InstrumentsResponse| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_instruments_response(resp);
-            } else {
-                log::error!("Actor {actor_id} not found for instruments response handling");
-            }
-        });
+        let handler = self.response_handler();
 
         DataActorCore::request_instruments(
             self.core_mut(),
@@ -2684,14 +3015,14 @@ pub trait DataActor {
         )
     }
 
-    /// Request an [`OrderBook`] snapshot for the given `instrument_id`.
+    /// Request an [`OrderBook`] snapshot for the given `instrument_ids`.
     ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
     fn request_book_snapshot(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         depth: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         params: Option<Params>,
@@ -2700,18 +3031,11 @@ pub trait DataActor {
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |resp: &BookResponse| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_book_response(resp);
-            } else {
-                log::error!("Actor {actor_id} not found for book response handling");
-            }
-        });
+        let handler = self.response_handler();
 
         DataActorCore::request_book_snapshot(
             self.core_mut(),
-            instrument_id,
+            instrument_ids,
             depth,
             client_id,
             params,
@@ -2719,14 +3043,14 @@ pub trait DataActor {
         )
     }
 
-    /// Request historical [`OrderBookDelta`] data for the given `instrument_id`.
+    /// Request historical [`OrderBookDelta`] data for the given `instrument_ids`.
     ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
     fn request_book_deltas(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
@@ -2737,18 +3061,11 @@ pub trait DataActor {
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |resp: &BookDeltasResponse| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_book_deltas_response(resp);
-            } else {
-                log::error!("Actor {actor_id} not found for book deltas response handling");
-            }
-        });
+        let handler = self.response_handler();
 
         DataActorCore::request_book_deltas(
             self.core_mut(),
-            instrument_id,
+            instrument_ids,
             start,
             end,
             limit,
@@ -2758,7 +3075,7 @@ pub trait DataActor {
         )
     }
 
-    /// Request historical [`OrderBookDepth10`] data for the given `instrument_id`.
+    /// Request historical [`OrderBookDepth`] data for the given `instrument_ids`.
     ///
     /// # Errors
     ///
@@ -2766,7 +3083,7 @@ pub trait DataActor {
     #[expect(clippy::too_many_arguments)]
     fn request_book_depth(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
@@ -2778,18 +3095,11 @@ pub trait DataActor {
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |resp: &BookDepthResponse| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_book_depth_response(resp);
-            } else {
-                log::error!("Actor {actor_id} not found for book depth response handling");
-            }
-        });
+        let handler = self.response_handler();
 
         DataActorCore::request_book_depth(
             self.core_mut(),
-            instrument_id,
+            instrument_ids,
             start,
             end,
             limit,
@@ -2800,14 +3110,14 @@ pub trait DataActor {
         )
     }
 
-    /// Request historical [`QuoteTick`] data for the given `instrument_id`.
+    /// Request historical [`QuoteTick`] data for the given `instrument_ids`.
     ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
     fn request_quotes(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
@@ -2818,18 +3128,11 @@ pub trait DataActor {
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |resp: &QuotesResponse| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_quotes_response(resp);
-            } else {
-                log::error!("Actor {actor_id} not found for quotes response handling");
-            }
-        });
+        let handler = self.response_handler();
 
         DataActorCore::request_quotes(
             self.core_mut(),
-            instrument_id,
+            instrument_ids,
             start,
             end,
             limit,
@@ -2839,14 +3142,14 @@ pub trait DataActor {
         )
     }
 
-    /// Request historical [`TradeTick`] data for the given `instrument_id`.
+    /// Request historical [`TradeTick`] data for the given `instrument_ids`.
     ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
     fn request_trades(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
@@ -2857,18 +3160,11 @@ pub trait DataActor {
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |resp: &TradesResponse| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_trades_response(resp);
-            } else {
-                log::error!("Actor {actor_id} not found for trades response handling");
-            }
-        });
+        let handler = self.response_handler();
 
         DataActorCore::request_trades(
             self.core_mut(),
-            instrument_id,
+            instrument_ids,
             start,
             end,
             limit,
@@ -2878,14 +3174,14 @@ pub trait DataActor {
         )
     }
 
-    /// Request historical [`Bar`] data for the given `bar_type`.
+    /// Request historical [`Bar`] data for the given `bar_types`.
     ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
     fn request_bars(
         &mut self,
-        bar_type: BarType,
+        bar_types: impl IntoBarTypes,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
@@ -2896,18 +3192,11 @@ pub trait DataActor {
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |resp: &BarsResponse| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_bars_response(resp);
-            } else {
-                log::error!("Actor {actor_id} not found for bars response handling");
-            }
-        });
+        let handler = self.response_handler();
 
         DataActorCore::request_bars(
             self.core_mut(),
-            bar_type,
+            bar_types,
             start,
             end,
             limit,
@@ -2917,14 +3206,14 @@ pub trait DataActor {
         )
     }
 
-    /// Request historical [`FundingRateUpdate`] data for the given `instrument_id`.
+    /// Request historical [`FundingRateUpdate`] data for the given `instrument_ids`.
     ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
     fn request_funding_rates(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
@@ -2935,18 +3224,11 @@ pub trait DataActor {
         Self: DataActorNative,
         Self: 'static + Debug + Sized,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |resp: &FundingRatesResponse| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_funding_rates_response(resp);
-            } else {
-                log::error!("Actor {actor_id} not found for funding rates response handling");
-            }
-        });
+        let handler = self.response_handler();
 
         DataActorCore::request_funding_rates(
             self.core_mut(),
-            instrument_id,
+            instrument_ids,
             start,
             end,
             limit,
@@ -2954,6 +3236,43 @@ pub trait DataActor {
             params,
             handler,
         )
+    }
+
+    /// Registers a completion group for this actor's historical requests and returns its ID.
+    ///
+    /// Each child keeps its own payload delivery. The group emits one payload-free terminal
+    /// envelope through [`Self::on_data_response`] after every child completes. Failure reports
+    /// the first failed child in the supplied order, without cancelling the other children.
+    /// Completed IDs remain available for grouping until request cleanup on successful reset or
+    /// disposal, fault, or [`Component::release_subscriptions`].
+    /// Groups can contain other groups and can share children.
+    ///
+    /// A group of completed requests can notify before this method returns. Groups created in
+    /// a response hook notify after that hook returns, in readiness order. Groups made ready by
+    /// the same child notify in registration order. Hook errors are logged and do not block groups.
+    /// Supply a previously stored `request_id` to correlate completion that occurs before return.
+    /// Passing `None` generates a new group ID.
+    /// Invalid input returns an error without registering a group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The child list is empty or contains duplicate or unknown IDs.
+    /// - The group ID is already used by one of this actor's requests or groups.
+    fn request_group(
+        &mut self,
+        request_ids: Vec<UUID4>,
+        request_id: Option<UUID4>,
+    ) -> anyhow::Result<UUID4>
+    where
+        Self: DataActorNative,
+    {
+        self.core().check_registered();
+        let id = self
+            .core()
+            .register_request_group(request_ids, request_id, None)?;
+        self.drain_request_groups();
+        Ok(id)
     }
 
     /// Requests reconnect of one socket endpoint owned by `client_id`.
@@ -3003,16 +3322,36 @@ where
     }
 
     fn release_subscriptions(&mut self) {
-        self.core_mut().unsubscribe_all();
+        drop(self.retire_subscriptions());
+    }
+
+    fn retire_subscriptions(&mut self) -> Retired {
+        let core = self.core_mut();
+        let pending = core.clear_pending_requests();
+        core.unsubscribe_all();
+
+        // Finish clearing topics before pending request finalizers can subscribe again
+        #[cfg(feature = "python")]
+        let retired = (core.message_bus.clear(), pending);
+        #[cfg(not(feature = "python"))]
+        let retired = pending;
+
+        Some(Box::new(retired))
     }
 
     fn state(&self) -> ComponentState {
         self.core().state
     }
 
+    fn is_running(&self) -> bool {
+        self.core().is_running()
+    }
+
     fn transition_state(&mut self, trigger: ComponentTrigger) -> anyhow::Result<()> {
+        let address = std::ptr::from_ref(self).cast::<()>();
         let core = self.core_mut();
         core.state = core.state.transition(&trigger)?;
+        advance_lifecycle(address);
 
         #[cfg(feature = "python")]
         if core.state == ComponentState::Disposed {
@@ -3038,11 +3377,7 @@ where
         // Register default time event handler for this actor
         let actor_id = self.core().actor_id().inner();
         let callback = TimeEventCallback::from(move |event: TimeEvent| {
-            if let Some(mut actor) = try_get_actor_unchecked::<Self>(&actor_id) {
-                actor.handle_time_event(&event);
-            } else {
-                log::error!("Actor {actor_id} not found for time event handling");
-            }
+            deliver_actor(actor_id, &event, "time event", Self::handle_time_event);
         });
 
         clock.borrow_mut().register_default_handler(callback);
@@ -3050,8 +3385,21 @@ where
         self.initialize()
     }
 
+    fn detach(&mut self, operation: Lifecycle) -> Option<anyhow::Result<DetachedHook>> {
+        if let Err(e) = operation.begin(self) {
+            return Some(Err(e));
+        }
+
+        let hook = self.detached_hook(operation).unwrap_or_else(|| {
+            let result = operation.hook(self);
+            Box::new(move || result)
+        });
+
+        Some(Ok(hook))
+    }
+
     fn on_start(&mut self) -> anyhow::Result<()> {
-        DataActor::on_start(self)
+        DataActorNative::dispatch_start(self)
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
@@ -3081,10 +3429,7 @@ where
 
 /// Core functionality for all actors.
 #[derive(Clone)]
-#[allow(
-    dead_code,
-    reason = "TODO: Under development (pending_requests, signal_classes)"
-)]
+#[allow(dead_code, reason = "TODO: Under development (signal_classes)")]
 pub struct DataActorCore {
     /// The actor identifier.
     pub actor_id: ActorId,
@@ -3094,10 +3439,11 @@ pub struct DataActorCore {
     clock: Option<Rc<RefCell<dyn Clock>>>, // Wired up on registration
     cache: Option<Rc<RefCell<Cache>>>,     // Wired up on registration
     state: ComponentState,
+    stale_delivery: bool,
     topic_handlers: AHashMap<MStr<Pattern>, Subscription<ShareableMessageHandler>>,
     instrument_handlers: AHashMap<MStr<Pattern>, Subscription<TypedHandler<InstrumentAny>>>,
     deltas_handlers: AHashMap<MStr<Pattern>, Subscription<TypedHandler<OrderBookDeltas>>>,
-    depth10_handlers: AHashMap<MStr<Pattern>, Subscription<TypedHandler<OrderBookDepth10>>>,
+    depth_handlers: AHashMap<MStr<Pattern>, Subscription<TypedHandler<OrderBookDepth>>>,
     book_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<OrderBook>>>,
     quote_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<QuoteTick>>>,
     trade_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<TradeTick>>>,
@@ -3109,7 +3455,7 @@ pub struct DataActorCore {
     option_chain_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<OptionChainSlice>>>,
     indicators: Indicators,
     warning_events: AHashSet<String>, // TODO: TBD
-    pending_requests: AHashMap<UUID4, Option<RequestCallback>>,
+    requests: RefCell<RequestLifecycle>,
     signal_classes: AHashMap<String, String>,
     #[cfg(feature = "defi")]
     block_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<Block>>>,
@@ -3175,6 +3521,7 @@ impl DataActorCore {
                 command,
             },
         );
+
         msgbus::subscribe_any(pattern, handler, priority);
         true
     }
@@ -3212,6 +3559,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.quote_handlers.insert(
             topic,
             Subscription {
@@ -3219,6 +3567,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_quotes(topic.into(), handler, None);
         true
     }
@@ -3243,6 +3592,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.trade_handlers.insert(
             topic,
             Subscription {
@@ -3250,6 +3600,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_trades(topic.into(), handler, None);
         true
     }
@@ -3268,12 +3619,9 @@ impl DataActorCore {
         command: DataCommand,
     ) -> bool {
         if self.bar_handlers.contains_key(&topic) {
-            log::warn!(
-                "Actor {} attempted duplicate bar subscription to '{topic}'",
-                self.actor_id
-            );
             return false;
         }
+
         self.bar_handlers.insert(
             topic,
             Subscription {
@@ -3281,12 +3629,13 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_bars(topic.into(), handler, None);
         true
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn remove_bar_subscription(&mut self, topic: MStr<Topic>) -> Option<DataCommand> {
+    fn remove_bar_subscription(&mut self, bar_type: BarType) -> Option<DataCommand> {
+        let topic = get_bars_topic(bar_type.standard());
         let subscription = self.bar_handlers.remove(&topic)?;
         msgbus::unsubscribe_bars(topic.into(), &subscription.handler);
         subscription.command
@@ -3305,6 +3654,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.deltas_handlers.insert(
             pattern,
             Subscription {
@@ -3312,6 +3662,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_book_deltas(pattern, handler, None);
         true
     }
@@ -3326,36 +3677,38 @@ impl DataActorCore {
         subscription.command
     }
 
-    pub(crate) fn add_depth10_subscription(
+    pub(crate) fn add_depth_subscription(
         &mut self,
         pattern: MStr<Pattern>,
-        handler: TypedHandler<OrderBookDepth10>,
+        handler: TypedHandler<OrderBookDepth>,
         command: DataCommand,
     ) -> bool {
-        if self.depth10_handlers.contains_key(&pattern) {
+        if self.depth_handlers.contains_key(&pattern) {
             log::warn!(
-                "Actor {} attempted duplicate depth10 subscription to '{pattern}'",
+                "Actor {} attempted duplicate depth subscription to '{pattern}'",
                 self.actor_id
             );
             return false;
         }
-        self.depth10_handlers.insert(
+
+        self.depth_handlers.insert(
             pattern,
             Subscription {
                 handler: handler.clone(),
                 command: Some(command),
             },
         );
-        msgbus::subscribe_book_depth10(pattern, handler, None);
+
+        msgbus::subscribe_book_depth(pattern, handler, None);
         true
     }
 
-    pub(crate) fn remove_depth10_subscription(
+    pub(crate) fn remove_depth_subscription(
         &mut self,
         pattern: MStr<Pattern>,
     ) -> Option<DataCommand> {
-        let subscription = self.depth10_handlers.remove(&pattern)?;
-        msgbus::unsubscribe_book_depth10(pattern, &subscription.handler);
+        let subscription = self.depth_handlers.remove(&pattern)?;
+        msgbus::unsubscribe_book_depth(pattern, &subscription.handler);
         subscription.command
     }
 
@@ -3372,6 +3725,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.instrument_handlers.insert(
             pattern,
             Subscription {
@@ -3379,6 +3733,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_instruments(pattern, handler, None);
         true
     }
@@ -3407,6 +3762,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.topic_handlers.insert(
             pattern,
             Subscription {
@@ -3414,6 +3770,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_any(pattern, handler, None);
         true
     }
@@ -3442,6 +3799,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.book_handlers.insert(
             topic,
             Subscription {
@@ -3449,6 +3807,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_book_snapshots(topic.into(), handler, None);
         true
     }
@@ -3476,6 +3835,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.mark_price_handlers.insert(
             topic,
             Subscription {
@@ -3483,6 +3843,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_mark_prices(topic.into(), handler, None);
         true
     }
@@ -3510,6 +3871,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.index_price_handlers.insert(
             topic,
             Subscription {
@@ -3517,6 +3879,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_index_prices(topic.into(), handler, None);
         true
     }
@@ -3544,6 +3907,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.funding_rate_handlers.insert(
             topic,
             Subscription {
@@ -3551,6 +3915,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_funding_rates(topic.into(), handler, None);
         true
     }
@@ -3578,6 +3943,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.option_greeks_handlers.insert(
             topic,
             Subscription {
@@ -3585,6 +3951,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_option_greeks(topic.into(), handler, None);
         true
     }
@@ -3599,25 +3966,33 @@ impl DataActorCore {
         subscription.command
     }
 
-    pub(crate) fn set_option_chain_subscription(
+    pub(crate) fn add_option_chain_subscription(
         &mut self,
         topic: MStr<Topic>,
         handler: TypedHandler<OptionChainSlice>,
-        command: DataCommand,
-    ) {
-        if let Some(subscription) = self.option_chain_handlers.get_mut(&topic) {
-            subscription.command = Some(command);
-            return;
+        command: SubscribeOptionChain,
+    ) -> bool {
+        if self.option_chain_handlers.contains_key(&topic) {
+            log::warn!(
+                "Actor {} attempted duplicate option chain subscription to '{topic}'",
+                self.actor_id,
+            );
+            return false;
         }
 
+        let owner_id = command.owner_id();
         self.option_chain_handlers.insert(
             topic,
             Subscription {
                 handler: handler.clone(),
-                command: Some(command),
+                command: Some(DataCommand::Subscribe(SubscribeCommand::OptionChain(
+                    command,
+                ))),
             },
         );
-        msgbus::subscribe_option_chain(topic.into(), handler, None);
+
+        msgbus::register_option_chain_owner(owner_id, handler);
+        true
     }
 
     pub(crate) fn remove_option_chain_subscription(
@@ -3625,7 +4000,13 @@ impl DataActorCore {
         topic: MStr<Topic>,
     ) -> Option<DataCommand> {
         let subscription = self.option_chain_handlers.remove(&topic)?;
-        msgbus::unsubscribe_option_chain(topic.into(), &subscription.handler);
+
+        if let Some(DataCommand::Subscribe(SubscribeCommand::OptionChain(command))) =
+            &subscription.command
+        {
+            msgbus::unregister_option_chain_owner(command.owner_id());
+        }
+
         subscription.command
     }
 
@@ -3643,6 +4024,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.block_handlers.insert(
             topic,
             Subscription {
@@ -3650,6 +4032,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_blocks(topic.into(), handler, None);
         true
     }
@@ -3676,6 +4059,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.pool_handlers.insert(
             topic,
             Subscription {
@@ -3683,6 +4067,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_pools(topic.into(), handler, None);
         true
     }
@@ -3709,6 +4094,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.pool_swap_handlers.insert(
             topic,
             Subscription {
@@ -3716,6 +4102,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_swaps(topic.into(), handler, None);
         true
     }
@@ -3745,6 +4132,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.pool_liquidity_handlers.insert(
             topic,
             Subscription {
@@ -3752,6 +4140,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_liquidity(topic.into(), handler, None);
         true
     }
@@ -3781,6 +4170,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.pool_collect_handlers.insert(
             topic,
             Subscription {
@@ -3788,6 +4178,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_collects(topic.into(), handler, None);
         true
     }
@@ -3817,6 +4208,7 @@ impl DataActorCore {
             );
             return false;
         }
+
         self.pool_flash_handlers.insert(
             topic,
             Subscription {
@@ -3824,6 +4216,7 @@ impl DataActorCore {
                 command: Some(command),
             },
         );
+
         msgbus::subscribe_defi_flash(topic.into(), handler, None);
         true
     }
@@ -3839,7 +4232,7 @@ impl DataActorCore {
         subscription.command
     }
 
-    /// Removes every message bus handler and releases each retained venue subscription.
+    /// Removes native message bus handlers and releases each retained venue subscription.
     ///
     /// Called on disposal so retirement leaves no handler which would resolve an actor that
     /// deregistration has already removed.
@@ -3862,9 +4255,9 @@ impl DataActorCore {
             msgbus::unsubscribe_book_deltas,
         );
         Self::drain_subscriptions(
-            std::mem::take(&mut self.depth10_handlers),
+            std::mem::take(&mut self.depth_handlers),
             &mut commands,
-            msgbus::unsubscribe_book_depth10,
+            msgbus::unsubscribe_book_depth,
         );
         Self::drain_subscriptions(
             std::mem::take(&mut self.book_handlers),
@@ -3906,22 +4299,36 @@ impl DataActorCore {
             &mut commands,
             |topic, handler| msgbus::unsubscribe_option_greeks(topic.into(), handler),
         );
-        Self::drain_subscriptions(
-            std::mem::take(&mut self.option_chain_handlers),
-            &mut commands,
-            |topic, handler| msgbus::unsubscribe_option_chain(topic.into(), handler),
-        );
+        let mut topics: Vec<_> = self.option_chain_handlers.keys().copied().collect();
+        topics.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
+        for topic in topics {
+            if let Some(command) = self.remove_option_chain_subscription(topic) {
+                commands.push(command);
+            }
+        }
 
         #[cfg(feature = "defi")]
         self.unsubscribe_all_defi(&mut commands);
+
+        let mut retained = Vec::new();
+        commands.retain(|command| {
+            if matches!(command, DataCommand::Subscribe(subscribe)
+                if subscribe.instrument_ids().is_some() || subscribe.bar_types().is_some())
+            {
+                retained.push(command.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        self.release_subscriptions(retained);
 
         for command in commands {
             if let Some(command) = command.into_unsubscribe(UUID4::new(), self.timestamp_ns()) {
                 self.send_data_cmd(command);
             }
         }
-        #[cfg(feature = "python")]
-        self.message_bus.clear();
     }
 
     #[cfg(feature = "defi")]
@@ -3967,7 +4374,6 @@ impl DataActorCore {
     {
         let mut subscriptions = subscriptions.into_iter().collect::<Vec<_>>();
         subscriptions.sort_unstable_by(|(left, _), (right, _)| left.as_ref().cmp(right.as_ref()));
-
         for (key, subscription) in subscriptions {
             unsubscribe(key, &subscription.handler);
             commands.extend(subscription.command);
@@ -3985,10 +4391,11 @@ impl DataActorCore {
             clock: None,     // None until registered
             cache: None,     // None until registered
             state: ComponentState::default(),
+            stale_delivery: false,
             topic_handlers: AHashMap::new(),
             instrument_handlers: AHashMap::new(),
             deltas_handlers: AHashMap::new(),
-            depth10_handlers: AHashMap::new(),
+            depth_handlers: AHashMap::new(),
             book_handlers: AHashMap::new(),
             quote_handlers: AHashMap::new(),
             trade_handlers: AHashMap::new(),
@@ -4000,7 +4407,7 @@ impl DataActorCore {
             option_chain_handlers: AHashMap::new(),
             indicators: Indicators::default(),
             warning_events: AHashSet::new(),
-            pending_requests: AHashMap::new(),
+            requests: RefCell::new(RequestLifecycle::default()),
             signal_classes: AHashMap::new(),
             #[cfg(feature = "defi")]
             block_handlers: AHashMap::new(),
@@ -4035,23 +4442,23 @@ impl DataActorCore {
     }
 
     /// Registers an indicator to receive quote ticks for an instrument.
-    pub fn register_indicator_for_quote_ticks(
+    pub fn register_indicator_for_quotes(
         &mut self,
         instrument_id: InstrumentId,
         indicator: SharedActorIndicator,
     ) {
         self.indicators
-            .register_indicator_for_quote_ticks(instrument_id, indicator);
+            .register_indicator_for_quotes(instrument_id, indicator);
     }
 
     /// Registers an indicator to receive trade ticks for an instrument.
-    pub fn register_indicator_for_trade_ticks(
+    pub fn register_indicator_for_trades(
         &mut self,
         instrument_id: InstrumentId,
         indicator: SharedActorIndicator,
     ) {
         self.indicators
-            .register_indicator_for_trade_ticks(instrument_id, indicator);
+            .register_indicator_for_trades(instrument_id, indicator);
     }
 
     /// Registers an indicator to receive bars for a bar type.
@@ -4062,6 +4469,32 @@ impl DataActorCore {
     ) {
         self.indicators
             .register_indicator_for_bars(bar_type, indicator);
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn indicators(&self) -> &Indicators {
+        &self.indicators
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn indicators_for_quotes(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> Vec<SharedActorIndicator> {
+        self.indicators.for_quotes(instrument_id)
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn indicators_for_trades(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> Vec<SharedActorIndicator> {
+        self.indicators.for_trades(instrument_id)
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn indicators_for_bars(&self, bar: &Bar) -> Vec<SharedActorIndicator> {
+        self.indicators.for_bars(bar)
     }
 
     pub(crate) fn handle_indicators_for_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
@@ -4099,6 +4532,14 @@ impl DataActorCore {
         self.state
     }
 
+    /// Returns whether the actor is running and may run author hooks.
+    ///
+    /// Returns `false` while the actor handles a queued delivery admitted before its last
+    /// lifecycle transition.
+    pub fn is_running(&self) -> bool {
+        self.state == ComponentState::Running && !self.stale_delivery
+    }
+
     /// Returns the trader ID this actor is registered to.
     pub fn trader_id(&self) -> Option<TraderId> {
         self.trader_id
@@ -4125,6 +4566,7 @@ impl DataActorCore {
                 self.actor_id, self.trader_id
             )
         });
+
         ClockApi::new(clock.as_ref())
     }
 
@@ -4147,6 +4589,7 @@ impl DataActorCore {
                 self.actor_id, self.trader_id
             )
         });
+
         CacheApi::new(cache.as_ref())
     }
 
@@ -4249,6 +4692,7 @@ impl DataActorCore {
         let Some(retained) = retained else {
             return;
         };
+
         let command = retained
             .into_unsubscribe(UUID4::new(), self.timestamp_ns())
             .unwrap_or(fallback);
@@ -4300,9 +4744,7 @@ impl DataActorCore {
     /// Panics if the actor is not registered with a trader.
     pub fn publish_data(&self, data_type: &DataType, data: &CustomData) {
         self.check_registered();
-
-        let topic = get_custom_topic(data_type);
-        msgbus::publish_any(topic, data);
+        publish_custom_data(data_type, data);
     }
 
     /// Publishes a [`Signal`] constructed from `name` and `value`, wrapped in [`CustomData`]
@@ -4317,6 +4759,22 @@ impl DataActorCore {
     ///
     /// Panics if the actor is not registered with a trader.
     pub fn publish_signal(&self, name: &str, value: String, ts_event: UnixNanos) {
+        let data = self.signal_data(name, value, ts_event);
+        publish_custom_data(&data.data_type, &data);
+    }
+
+    /// Returns the [`Signal`] that [`publish_signal`](Self::publish_signal) publishes, wrapped
+    /// in [`CustomData`].
+    ///
+    /// A caller that must not hold the actor while subscribers run builds the data here, ends
+    /// its access, and then calls [`publish_custom_data`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the actor is not registered with a trader.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn signal_data(&self, name: &str, value: String, ts_event: UnixNanos) -> CustomData {
         self.check_registered();
 
         let now = self.timestamp_ns();
@@ -4325,6 +4783,7 @@ impl DataActorCore {
         } else {
             ts_event
         };
+
         let signal = Signal::new(Ustr::from(name), value, ts_event, now);
 
         let data_type = DataType::new(
@@ -4335,17 +4794,18 @@ impl DataActorCore {
             None,
             None,
         );
-        let data = CustomData::new(Arc::new(signal), data_type);
-        let topic = get_custom_topic(&data.data_type);
-        msgbus::publish_any(topic, &data);
+
+        CustomData::new(Arc::new(signal), data_type)
     }
 
     /// Adds the `synthetic` instrument to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if a synthetic with the same ID already exists, or if the
-    /// backing cache fails to persist it. Panics if the actor is not registered
+    /// Returns an error if a synthetic with the same ID already exists or the backing reports
+    /// a DeFi currency integrity error. Panics if the actor is not registered
     /// with a trader. // panics-doc-ok
     pub fn add_synthetic(&self, synthetic: SyntheticInstrument) -> anyhow::Result<()> {
         self.check_registered();
@@ -4354,16 +4814,19 @@ impl DataActorCore {
         if cache.borrow().synthetic(&synthetic.id).is_some() {
             anyhow::bail!("`synthetic` {} already exists", synthetic.id);
         }
+
         cache.borrow_mut().add_synthetic(synthetic)
     }
 
     /// Updates the `synthetic` instrument in the cache, replacing the existing entry.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if no synthetic with the same ID already exists, or if the
-    /// backing cache fails to persist the replacement. Panics if the actor is not
-    /// registered with a trader. // panics-doc-ok
+    /// Returns an error if no synthetic with the same ID already exists or the backing reports
+    /// a DeFi currency integrity error. Panics if the actor is not registered
+    /// with a trader. // panics-doc-ok
     pub fn update_synthetic(&self, synthetic: SyntheticInstrument) -> anyhow::Result<()> {
         self.check_registered();
 
@@ -4371,6 +4834,7 @@ impl DataActorCore {
         if cache.borrow().synthetic(&synthetic.id).is_none() {
             anyhow::bail!("`synthetic` {} does not exist", synthetic.id);
         }
+
         cache.borrow_mut().add_synthetic(synthetic)
     }
 
@@ -4395,7 +4859,15 @@ impl DataActorCore {
             self.cache.is_some()
         );
 
-        let topic = get_custom_topic(&data_type);
+        let mut topics = get_custom_subscription_topics(&data_type);
+
+        let Some(topic) = topics.pop() else {
+            return;
+        };
+
+        for alias in topics {
+            self.add_subscription_any(alias, handler.clone(), None, None);
+        }
 
         // If no client ID specified, just subscribe to the topic
         if client_id.is_none() {
@@ -4441,6 +4913,7 @@ impl DataActorCore {
             );
             return;
         }
+
         self.topic_handlers.insert(
             pattern,
             Subscription {
@@ -4448,6 +4921,7 @@ impl DataActorCore {
                 command: None,
             },
         );
+
         msgbus::subscribe_any(pattern, handler, priority);
     }
 
@@ -4487,29 +4961,66 @@ impl DataActorCore {
     }
 
     /// Subscribes the actor to quotes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The list is empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list mixes client, synthetic, or spread quote routes.
     pub fn subscribe_quotes(
         &mut self,
-        topic: MStr<Topic>,
         handler: TypedHandler<QuoteTick>,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        quote_routing(
+            &instrument_ids,
+            client_id.as_ref(),
+            params.as_ref(),
+            &self.cache_ref(),
+        )?;
+        let first_venue = instrument_ids[0].venue;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == first_venue)
+            .then_some(first_venue);
 
-        let command = DataCommand::Subscribe(SubscribeCommand::Quotes(SubscribeQuotes {
-            instrument_id,
+        let command = SubscribeQuotes {
+            instrument_ids,
             client_id,
-            venue: Some(instrument_id.venue),
+            venue,
             command_id: UUID4::new(),
             ts_init: self.timestamp_ns(),
             correlation_id: None,
             params,
-        }));
+        };
 
-        if self.add_quote_subscription(topic, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::with_capacity(command.instrument_ids.len());
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(*instrument_id);
+
+            let topic = get_quotes_topic(*instrument_id);
+            if self.add_quote_subscription(
+                topic,
+                handler,
+                DataCommand::Subscribe(SubscribeCommand::Quotes(member)),
+            ) {
+                acquired.push(*instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::Quotes(dispatch)));
+        }
+
+        Ok(())
     }
 
     /// Subscribes the actor to instruments.
@@ -4538,345 +5049,756 @@ impl DataActorCore {
     }
 
     /// Subscribes the actor to instrument.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     pub fn subscribe_instrument(
         &mut self,
-        topic: MStr<Topic>,
         handler: TypedHandler<InstrumentAny>,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        self.validate_subscription(&instrument_ids, client_id.as_ref())?;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == instrument_ids[0].venue)
+            .then_some(instrument_ids[0].venue);
 
-        let command = DataCommand::Subscribe(SubscribeCommand::Instrument(SubscribeInstrument {
-            instrument_id,
+        let command = SubscribeInstrument {
+            instrument_ids,
             client_id,
-            venue: Some(instrument_id.venue),
+            venue,
             command_id: UUID4::new(),
             ts_init: self.timestamp_ns(),
             correlation_id: None,
             params,
-        }));
+        };
 
-        if self.add_instrument_subscription(topic.into(), handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (&instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(instrument_id);
+
+            let topic = get_instrument_topic(instrument_id);
+            if self.add_instrument_subscription(
+                topic.into(),
+                handler,
+                DataCommand::Subscribe(SubscribeCommand::Instrument(member)),
+            ) {
+                acquired.push(instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::Instrument(
+                dispatch,
+            )));
+        }
+
+        Ok(())
     }
 
     /// Subscribes the actor to book deltas.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     #[expect(clippy::too_many_arguments)]
     pub fn subscribe_book_deltas(
         &mut self,
-        pattern: MStr<Pattern>,
         handler: TypedHandler<OrderBookDeltas>,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         book_type: BookType,
         depth: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         managed: bool,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        self.validate_subscription(&instrument_ids, client_id.as_ref())?;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == instrument_ids[0].venue)
+            .then_some(instrument_ids[0].venue);
 
-        let command = DataCommand::Subscribe(SubscribeCommand::BookDeltas(SubscribeBookDeltas {
-            instrument_id,
+        let command = SubscribeBookDeltas {
+            instrument_ids,
             book_type,
             client_id,
-            venue: Some(instrument_id.venue),
+            venue,
             command_id: UUID4::new(),
             ts_init: self.timestamp_ns(),
             depth,
             managed,
             correlation_id: None,
             params,
-        }));
+        };
 
-        if self.add_deltas_subscription(pattern, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (&instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(instrument_id);
+            let topic = if is_parent_subscription(command.params.as_ref()) {
+                get_book_deltas_pattern(instrument_id)
+            } else {
+                get_book_deltas_topic(instrument_id).into()
+            };
+
+            if self.add_deltas_subscription(
+                topic,
+                handler,
+                DataCommand::Subscribe(SubscribeCommand::BookDeltas(member)),
+            ) {
+                acquired.push(instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::BookDeltas(
+                dispatch,
+            )));
+        }
+
+        Ok(())
     }
 
-    /// Subscribes the actor to book depth10.
+    /// Subscribes the actor to book depth.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     #[expect(clippy::too_many_arguments)]
-    pub fn subscribe_book_depth10(
+    pub fn subscribe_book_depth(
         &mut self,
-        pattern: MStr<Pattern>,
-        handler: TypedHandler<OrderBookDepth10>,
-        instrument_id: InstrumentId,
+        handler: TypedHandler<OrderBookDepth>,
+        instrument_ids: impl IntoInstrumentIds,
         book_type: BookType,
+        depth: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         managed: bool,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        self.validate_subscription(&instrument_ids, client_id.as_ref())?;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == instrument_ids[0].venue)
+            .then_some(instrument_ids[0].venue);
 
-        let command = DataCommand::Subscribe(SubscribeCommand::BookDepth10(SubscribeBookDepth10 {
-            instrument_id,
+        let command = SubscribeBookDepth {
+            instrument_ids,
             book_type,
             client_id,
-            venue: Some(instrument_id.venue),
+            venue,
             command_id: UUID4::new(),
             ts_init: self.timestamp_ns(),
-            depth: NonZeroUsize::new(10),
+            depth,
             managed,
             correlation_id: None,
             params,
-        }));
+        };
 
-        if self.add_depth10_subscription(pattern, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (&instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(instrument_id);
+            let topic = if is_parent_subscription(command.params.as_ref()) {
+                get_book_depth_pattern(instrument_id)
+            } else {
+                get_book_depth_topic(instrument_id).into()
+            };
+
+            if self.add_depth_subscription(
+                topic,
+                handler,
+                DataCommand::Subscribe(SubscribeCommand::BookDepth(member)),
+            ) {
+                acquired.push(instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::BookDepth(
+                dispatch,
+            )));
+        }
+
+        Ok(())
     }
 
     /// Subscribes the actor to book snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     #[expect(clippy::too_many_arguments)]
     pub fn subscribe_book_at_interval(
         &mut self,
-        topic: MStr<Topic>,
         handler: TypedHandler<OrderBook>,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         book_type: BookType,
         depth: Option<NonZeroUsize>,
         interval_ms: NonZeroUsize,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        self.validate_subscription(&instrument_ids, client_id.as_ref())?;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == instrument_ids[0].venue)
+            .then_some(instrument_ids[0].venue);
 
-        let command =
-            DataCommand::Subscribe(SubscribeCommand::BookSnapshots(SubscribeBookSnapshots {
-                instrument_id,
-                book_type,
-                client_id,
-                venue: Some(instrument_id.venue),
-                command_id: UUID4::new(),
-                ts_init: self.timestamp_ns(),
-                depth,
-                interval_ms,
-                correlation_id: None,
-                params,
-            }));
+        let command = SubscribeBookSnapshots {
+            instrument_ids,
+            book_type,
+            client_id,
+            venue,
+            command_id: UUID4::new(),
+            ts_init: self.timestamp_ns(),
+            depth,
+            interval_ms,
+            correlation_id: None,
+            params,
+        };
 
-        if self.add_book_snapshot_subscription(topic, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (&instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(instrument_id);
+
+            let topic = get_book_snapshots_topic(instrument_id, interval_ms);
+            if self.add_book_snapshot_subscription(
+                topic,
+                handler,
+                DataCommand::Subscribe(SubscribeCommand::BookSnapshots(member)),
+            ) {
+                acquired.push(instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::BookSnapshots(
+                dispatch,
+            )));
+        }
+
+        Ok(())
     }
 
     /// Subscribes the actor to trades.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The list is empty.
+    /// - The IDs span venues without an explicit client.
     pub fn subscribe_trades(
         &mut self,
-        topic: MStr<Topic>,
         handler: TypedHandler<TradeTick>,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
-
-        let command = DataCommand::Subscribe(SubscribeCommand::Trades(SubscribeTrades {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        }));
-
-        if self.add_trade_subscription(topic, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut groups: IndexMap<Option<Venue>, Vec<InstrumentId>> = IndexMap::new();
+        for id in instrument_ids {
+            groups
+                .entry(id.is_synthetic().then_some(id.venue))
+                .or_default()
+                .push(id);
         }
+
+        let contexts = std::iter::repeat_n((handler, params), groups.len());
+        for ((venue, ids), (handler, params)) in groups.into_iter().zip(contexts) {
+            let venue = venue.or_else(|| {
+                ids.iter()
+                    .all(|id| id.venue == ids[0].venue)
+                    .then_some(ids[0].venue)
+            });
+
+            let command = SubscribeTrades::new(
+                ids,
+                client_id,
+                venue,
+                UUID4::new(),
+                self.timestamp_ns(),
+                None,
+                params,
+            );
+
+            let mut acquired = Vec::new();
+
+            let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+            for (id, handler) in command.instrument_ids.iter().zip(handlers) {
+                let member = command.with_instrument_ids(*id);
+
+                let topic = get_trades_topic(*id);
+                if self.add_trade_subscription(
+                    topic,
+                    handler,
+                    DataCommand::Subscribe(SubscribeCommand::Trades(member)),
+                ) {
+                    acquired.push(*id);
+                }
+            }
+
+            if !acquired.is_empty() {
+                let dispatch = command.with_instrument_ids(acquired);
+                self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::Trades(dispatch)));
+            }
+        }
+
+        Ok(())
     }
 
-    /// Subscribes the actor to bars.
+    /// Subscribes the actor to bars for one or more full bar types.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the list is empty or spans venues without an explicit client.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "preserves the owned bar handler API"
+    )]
     pub fn subscribe_bars(
         &mut self,
-        topic: MStr<Topic>,
         handler: TypedHandler<Bar>,
-        bar_type: BarType,
+        bar_types: impl IntoBarTypes,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let bar_types = bar_types.into_bar_types()?;
+        ensure_routable_bar_types(&bar_types, client_id.is_some())?;
+        let first_venue = bar_types[0].instrument_id().venue;
+        let venue = bar_types
+            .iter()
+            .all(|bt| bt.instrument_id().venue == first_venue)
+            .then_some(first_venue);
 
-        let command = DataCommand::Subscribe(SubscribeCommand::Bars(SubscribeBars {
-            bar_type,
+        let command = SubscribeBars::new(
+            bar_types,
             client_id,
-            venue: Some(bar_type.instrument_id().venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
+            venue,
+            UUID4::new(),
+            self.timestamp_ns(),
+            None,
             params,
-        }));
+        );
 
-        if self.add_bar_subscription(topic, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+
+        for bar_type in &command.bar_types {
+            let member = command.with_bar_types(*bar_type);
+            let topic = get_bars_topic(bar_type.standard());
+            if self.add_bar_subscription(
+                topic,
+                handler.clone(),
+                DataCommand::Subscribe(SubscribeCommand::Bars(member)),
+            ) {
+                acquired.push(*bar_type);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_bar_types(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::Bars(dispatch)));
+        }
+
+        Ok(())
     }
 
     /// Subscribes the actor to mark prices.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn subscribe_mark_prices(
         &mut self,
-        topic: MStr<Topic>,
         handler: TypedHandler<MarkPriceUpdate>,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == instrument_ids[0].venue)
+            .then_some(instrument_ids[0].venue);
 
-        let command = DataCommand::Subscribe(SubscribeCommand::MarkPrices(SubscribeMarkPrices {
-            instrument_id,
+        let command = SubscribeMarkPrices {
+            instrument_ids,
             client_id,
-            venue: Some(instrument_id.venue),
+            venue,
             command_id: UUID4::new(),
             ts_init: self.timestamp_ns(),
             correlation_id: None,
             params,
-        }));
+        };
 
-        if self.add_mark_price_subscription(topic, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (&instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(instrument_id);
+
+            let topic = get_mark_price_topic(instrument_id);
+            if self.add_mark_price_subscription(
+                topic,
+                handler,
+                DataCommand::Subscribe(SubscribeCommand::MarkPrices(member)),
+            ) {
+                acquired.push(instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::MarkPrices(
+                dispatch,
+            )));
+        }
+
+        Ok(())
     }
 
     /// Subscribes the actor to index prices.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn subscribe_index_prices(
         &mut self,
-        topic: MStr<Topic>,
         handler: TypedHandler<IndexPriceUpdate>,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == instrument_ids[0].venue)
+            .then_some(instrument_ids[0].venue);
 
-        let command = DataCommand::Subscribe(SubscribeCommand::IndexPrices(SubscribeIndexPrices {
-            instrument_id,
+        let command = SubscribeIndexPrices {
+            instrument_ids,
             client_id,
-            venue: Some(instrument_id.venue),
+            venue,
             command_id: UUID4::new(),
             ts_init: self.timestamp_ns(),
             correlation_id: None,
             params,
-        }));
+        };
 
-        if self.add_index_price_subscription(topic, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (&instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(instrument_id);
+
+            let topic = get_index_price_topic(instrument_id);
+            if self.add_index_price_subscription(
+                topic,
+                handler,
+                DataCommand::Subscribe(SubscribeCommand::IndexPrices(member)),
+            ) {
+                acquired.push(instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::IndexPrices(
+                dispatch,
+            )));
+        }
+
+        Ok(())
     }
 
     /// Subscribes the actor to funding rates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn subscribe_funding_rates(
         &mut self,
-        topic: MStr<Topic>,
         handler: TypedHandler<FundingRateUpdate>,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == instrument_ids[0].venue)
+            .then_some(instrument_ids[0].venue);
 
-        let command =
-            DataCommand::Subscribe(SubscribeCommand::FundingRates(SubscribeFundingRates {
-                instrument_id,
-                client_id,
-                venue: Some(instrument_id.venue),
-                command_id: UUID4::new(),
-                ts_init: self.timestamp_ns(),
-                correlation_id: None,
-                params,
-            }));
+        let command = SubscribeFundingRates {
+            instrument_ids,
+            client_id,
+            venue,
+            command_id: UUID4::new(),
+            ts_init: self.timestamp_ns(),
+            correlation_id: None,
+            params,
+        };
 
-        if self.add_funding_rate_subscription(topic, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (&instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(instrument_id);
+
+            let topic = get_funding_rate_topic(instrument_id);
+            if self.add_funding_rate_subscription(
+                topic,
+                handler,
+                DataCommand::Subscribe(SubscribeCommand::FundingRates(member)),
+            ) {
+                acquired.push(instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::FundingRates(
+                dispatch,
+            )));
+        }
+
+        Ok(())
     }
 
     /// Subscribes the actor to option greeks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     pub fn subscribe_option_greeks(
         &mut self,
-        topic: MStr<Topic>,
         handler: TypedHandler<OptionGreeks>,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        self.validate_subscription(&instrument_ids, client_id.as_ref())?;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == instrument_ids[0].venue)
+            .then_some(instrument_ids[0].venue);
 
-        let command =
-            DataCommand::Subscribe(SubscribeCommand::OptionGreeks(SubscribeOptionGreeks {
-                instrument_id,
-                client_id,
-                venue: Some(instrument_id.venue),
-                command_id: UUID4::new(),
-                ts_init: self.timestamp_ns(),
-                correlation_id: None,
-                params,
-            }));
+        let command = SubscribeOptionGreeks {
+            instrument_ids,
+            client_id,
+            venue,
+            command_id: UUID4::new(),
+            ts_init: self.timestamp_ns(),
+            correlation_id: None,
+            params,
+        };
 
-        if self.add_option_greeks_subscription(topic, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (&instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(instrument_id);
+
+            let topic = get_option_greeks_topic(instrument_id);
+            if self.add_option_greeks_subscription(
+                topic,
+                handler,
+                DataCommand::Subscribe(SubscribeCommand::OptionGreeks(member)),
+            ) {
+                acquired.push(instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::OptionGreeks(
+                dispatch,
+            )));
+        }
+
+        Ok(())
     }
 
     /// Subscribes the actor to instrument status.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     pub fn subscribe_instrument_status(
         &mut self,
-        topic: MStr<Topic>,
         handler: ShareableMessageHandler,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        self.validate_subscription(&instrument_ids, client_id.as_ref())?;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == instrument_ids[0].venue)
+            .then_some(instrument_ids[0].venue);
 
-        let command = DataCommand::Subscribe(SubscribeCommand::InstrumentStatus(
-            SubscribeInstrumentStatus {
-                instrument_id,
-                client_id,
-                venue: Some(instrument_id.venue),
-                command_id: UUID4::new(),
-                ts_init: self.timestamp_ns(),
-                correlation_id: None,
-                params,
-            },
-        ));
+        let command = SubscribeInstrumentStatus {
+            instrument_ids,
+            client_id,
+            venue,
+            command_id: UUID4::new(),
+            ts_init: self.timestamp_ns(),
+            correlation_id: None,
+            params,
+        };
 
-        if self.add_subscription_any(topic, handler, None, Some(command.clone())) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (&instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(instrument_id);
+
+            let topic = get_instrument_status_topic(instrument_id);
+            if self.add_subscription_any(
+                topic,
+                handler,
+                None,
+                Some(DataCommand::Subscribe(SubscribeCommand::InstrumentStatus(
+                    member,
+                ))),
+            ) {
+                acquired.push(instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::InstrumentStatus(
+                dispatch,
+            )));
+        }
+
+        Ok(())
     }
 
     /// Subscribes the actor to instrument close.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    /// - The client is not external and the list contains multiple IDs with a synthetic member.
     pub fn subscribe_instrument_close(
         &mut self,
-        topic: MStr<Topic>,
         handler: ShareableMessageHandler,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        self.validate_subscription(&instrument_ids, client_id.as_ref())?;
+        let venue = instrument_ids
+            .iter()
+            .all(|id| id.venue == instrument_ids[0].venue)
+            .then_some(instrument_ids[0].venue);
 
-        let command = DataCommand::Subscribe(SubscribeCommand::InstrumentClose(
-            SubscribeInstrumentClose {
-                instrument_id,
-                client_id,
-                venue: Some(instrument_id.venue),
-                command_id: UUID4::new(),
-                ts_init: self.timestamp_ns(),
-                correlation_id: None,
-                params,
-            },
-        ));
+        let command = SubscribeInstrumentClose {
+            instrument_ids,
+            client_id,
+            venue,
+            command_id: UUID4::new(),
+            ts_init: self.timestamp_ns(),
+            correlation_id: None,
+            params,
+        };
 
-        if self.add_instrument_close_subscription(topic, handler, command.clone()) {
-            self.send_data_cmd(command);
+        let mut acquired = Vec::new();
+        let handlers = std::iter::repeat_n(handler, command.instrument_ids.len());
+        for (&instrument_id, handler) in command.instrument_ids.iter().zip(handlers) {
+            let member = command.with_instrument_ids(instrument_id);
+
+            let topic = get_instrument_close_topic(instrument_id);
+            if self.add_instrument_close_subscription(
+                topic,
+                handler,
+                DataCommand::Subscribe(SubscribeCommand::InstrumentClose(member)),
+            ) {
+                acquired.push(instrument_id);
+            }
         }
+
+        if !acquired.is_empty() {
+            let dispatch = command.with_instrument_ids(acquired);
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::InstrumentClose(
+                dispatch,
+            )));
+        }
+
+        Ok(())
+    }
+
+    fn validate_subscription(
+        &self,
+        instrument_ids: &[InstrumentId],
+        client_id: Option<&ClientId>,
+    ) -> anyhow::Result<()> {
+        ensure_routable_instrument_ids(instrument_ids, client_id.is_some())?;
+        ensure_subscription_routes(instrument_ids, client_id, &self.cache_ref())
     }
 
     /// Subscribes the actor to option chain snapshots.
+    ///
+    /// Repeated subscriptions to the same series retain the first configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot interval is zero or the Greeks convention parameter
+    /// is invalid.
     #[expect(
         clippy::too_many_arguments,
         reason = "subscription command mirrors the option chain request fields"
@@ -4890,20 +5812,10 @@ impl DataActorCore {
         snapshot_interval_ms: Option<u64>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
 
-        let correlation_id = self
-            .option_chain_handlers
-            .get(&topic)
-            .and_then(|subscription| match subscription.command.as_ref() {
-                Some(DataCommand::Subscribe(SubscribeCommand::OptionChain(command))) => {
-                    Some(command.correlation_id.unwrap_or(command.command_id))
-                }
-                _ => None,
-            });
-
-        let mut subscribe = SubscribeOptionChain::new(
+        let subscribe = SubscribeOptionChain::new(
             series_id,
             strike_range,
             snapshot_interval_ms,
@@ -4912,12 +5824,15 @@ impl DataActorCore {
             client_id,
             Some(series_id.venue),
             params,
-        );
-        subscribe.correlation_id = correlation_id;
-        let command = DataCommand::Subscribe(SubscribeCommand::OptionChain(subscribe));
+        )?;
 
-        self.set_option_chain_subscription(topic, handler, command.clone());
-        self.send_data_cmd(command);
+        if self.add_option_chain_subscription(topic, handler, subscribe.clone()) {
+            self.send_data_cmd(DataCommand::Subscribe(SubscribeCommand::OptionChain(
+                subscribe,
+            )));
+        }
+
+        Ok(())
     }
 
     /// Unsubscribes the actor from data.
@@ -4929,8 +5844,13 @@ impl DataActorCore {
     ) {
         self.check_registered();
 
-        let topic = get_custom_topic(&data_type);
-        let retained = self.remove_subscription_any(topic);
+        let mut retained = None;
+
+        for topic in get_custom_subscription_topics(&data_type) {
+            if let Some(command) = self.remove_subscription_any(topic) {
+                retained = Some(command);
+            }
+        }
 
         if client_id.is_none() && retained.is_none() {
             return;
@@ -5021,339 +5941,500 @@ impl DataActorCore {
     }
 
     /// Unsubscribes the actor from instrument.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn unsubscribe_instrument(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
 
-        let topic = get_instrument_topic(instrument_id);
-        let retained = self.remove_instrument_subscription(topic.into());
+        for instrument_id in instrument_ids {
+            let topic = get_instrument_topic(instrument_id);
+            if let Some(command) = self.remove_instrument_subscription(topic.into()) {
+                retained.push(command);
+            }
+        }
 
-        let command = UnsubscribeCommand::Instrument(UnsubscribeInstrument {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
     /// Unsubscribes the actor from book deltas.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "preserves the instrument unsubscribe API"
+    )]
     pub fn unsubscribe_book_deltas(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
 
-        let pattern = if is_parent_subscription(params.as_ref()) {
-            get_book_deltas_pattern(instrument_id)
-        } else {
-            get_book_deltas_topic(instrument_id).into()
-        };
-        let retained = self.remove_deltas_subscription(pattern);
+        for instrument_id in instrument_ids {
+            let topic = if is_parent_subscription(params.as_ref()) {
+                get_book_deltas_pattern(instrument_id)
+            } else {
+                get_book_deltas_topic(instrument_id).into()
+            };
 
-        let command = UnsubscribeCommand::BookDeltas(UnsubscribeBookDeltas {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
+            if let Some(command) = self.remove_deltas_subscription(topic) {
+                retained.push(command);
+            }
+        }
 
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
-    /// Unsubscribes the actor from book depth10 snapshots.
-    pub fn unsubscribe_book_depth10(
+    /// Unsubscribes the actor from book depth snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "preserves the instrument unsubscribe API"
+    )]
+    pub fn unsubscribe_book_depth(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
-    ) {
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
 
-        let pattern = if is_parent_subscription(params.as_ref()) {
-            get_book_depth10_pattern(instrument_id)
-        } else {
-            get_book_depth10_topic(instrument_id).into()
-        };
-        let retained = self.remove_depth10_subscription(pattern);
+        for instrument_id in instrument_ids {
+            let topic = if is_parent_subscription(params.as_ref()) {
+                get_book_depth_pattern(instrument_id)
+            } else {
+                get_book_depth_topic(instrument_id).into()
+            };
 
-        let command = UnsubscribeCommand::BookDepth10(UnsubscribeBookDepth10 {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
+            if let Some(command) = self.remove_depth_subscription(topic) {
+                retained.push(command);
+            }
+        }
 
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
     /// Unsubscribes the actor from book snapshots at interval.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn unsubscribe_book_at_interval(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         interval_ms: NonZeroUsize,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
 
-        let topic = get_book_snapshots_topic(instrument_id, interval_ms);
-        let retained = self.remove_book_snapshot_subscription(topic);
+        for instrument_id in instrument_ids {
+            let topic = get_book_snapshots_topic(instrument_id, interval_ms);
+            if let Some(command) = self.remove_book_snapshot_subscription(topic) {
+                retained.push(command);
+            }
+        }
 
-        let command = UnsubscribeCommand::BookSnapshots(UnsubscribeBookSnapshots {
-            instrument_id,
-            interval_ms,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
     /// Unsubscribes the actor from quotes.
+    ///
+    /// Groups releases by acquisition and assigns a unique ID to each emitted command.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The list is empty.
+    /// - The IDs span venues without an explicit client.
     pub fn unsubscribe_quotes(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
+        for instrument_id in instrument_ids {
+            retained.extend(self.remove_quote_subscription(get_quotes_topic(instrument_id)));
+        }
 
-        let topic = get_quotes_topic(instrument_id);
-        let retained = self.remove_quote_subscription(topic);
-
-        let command = UnsubscribeCommand::Quotes(UnsubscribeQuotes {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
-    /// Unsubscribes the actor from trades.
+    /// Unsubscribes the actor from trades using each instrument's retained route.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The list is empty.
+    /// - The IDs span venues without an explicit client.
     pub fn unsubscribe_trades(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
+        for instrument_id in instrument_ids {
+            retained.extend(self.remove_trade_subscription(get_trades_topic(instrument_id)));
+        }
 
-        let topic = get_trades_topic(instrument_id);
-        let retained = self.remove_trade_subscription(topic);
-
-        let command = UnsubscribeCommand::Trades(UnsubscribeTrades {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
-    /// Unsubscribes the actor from bars.
+    fn release_subscriptions(&self, retained: Vec<DataCommand>) {
+        let ts_init = self.timestamp_ns();
+        let mut releases = IndexMap::new();
+
+        for retained in retained {
+            let DataCommand::Subscribe(subscribe) = &retained else {
+                unreachable!("instrument subscriptions retain a subscribe command");
+            };
+
+            let acquisition_id = subscribe.command_id();
+
+            let Some(DataCommand::Unsubscribe(command)) =
+                retained.into_unsubscribe(acquisition_id, ts_init)
+            else {
+                unreachable!("instrument subscriptions retain a subscribe command");
+            };
+
+            releases
+                .entry(acquisition_id)
+                .or_insert_with(Vec::new)
+                .push(command);
+        }
+
+        for group in releases.into_values() {
+            for command in UnsubscribeCommand::group(group) {
+                let command_id = UUID4::new();
+
+                let command = match command {
+                    UnsubscribeCommand::Instrument(command) => {
+                        UnsubscribeCommand::Instrument(UnsubscribeInstrument {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::BookDeltas(command) => {
+                        UnsubscribeCommand::BookDeltas(UnsubscribeBookDeltas {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::BookDepth(command) => {
+                        UnsubscribeCommand::BookDepth(UnsubscribeBookDepth {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::BookSnapshots(command) => {
+                        UnsubscribeCommand::BookSnapshots(UnsubscribeBookSnapshots {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::Quotes(command) => {
+                        UnsubscribeCommand::Quotes(UnsubscribeQuotes {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::Trades(command) => {
+                        UnsubscribeCommand::Trades(UnsubscribeTrades {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::Bars(command) => {
+                        UnsubscribeCommand::Bars(UnsubscribeBars {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::MarkPrices(command) => {
+                        UnsubscribeCommand::MarkPrices(UnsubscribeMarkPrices {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::IndexPrices(command) => {
+                        UnsubscribeCommand::IndexPrices(UnsubscribeIndexPrices {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::FundingRates(command) => {
+                        UnsubscribeCommand::FundingRates(UnsubscribeFundingRates {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::InstrumentStatus(command) => {
+                        UnsubscribeCommand::InstrumentStatus(UnsubscribeInstrumentStatus {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::InstrumentClose(command) => {
+                        UnsubscribeCommand::InstrumentClose(UnsubscribeInstrumentClose {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    UnsubscribeCommand::OptionGreeks(command) => {
+                        UnsubscribeCommand::OptionGreeks(UnsubscribeOptionGreeks {
+                            command_id,
+                            ..command
+                        })
+                    }
+                    _ => unreachable!("instrument releases retain instrument commands"),
+                };
+
+                self.send_data_cmd(DataCommand::Unsubscribe(command));
+            }
+        }
+    }
+
+    /// Unsubscribes the actor from bars using each type's retained route.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the list is empty or spans venues without an explicit client.
     pub fn unsubscribe_bars(
         &mut self,
-        bar_type: BarType,
+        bar_types: impl IntoBarTypes,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
-
-        // Match the standard topic used at subscribe time (see `subscribe_bars`)
-        let topic = get_bars_topic(bar_type.standard());
-        let retained = self.remove_bar_subscription(topic);
-
-        let command = UnsubscribeCommand::Bars(UnsubscribeBars {
-            bar_type,
-            client_id,
-            venue: Some(bar_type.instrument_id().venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        let bar_types = bar_types.into_bar_types()?;
+        ensure_routable_bar_types(&bar_types, client_id.is_some())?;
+        let retained = bar_types
+            .into_iter()
+            .filter_map(|bar_type| self.remove_bar_subscription(bar_type))
+            .collect();
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
     /// Unsubscribes the actor from mark prices.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn unsubscribe_mark_prices(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
 
-        let topic = get_mark_price_topic(instrument_id);
-        let retained = self.remove_mark_price_subscription(topic);
+        for instrument_id in instrument_ids {
+            let topic = get_mark_price_topic(instrument_id);
+            if let Some(command) = self.remove_mark_price_subscription(topic) {
+                retained.push(command);
+            }
+        }
 
-        let command = UnsubscribeCommand::MarkPrices(UnsubscribeMarkPrices {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
     /// Unsubscribes the actor from index prices.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn unsubscribe_index_prices(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
 
-        let topic = get_index_price_topic(instrument_id);
-        let retained = self.remove_index_price_subscription(topic);
+        for instrument_id in instrument_ids {
+            let topic = get_index_price_topic(instrument_id);
+            if let Some(command) = self.remove_index_price_subscription(topic) {
+                retained.push(command);
+            }
+        }
 
-        let command = UnsubscribeCommand::IndexPrices(UnsubscribeIndexPrices {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
     /// Unsubscribes the actor from funding rates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn unsubscribe_funding_rates(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
 
-        let topic = get_funding_rate_topic(instrument_id);
-        let retained = self.remove_funding_rate_subscription(topic);
+        for instrument_id in instrument_ids {
+            let topic = get_funding_rate_topic(instrument_id);
+            if let Some(command) = self.remove_funding_rate_subscription(topic) {
+                retained.push(command);
+            }
+        }
 
-        let command = UnsubscribeCommand::FundingRates(UnsubscribeFundingRates {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
     /// Unsubscribes the actor from option greeks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn unsubscribe_option_greeks(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
 
-        let topic = get_option_greeks_topic(instrument_id);
-        let retained = self.remove_option_greeks_subscription(topic);
+        for instrument_id in instrument_ids {
+            let topic = get_option_greeks_topic(instrument_id);
+            if let Some(command) = self.remove_option_greeks_subscription(topic) {
+                retained.push(command);
+            }
+        }
 
-        let command = UnsubscribeCommand::OptionGreeks(UnsubscribeOptionGreeks {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
     /// Unsubscribes the actor from instrument status.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn unsubscribe_instrument_status(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
 
-        let topic = get_instrument_status_topic(instrument_id);
-        let retained = self.remove_subscription_any(topic);
+        for instrument_id in instrument_ids {
+            let topic = get_instrument_status_topic(instrument_id);
+            if let Some(command) = self.remove_subscription_any(topic) {
+                retained.push(command);
+            }
+        }
 
-        let command = UnsubscribeCommand::InstrumentStatus(UnsubscribeInstrumentStatus {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
     /// Unsubscribes the actor from instrument close.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The IDs are empty.
+    /// - The IDs span venues without an explicit client.
     pub fn unsubscribe_instrument_close(
         &mut self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
-        params: Option<Params>,
-    ) {
+        _params: Option<Params>,
+    ) -> anyhow::Result<()> {
         self.check_registered();
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        let mut retained = Vec::new();
 
-        let topic = get_instrument_close_topic(instrument_id);
-        let retained = self.remove_instrument_close_subscription(topic);
+        for instrument_id in instrument_ids {
+            let topic = get_instrument_close_topic(instrument_id);
+            if let Some(command) = self.remove_instrument_close_subscription(topic) {
+                retained.push(command);
+            }
+        }
 
-        let command = UnsubscribeCommand::InstrumentClose(UnsubscribeInstrumentClose {
-            instrument_id,
-            client_id,
-            venue: Some(instrument_id.venue),
-            command_id: UUID4::new(),
-            ts_init: self.timestamp_ns(),
-            correlation_id: None,
-            params,
-        });
-
-        self.send_unsubscribe_cmd(retained, DataCommand::Unsubscribe(command));
+        self.release_subscriptions(retained);
+        Ok(())
     }
 
     /// Unsubscribes the actor from option chain snapshots.
@@ -5392,7 +6473,7 @@ impl DataActorCore {
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
         params: Option<Params>,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<UUID4> {
         self.check_registered();
 
@@ -5400,6 +6481,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Data(RequestCustomData {
             client_id,
             data_type,
@@ -5411,9 +6493,7 @@ impl DataActorCore {
             params,
         });
 
-        get_message_bus()
-            .borrow_mut()
-            .register_response_handler(command.request_id(), handler)?;
+        self.register_request_handler(command.request_id(), handler)?;
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -5427,21 +6507,25 @@ impl DataActorCore {
     /// Returns an error if input parameters are invalid.
     pub fn request_instrument(
         &self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<UUID4> {
         self.check_registered();
+
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
 
         let now = self.clock_ref().utc_now();
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Instrument(RequestInstrument {
-            instrument_id,
+            instrument_ids,
             start,
             end,
             client_id,
@@ -5450,9 +6534,7 @@ impl DataActorCore {
             params,
         });
 
-        get_message_bus()
-            .borrow_mut()
-            .register_response_handler(command.request_id(), handler)?;
+        self.register_request_handler(command.request_id(), handler)?;
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -5471,7 +6553,7 @@ impl DataActorCore {
         end: Option<Timestamp>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<UUID4> {
         self.check_registered();
 
@@ -5479,6 +6561,7 @@ impl DataActorCore {
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Instruments(RequestInstruments {
             venue,
             start,
@@ -5489,9 +6572,7 @@ impl DataActorCore {
             params,
         });
 
-        get_message_bus()
-            .borrow_mut()
-            .register_response_handler(command.request_id(), handler)?;
+        self.register_request_handler(command.request_id(), handler)?;
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -5505,17 +6586,21 @@ impl DataActorCore {
     /// Returns an error if input parameters are invalid.
     pub fn request_book_snapshot(
         &self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         depth: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<UUID4> {
         self.check_registered();
 
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+
         let request_id = UUID4::new();
+
         let command = RequestCommand::BookSnapshot(RequestBookSnapshot {
-            instrument_id,
+            instrument_ids,
             depth,
             client_id,
             request_id,
@@ -5523,9 +6608,7 @@ impl DataActorCore {
             params,
         });
 
-        get_message_bus()
-            .borrow_mut()
-            .register_response_handler(command.request_id(), handler)?;
+        self.register_request_handler(command.request_id(), handler)?;
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -5540,22 +6623,26 @@ impl DataActorCore {
     #[expect(clippy::too_many_arguments)]
     pub fn request_book_deltas(
         &self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<UUID4> {
         self.check_registered();
+
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
 
         let now = self.clock_ref().utc_now();
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::BookDeltas(RequestBookDeltas {
-            instrument_id,
+            instrument_ids,
             start,
             end,
             limit,
@@ -5565,9 +6652,7 @@ impl DataActorCore {
             params,
         });
 
-        get_message_bus()
-            .borrow_mut()
-            .register_response_handler(command.request_id(), handler)?;
+        self.register_request_handler(command.request_id(), handler)?;
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -5582,23 +6667,27 @@ impl DataActorCore {
     #[expect(clippy::too_many_arguments)]
     pub fn request_book_depth(
         &self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
         depth: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<UUID4> {
         self.check_registered();
+
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
 
         let now = self.clock_ref().utc_now();
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::BookDepth(RequestBookDepth {
-            instrument_id,
+            instrument_ids,
             start,
             end,
             limit,
@@ -5609,9 +6698,7 @@ impl DataActorCore {
             params,
         });
 
-        get_message_bus()
-            .borrow_mut()
-            .register_response_handler(command.request_id(), handler)?;
+        self.register_request_handler(command.request_id(), handler)?;
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -5626,22 +6713,30 @@ impl DataActorCore {
     #[expect(clippy::too_many_arguments)]
     pub fn request_quotes(
         &self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<UUID4> {
         self.check_registered();
+
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        anyhow::ensure!(
+            instrument_ids.len() == 1 || limit.is_none(),
+            "A record limit is unsupported for multi-instrument quotes requests",
+        );
 
         let now = self.clock_ref().utc_now();
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Quotes(RequestQuotes {
-            instrument_id,
+            instrument_ids,
             start,
             end,
             limit,
@@ -5651,9 +6746,7 @@ impl DataActorCore {
             params,
         });
 
-        get_message_bus()
-            .borrow_mut()
-            .register_response_handler(command.request_id(), handler)?;
+        self.register_request_handler(command.request_id(), handler)?;
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -5668,22 +6761,30 @@ impl DataActorCore {
     #[expect(clippy::too_many_arguments)]
     pub fn request_trades(
         &self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<UUID4> {
         self.check_registered();
+
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
+        anyhow::ensure!(
+            instrument_ids.len() == 1 || limit.is_none(),
+            "A record limit is unsupported for multi-instrument trades requests",
+        );
 
         let now = self.clock_ref().utc_now();
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Trades(RequestTrades {
-            instrument_id,
+            instrument_ids,
             start,
             end,
             limit,
@@ -5693,9 +6794,7 @@ impl DataActorCore {
             params,
         });
 
-        get_message_bus()
-            .borrow_mut()
-            .register_response_handler(command.request_id(), handler)?;
+        self.register_request_handler(command.request_id(), handler)?;
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -5710,28 +6809,33 @@ impl DataActorCore {
     #[expect(clippy::too_many_arguments)]
     pub fn request_bars(
         &self,
-        bar_type: BarType,
+        bar_types: impl IntoBarTypes,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<UUID4> {
         self.check_registered();
 
-        anyhow::ensure!(
-            bar_type.is_standard(),
-            "Composite bar types are not supported for `request_bars`, was {bar_type}; \
-             request aggregation via the `bar_types` params instead",
-        );
+        let bar_types = bar_types.into_bar_types()?;
+        ensure_routable_bar_types(&bar_types, client_id.is_some())?;
+        for bar_type in &bar_types {
+            anyhow::ensure!(
+                bar_type.is_standard(),
+                "Composite bar types are not supported for `request_bars`, was {bar_type}; \
+                 request aggregation via the `bar_types` params instead",
+            );
+        }
 
         let now = self.clock_ref().utc_now();
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::Bars(RequestBars {
-            bar_type,
+            bar_types,
             start,
             end,
             limit,
@@ -5741,9 +6845,7 @@ impl DataActorCore {
             params,
         });
 
-        get_message_bus()
-            .borrow_mut()
-            .register_response_handler(command.request_id(), handler)?;
+        self.register_request_handler(command.request_id(), handler)?;
 
         self.send_data_cmd(DataCommand::Request(command));
 
@@ -5758,22 +6860,26 @@ impl DataActorCore {
     #[expect(clippy::too_many_arguments)]
     pub fn request_funding_rates(
         &self,
-        instrument_id: InstrumentId,
+        instrument_ids: impl IntoInstrumentIds,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<NonZeroUsize>,
         client_id: Option<ClientId>,
         params: Option<Params>,
-        handler: ShareableMessageHandler,
+        handler: TypedHandler<DataResponseEnvelope>,
     ) -> anyhow::Result<UUID4> {
         self.check_registered();
+
+        let instrument_ids = instrument_ids.into_instrument_ids()?;
+        ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
 
         let now = self.clock_ref().utc_now();
         check_timestamps(now, start, end)?;
 
         let request_id = UUID4::new();
+
         let command = RequestCommand::FundingRates(RequestFundingRates {
-            instrument_id,
+            instrument_ids,
             start,
             end,
             limit,
@@ -5783,13 +6889,81 @@ impl DataActorCore {
             params,
         });
 
-        get_message_bus()
-            .borrow_mut()
-            .register_response_handler(command.request_id(), handler)?;
+        self.register_request_handler(command.request_id(), handler)?;
 
         self.send_data_cmd(DataCommand::Request(command));
 
         Ok(request_id)
+    }
+
+    fn register_request_handler(
+        &self,
+        request_id: &UUID4,
+        handler: TypedHandler<DataResponseEnvelope>,
+    ) -> anyhow::Result<()> {
+        get_message_bus()
+            .borrow_mut()
+            .register_response_handler(request_id, handler)?;
+        self.requests.borrow_mut().register(*request_id);
+        Ok(())
+    }
+
+    /// Returns whether this actor is awaiting completion of a request.
+    #[must_use]
+    pub fn is_pending_request(&self, request_id: &UUID4) -> bool {
+        self.requests.borrow().is_pending(request_id)
+    }
+
+    /// Returns the IDs of this actor's pending historical requests and groups in unspecified order.
+    #[must_use]
+    pub fn pending_requests(&self) -> Vec<UUID4> {
+        self.requests.borrow().pending()
+    }
+
+    pub(crate) fn register_request_group(
+        &self,
+        request_ids: Vec<UUID4>,
+        request_id: Option<UUID4>,
+        handler: Option<TypedHandler<DataResponseEnvelope>>,
+    ) -> anyhow::Result<UUID4> {
+        self.requests
+            .borrow_mut()
+            .register_group(request_ids, request_id, handler)
+    }
+
+    pub(crate) fn begin_response(&self, request_id: &UUID4) -> Option<ResponseScope> {
+        self.requests.borrow().begin(request_id)
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn is_response_current(&self, scope: &ResponseScope) -> bool {
+        self.requests.borrow().is_current(scope)
+    }
+
+    pub(crate) fn complete_request(
+        &self,
+        response: &DataResponseEnvelope,
+        scope: &ResponseScope,
+    ) -> bool {
+        self.requests.borrow_mut().complete(response, scope)
+    }
+
+    pub(crate) fn next_group_response(
+        &self,
+    ) -> Option<(
+        DataResponseEnvelope,
+        Option<TypedHandler<DataResponseEnvelope>>,
+    )> {
+        self.requests.borrow_mut().next_group_response()
+    }
+
+    // Returns the handlers of the cleared requests, whose destruction can run author code
+    fn clear_pending_requests(&self) -> Vec<TypedHandler<DataResponseEnvelope>> {
+        let (ids, mut handlers) = self.requests.borrow_mut().clear();
+        let bus = get_message_bus();
+        let mut bus = bus.borrow_mut();
+        handlers.extend(ids.iter().filter_map(|id| bus.take_response_handler(id)));
+        handlers
     }
 
     /// Sends a fire-and-observe reconnect command.
@@ -5842,8 +7016,8 @@ impl DataActorCore {
     }
 
     #[cfg(test)]
-    pub fn depth10_handler_count(&self) -> usize {
-        self.depth10_handlers.len()
+    pub fn depth_handler_count(&self) -> usize {
+        self.depth_handlers.len()
     }
 
     #[cfg(test)]
@@ -5870,8 +7044,8 @@ impl DataActorCore {
     }
 
     #[cfg(test)]
-    pub fn has_depth10_handler(&self, pattern: &str) -> bool {
-        self.depth10_handlers
+    pub fn has_depth_handler(&self, pattern: &str) -> bool {
+        self.depth_handlers
             .contains_key(&MStr::<Pattern>::from(pattern))
     }
 }
@@ -5884,6 +7058,68 @@ impl DataActorNative for DataActorCore {
     fn core_mut(&mut self) -> &mut DataActorCore {
         self
     }
+}
+
+fn deliver_actor<T, E>(actor_id: Ustr, event: &E, route: &str, handler: fn(&mut T, &E))
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+    E: Payload,
+{
+    if !deliver(actor_id, event, handler) {
+        log::error!("Actor {actor_id} not found for {route} handling");
+    }
+}
+
+/// Publishes `data` on the custom data topic of `data_type`.
+#[doc(hidden)]
+pub fn publish_custom_data(data_type: &DataType, data: &CustomData) {
+    let topic = get_custom_topic(data_type);
+    msgbus::publish_any(topic, data);
+}
+
+/// Delivers `event` to the registered actor `actor_id` through `handler`.
+///
+/// Synchronous delivery, the default, runs `handler` before returning. When the hosting runtime
+/// selects queued delivery, this copies `event` and runs `handler` at a later callback drain. A
+/// Python component does not run `handler` under queued delivery: it queues the steps of its hooks
+/// through [`DataActor::queue`].
+///
+/// Returns `false` when no actor is registered under `actor_id`, so the caller can log the
+/// missing destination under its own log target. Synchronous delivery also returns `false` for
+/// an actor of another type. Queued delivery returns `true` for one and latches an invalid
+/// destination failure at the drain. `true` means only that the caller has no missing
+/// destination to report: queued delivery can still reject or drop the event.
+#[doc(hidden)]
+#[must_use]
+pub fn deliver<T, E>(actor_id: Ustr, event: &E, handler: fn(&mut T, &E)) -> bool
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+    E: Payload,
+{
+    if !queued() {
+        let Some(mut actor) = try_get_actor_unchecked::<T>(&actor_id) else {
+            return false;
+        };
+
+        handler(&mut actor, event);
+        return true;
+    }
+
+    T::queue(actor_id, event, handler)
+}
+
+// Clears the stale flag when the handler returns or unwinds
+struct StaleDelivery<'a, T: DataActorNative>(&'a mut T);
+
+impl<T: DataActorNative> Drop for StaleDelivery<'_, T> {
+    fn drop(&mut self) {
+        self.0.core_mut().stale_delivery = false;
+    }
+}
+
+struct Queued<T, E> {
+    event: E,
+    handler: fn(&mut T, &E),
 }
 
 fn check_timestamps(
@@ -5906,18 +7142,18 @@ fn check_timestamps(
     Ok(())
 }
 
-fn log_error(e: &anyhow::Error) {
+pub(crate) fn log_error(e: &anyhow::Error) {
     log::error!("{e}");
 }
 
-fn log_not_running<T>(msg: &T)
+pub(crate) fn log_not_running<T>(msg: &T)
 where
     T: Debug,
 {
     log::trace!("Received message when not running - skipping {msg:?}");
 }
 
-fn log_received<T>(msg: &T)
+pub(crate) fn log_received<T>(msg: &T)
 where
     T: Debug,
 {

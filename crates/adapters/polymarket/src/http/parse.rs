@@ -15,6 +15,10 @@
 
 //! Instrument parsing for Polymarket markets.
 
+use std::sync::Arc;
+
+use ahash::AHashMap;
+use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
@@ -26,25 +30,36 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, from_str};
 use ustr::Ustr;
 
-use super::models::{CryptoMarketConfig, FeeSchedule, GammaMarket};
+use super::models::{CryptoMarketConfig, FeeSchedule, GammaEvent, GammaMarket, GammaTag};
 use crate::common::{
-    consts::{POLYMARKET_PRICE_PRECISION, POLYMARKET_VENUE, PUSD},
+    consts::{
+        MARKET_VERSION_KEY, MARKET_VERSION_V2, POLYMARKET_PRICE_PRECISION, POLYMARKET_VENUE, PUSD,
+    },
     enums::PolymarketOutcome,
-    parse::parse_decimal_exact,
+    parse::{
+        parse_decimal_exact, validate_data_market_version, validate_outcome_ids, validate_outcomes,
+    },
 };
 
 const DEFAULT_TICK_SIZE: Decimal = dec!(0.001);
 
+// Maker rebate shares per the published fee schedule.
+// Reference: https://docs.polymarket.com/trading/fees
+const REBATE_CRYPTO: Decimal = dec!(0.20);
+const REBATE_SPORTS: Decimal = dec!(0.15);
+const REBATE_STANDARD: Decimal = dec!(0.25);
+
 /// Normalized instrument definition for a single Polymarket outcome token.
 ///
 /// Each Polymarket market produces two of these (Yes and No).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PolymarketInstrumentDef {
     /// Nautilus symbol: `{conditionId}-{tokenId}`.
     pub symbol: Ustr,
-    /// CLOB token ID (ERC1155 token, used for orders/subscriptions).
+    /// Selected outcome asset ID for the market protocol.
     pub token_id: Ustr,
     /// On-chain condition ID.
     pub condition_id: Ustr,
@@ -55,8 +70,8 @@ pub struct PolymarketInstrumentDef {
     /// Original Gamma market response.
     #[serde(default)]
     pub gamma_market: String,
-    /// Original enclosing event response from event-based discovery.
-    pub gamma_event: Option<String>,
+    /// Shared `Value::String` containing the original enclosing event JSON from discovery.
+    pub gamma_event: Option<Arc<Value>>,
     /// Question ID (resolution hash).
     pub question_id: Option<String>,
     /// Outcome label.
@@ -71,10 +86,6 @@ pub struct PolymarketInstrumentDef {
     pub tick_size: Decimal,
     /// Minimum order size.
     pub min_size: Option<Decimal>,
-    /// Maker fee (decimal, not bps).
-    pub maker_fee: Option<Decimal>,
-    /// Taker fee (decimal, not bps).
-    pub taker_fee: Option<Decimal>,
     /// Market start timestamp (ISO 8601).
     pub start_date: Option<String>,
     /// Event window start timestamp (ISO 8601).
@@ -99,6 +110,8 @@ pub struct PolymarketInstrumentDef {
     /// Game ID for sport markets, kept verbatim because Gamma emits both
     /// numeric and composite `<uuid>:<away>:<home>` forms.
     pub game_id: Option<String>,
+    /// Market protocol version: `v1` or `v2`.
+    pub market_version: String,
 }
 
 /// Parses a Gamma market response into instrument definitions.
@@ -106,6 +119,14 @@ pub struct PolymarketInstrumentDef {
 /// Each market produces two definitions: one for the Yes outcome
 /// and one for the No outcome.
 pub fn parse_gamma_market(market: &GammaMarket) -> anyhow::Result<Vec<PolymarketInstrumentDef>> {
+    parse_gamma_market_with_event_cache(market, &mut AHashMap::new())
+}
+
+pub(super) fn parse_gamma_market_with_event_cache(
+    market: &GammaMarket,
+    event_metadata: &mut AHashMap<*const GammaEvent, Arc<Value>>,
+) -> anyhow::Result<Vec<PolymarketInstrumentDef>> {
+    let version = validate_data_market_version(market.version.as_deref())?;
     let event_id = market_event_id(market);
 
     let game_id = market.game_id.clone().or_else(|| {
@@ -116,42 +137,28 @@ pub fn parse_gamma_market(market: &GammaMarket) -> anyhow::Result<Vec<Polymarket
             .find_map(|event| event.game_id.clone())
     });
 
-    let token_ids: Vec<String> = serde_json::from_str(&market.clob_token_ids).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to parse clob_token_ids '{}': {e}",
-            market.clob_token_ids
-        )
-    })?;
-
-    if token_ids.len() != 2 {
-        anyhow::bail!("Expected 2 token IDs, received {}", token_ids.len());
-    }
-
-    let outcomes: Vec<String> = serde_json::from_str(&market.outcomes)
-        .map_err(|e| anyhow::anyhow!("Failed to parse outcomes '{}': {e}", market.outcomes))?;
-
-    if outcomes.len() != 2 {
-        anyhow::bail!("Expected 2 outcomes, received {}", outcomes.len());
-    }
+    let (token_ids, outcomes) = parse_market_outcomes(market)?;
 
     let tick_size = market
         .order_price_min_tick_size
         .unwrap_or(DEFAULT_TICK_SIZE);
     let price_precision = POLYMARKET_PRICE_PRECISION;
 
-    // Polymarket charges fees using `feeSchedule.rate` on the Gamma market.
-    // Only takers pay; makers are always zero.
-    // Reference: https://docs.polymarket.com/trading/fees
-    let maker_fee: Option<Decimal> = market.fee_schedule.as_ref().map(|_| Decimal::ZERO);
-    let taker_fee: Option<Decimal> = market.fee_schedule.as_ref().map(|fs| fs.rate);
-
     let min_size = market.order_min_size;
 
-    let active = market.active.unwrap_or(false)
-        && !market.closed.unwrap_or(false)
-        && market.accepting_orders.unwrap_or(false);
+    let closed = is_market_closed(market);
+    let active =
+        market.active.unwrap_or(false) && !closed && market.accepting_orders.unwrap_or(false);
 
     let neg_risk = market.neg_risk;
+
+    let gamma_event = market.parent_event.as_ref().map(|event| {
+        Arc::clone(
+            event_metadata
+                .entry(Arc::as_ptr(event))
+                .or_insert_with(|| Arc::new(Value::String(event.raw.clone()))),
+        )
+    });
 
     let mut defs = Vec::with_capacity(2);
 
@@ -167,7 +174,7 @@ pub fn parse_gamma_market(market: &GammaMarket) -> anyhow::Result<Vec<Polymarket
             market_id: market.id.clone(),
             event_id,
             gamma_market: market.raw.clone(),
-            gamma_event: market.parent_event.as_ref().map(|event| event.raw.clone()),
+            gamma_event: gamma_event.clone(),
             question_id: market.question_id.clone(),
             outcome,
             question: market.question.clone(),
@@ -175,23 +182,47 @@ pub fn parse_gamma_market(market: &GammaMarket) -> anyhow::Result<Vec<Polymarket
             price_precision,
             tick_size,
             min_size,
-            maker_fee,
-            taker_fee,
             start_date: market.start_date.clone(),
             event_start_time: market.event_start_time.clone(),
             end_date: market.end_date.clone(),
             active,
-            closed: market.closed.unwrap_or(false),
+            closed,
             market_slug: market.market_slug.clone(),
             neg_risk,
             resolution_source: market.resolution_source.clone(),
             crypto_market_config: market.crypto_market_config.clone(),
             fee_schedule: market.fee_schedule.clone(),
             game_id: game_id.clone(),
+            market_version: version.to_string(),
         });
     }
 
     Ok(defs)
+}
+
+pub(crate) fn parse_market_outcomes(
+    market: &GammaMarket,
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let version = validate_data_market_version(market.version.as_deref())?;
+    let ids = if version == MARKET_VERSION_V2 {
+        market
+            .position_ids
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Missing V2 positionIds"))?
+    } else {
+        from_str::<Vec<String>>(&market.clob_token_ids)?
+    };
+
+    validate_outcome_ids(&ids)?;
+    let outcomes: Vec<String> = from_str(&market.outcomes)?;
+    validate_outcomes(&outcomes)?;
+    Ok((ids, outcomes))
+}
+
+pub(crate) fn is_market_closed(market: &GammaMarket) -> bool {
+    market.closed == Some(true)
+        || (market.version.as_deref() == Some(MARKET_VERSION_V2)
+            && market.resolution_status.as_deref() == Some("resolved"))
 }
 
 fn market_event_id(market: &GammaMarket) -> Option<Ustr> {
@@ -209,11 +240,203 @@ fn market_event_id(market: &GammaMarket) -> Option<Ustr> {
     Some(Ustr::from(first.id.as_str()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeeCategory {
+    Crypto,
+    Sports,
+    Standard,
+    FeeFree,
+}
+
+// Resolves the maker rebate share from market category metadata, returning
+// 0.20 for crypto, 0.15 for sports, 0.25 for other documented fee-enabled
+// categories, and zero for fee-free or unclassifiable markets.
+pub(crate) fn resolve_maker_rebate_rate(market: &GammaMarket) -> Decimal {
+    match classify_market(market) {
+        Some(FeeCategory::Crypto) => REBATE_CRYPTO,
+        Some(FeeCategory::Sports) => REBATE_SPORTS,
+        Some(FeeCategory::Standard) => REBATE_STANDARD,
+        Some(FeeCategory::FeeFree) | None => Decimal::ZERO,
+    }
+}
+
+// Create missing schedules only for a resolved fee-enabled category.
+// Keep unknown taker rates at zero; the legacy CLOB base fee cannot supply them.
+pub(crate) fn enrich_market_fee_schedule(market: &mut GammaMarket) {
+    let rebate = resolve_maker_rebate_rate(market);
+    if (market.fees_enabled == Some(true) || !rebate.is_zero())
+        && market
+            .fee_type
+            .as_deref()
+            .is_none_or(|fee_type| !fee_type.trim().eq_ignore_ascii_case("zero_fees"))
+        && market
+            .fee_schedule
+            .as_ref()
+            .is_none_or(|schedule| schedule.rate.is_zero())
+    {
+        log::warn!(
+            "Missing or zero Gamma taker fee rate for fee-enabled market {}, using zero",
+            market.id
+        );
+    }
+
+    match market.fee_schedule.as_mut() {
+        Some(schedule) => {
+            schedule.rebate_rate = rebate;
+        }
+        None => {
+            if rebate.is_zero() {
+                return;
+            }
+
+            market.fee_schedule = Some(FeeSchedule {
+                exponent: Decimal::ONE,
+                rate: Decimal::ZERO,
+                taker_only: true,
+                rebate_rate: rebate,
+            });
+        }
+    }
+}
+
+fn classify_market(market: &GammaMarket) -> Option<FeeCategory> {
+    if market.fees_enabled == Some(false) {
+        return Some(FeeCategory::FeeFree);
+    }
+
+    if let Some(fee_type) = market.fee_type.as_deref()
+        && let Some(category) = classify_fee_type(fee_type)
+    {
+        return Some(category);
+    }
+
+    if market.crypto_market_config.is_some() {
+        return Some(FeeCategory::Crypto);
+    }
+
+    if market.sports_market_type.is_some() || market.game_id.is_some() {
+        return Some(FeeCategory::Sports);
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(category) = market.category.as_deref()
+        && let Some(matched) = classify_label(category)
+    {
+        candidates.push(matched);
+    }
+
+    candidates.extend(classify_tags(market.tags.as_deref()));
+    if let Some(parent) = market.parent_event.as_ref() {
+        if let Some(category) = parent.category.as_deref()
+            && let Some(matched) = classify_label(category)
+        {
+            candidates.push(matched);
+        }
+
+        candidates.extend(classify_tags(parent.tags.as_deref()));
+        if parent.game_id.is_some() {
+            candidates.push(FeeCategory::Sports);
+        }
+    }
+
+    if let Some(events) = market.events.as_ref() {
+        for event in events {
+            if let Some(category) = event.category.as_deref()
+                && let Some(matched) = classify_label(category)
+            {
+                candidates.push(matched);
+            }
+
+            candidates.extend(classify_tags(event.tags.as_deref()));
+            if event.game_id.is_some() {
+                candidates.push(FeeCategory::Sports);
+            }
+        }
+    }
+
+    let first = candidates.first()?;
+    if candidates.iter().all(|category| category == first) {
+        return Some(*first);
+    }
+
+    None
+}
+
+fn classify_fee_type(fee_type: &str) -> Option<FeeCategory> {
+    let normalized = fee_type.trim().to_lowercase();
+    if normalized.contains("crypto") {
+        return Some(FeeCategory::Crypto);
+    }
+
+    if normalized.contains("sport") {
+        return Some(FeeCategory::Sports);
+    }
+
+    if normalized.contains("geopolit") {
+        return Some(FeeCategory::FeeFree);
+    }
+
+    for token in [
+        "finance", "politic", "economic", "culture", "weather", "mention", "tech", "general",
+        "other", "prices",
+    ] {
+        if normalized.contains(token) {
+            return Some(FeeCategory::Standard);
+        }
+    }
+
+    None
+}
+
+fn classify_tags(tags: Option<&[GammaTag]>) -> Vec<FeeCategory> {
+    let mut categories = Vec::new();
+
+    for tag in tags.unwrap_or(&[]) {
+        for value in [tag.label.as_deref(), tag.slug.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(category) = classify_label(value) {
+                categories.push(category);
+            }
+        }
+    }
+
+    categories
+}
+
+fn classify_label(value: &str) -> Option<FeeCategory> {
+    let normalized = value.trim().to_lowercase();
+    if normalized.contains("crypto") {
+        return Some(FeeCategory::Crypto);
+    }
+
+    if normalized.contains("sport") || normalized.contains("esport") {
+        return Some(FeeCategory::Sports);
+    }
+
+    if normalized.contains("geopolit") || normalized.contains("world event") {
+        return Some(FeeCategory::FeeFree);
+    }
+
+    for token in [
+        "finance", "politic", "economic", "culture", "weather", "mention", "tech", "general",
+        "other",
+    ] {
+        if normalized.contains(token) {
+            return Some(FeeCategory::Standard);
+        }
+    }
+
+    None
+}
+
 /// Converts a Polymarket instrument definition into a Nautilus `InstrumentAny`.
 pub fn create_instrument_from_def(
     def: &PolymarketInstrumentDef,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
+    validate_data_market_version(Some(&def.market_version))?;
     let symbol = Symbol::new(def.symbol);
     let venue = *POLYMARKET_VENUE;
     let instrument_id = InstrumentId::new(symbol, venue);
@@ -244,7 +467,7 @@ pub fn create_instrument_from_def(
     // `min_quantity`, so leave it unset and let the venue reject out-of-bounds orders.
     let min_quantity: Option<Quantity> = None;
 
-    let info: Params = serde_json::from_value(build_info_json(def))?;
+    let info = build_info(def);
 
     let binary_option = BinaryOption::builder()
         .instrument_id(instrument_id)
@@ -264,8 +487,6 @@ pub fn create_instrument_from_def(
         .maybe_min_quantity(min_quantity)
         .max_price(max_price)
         .min_price(min_price)
-        .maybe_maker_fee(def.maker_fee)
-        .maybe_taker_fee(def.taker_fee)
         .info(info)
         .ts_event(ts_init)
         .ts_init(ts_init)
@@ -330,8 +551,6 @@ pub fn rebuild_instrument_with_tick_size(
         .min_price(min_price)
         .margin_init(bo.margin_init)
         .margin_maint(bo.margin_maint)
-        .maker_fee(bo.maker_fee)
-        .taker_fee(bo.taker_fee)
         .maybe_info(bo.info.clone())
         .ts_event(ts_event)
         .ts_init(ts_init)
@@ -358,11 +577,16 @@ pub(crate) fn tick_relative_price_bounds(tick_size: Decimal) -> anyhow::Result<(
     Ok((min_price, max_price))
 }
 
-fn build_info_json(def: &PolymarketInstrumentDef) -> serde_json::Value {
+fn build_info(def: &PolymarketInstrumentDef) -> Params {
     let mut map = serde_json::Map::new();
+    map.insert(
+        MARKET_VERSION_KEY.to_string(),
+        def.market_version.clone().into(),
+    );
     map.insert("gamma_market".to_string(), def.gamma_market.clone().into());
-    if let Some(event) = &def.gamma_event {
-        map.insert("gamma_event".to_string(), event.clone().into());
+    if def.gamma_event.is_some() {
+        // Reserve the event position under both serde_json map ordering configurations
+        map.insert("gamma_event".to_string(), Value::Null);
     }
 
     if let Some(event_id) = def.event_id {
@@ -452,7 +676,16 @@ fn build_info_json(def: &PolymarketInstrumentDef) -> serde_json::Value {
         );
     }
 
-    serde_json::Value::Object(map)
+    let mut map: IndexMap<_, _> = map
+        .into_iter()
+        .map(|(key, value)| (key, Arc::new(value)))
+        .collect();
+
+    if let Some(event) = &def.gamma_event {
+        map.insert("gamma_event".to_string(), Arc::clone(event));
+    }
+
+    Params::from_shared(map)
 }
 
 fn get_currency(code: &str) -> Currency {
@@ -461,6 +694,7 @@ fn get_currency(code: &str) -> Currency {
         if let Err(e) = Currency::register(currency, false) {
             log::error!("Failed to register currency '{code}': {e}");
         }
+
         currency
     })
 }
@@ -483,6 +717,7 @@ mod tests {
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
+    use serde_json::to_string;
 
     use super::*;
     use crate::execution::order_builder::PolymarketOrderBuilder;
@@ -523,6 +758,88 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
         ))
+    }
+
+    #[rstest]
+    #[case("v1")]
+    #[case("v2")]
+    fn test_market_protocol_selects_outcome_ids(
+        #[case] version: &str,
+        #[values(false, true)] equal: bool,
+    ) {
+        let mut market = load_gamma_market("gamma_market_protocol_v2.json");
+        market.version = Some(version.to_string());
+        market.clob_token_ids = to_string(&["101", "202"]).unwrap();
+        market.position_ids = Some(if equal {
+            vec!["101".into(), "202".into()]
+        } else {
+            vec!["303".into(), "404".into()]
+        });
+
+        let expected = if version == "v1" || equal {
+            ["101", "202"]
+        } else {
+            ["303", "404"]
+        };
+
+        let defs = parse_gamma_market(&market).unwrap();
+        for (index, def) in defs.iter().enumerate() {
+            let instrument = create_instrument_from_def(def, 1.into()).unwrap();
+            assert_eq!(def.token_id.as_str(), expected[index]);
+            assert_eq!(def.market_version, version);
+            assert_eq!(instrument.raw_symbol().as_str(), expected[index]);
+            assert_eq!(
+                instrument.id().to_string(),
+                format!("{}-{}.POLYMARKET", market.condition_id, expected[index])
+            );
+            assert_eq!(
+                instrument.info().unwrap().get_str(MARKET_VERSION_KEY),
+                Some(version)
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::missing(None)]
+    #[case::empty(Some(vec![]))]
+    #[case::one(Some(vec!["1"]))]
+    #[case::three(Some(vec!["1", "2", "3"]))]
+    #[case::blank(Some(vec!["1", ""]))]
+    #[case::negative(Some(vec!["1", "-2"]))]
+    #[case::hex(Some(vec!["1", "0x02"]))]
+    #[case::float(Some(vec!["1", "2.0"]))]
+    #[case::duplicate(Some(vec!["1", "1"]))]
+    #[case::numeric_duplicate(Some(vec!["1", "01"]))]
+    #[case::overflow(Some(vec!["1", "115792089237316195423570985008687907853269984665640564039457584007913129639936"]))]
+    fn test_market_protocol_rejects_invalid_selected_ids(
+        #[case] ids: Option<Vec<&str>>,
+        #[values("v1", "v2")] version: &str,
+    ) {
+        let mut market = load_gamma_market("gamma_market_protocol_v2.json");
+        market.version = Some(version.into());
+        if version == "v1" {
+            market.clob_token_ids = ids.as_ref().map_or_default(|ids| to_string(ids).unwrap());
+        } else {
+            market.position_ids = ids.map(|ids| ids.into_iter().map(str::to_string).collect());
+        }
+
+        assert!(parse_gamma_market(&market).is_err());
+    }
+
+    #[rstest]
+    #[case(vec![])]
+    #[case(vec!["Yes"])]
+    #[case(vec!["Yes", "Yes"])]
+    #[case(vec!["Yes", " "])]
+    #[case(vec!["Yes", "No", "Other"])]
+    fn test_market_protocol_rejects_invalid_outcomes(
+        #[case] outcomes: Vec<&str>,
+        #[values("v1", "v2")] version: &str,
+    ) {
+        let mut market = load_gamma_market("gamma_market_protocol_v2.json");
+        market.version = Some(version.into());
+        market.outcomes = to_string(&outcomes).unwrap();
+        assert!(parse_gamma_market(&market).is_err());
     }
 
     #[rstest]
@@ -622,8 +939,7 @@ mod tests {
         assert_eq!(yes_def.tick_size, dec!(0.01));
         assert_eq!(yes_def.price_precision, POLYMARKET_PRICE_PRECISION);
         assert_eq!(yes_def.min_size, Some(dec!(5.0)));
-        assert!(yes_def.maker_fee.is_none());
-        assert!(yes_def.taker_fee.is_none());
+        assert_eq!(yes_def.fee_schedule, None);
         assert!(yes_def.active);
         assert_eq!(
             yes_def.market_slug.as_deref(),
@@ -644,11 +960,6 @@ mod tests {
         assert_eq!(map_handicap_defs[0].game_id.as_deref(), Some("1427074"));
         assert_eq!(money_line_defs[0].fee_schedule, money_line.fee_schedule);
         assert_eq!(map_handicap_defs[0].fee_schedule, map_handicap.fee_schedule);
-
-        // Maker fee is always zero for feeSchedule-backed markets
-        assert_eq!(money_line_defs[0].maker_fee, Some(Decimal::ZERO));
-        // Taker fee comes from feeSchedule.rate (sports rate = 0.03)
-        assert_eq!(money_line_defs[0].taker_fee, Some(dec!(0.03)));
     }
 
     #[rstest]
@@ -731,10 +1042,9 @@ mod tests {
     fn test_create_instrument_from_def() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -757,10 +1067,9 @@ mod tests {
     fn test_create_instrument_info_params() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -810,15 +1119,68 @@ mod tests {
         let defs = parse_gamma_market(&market).unwrap();
 
         let instrument =
-            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000u64)).unwrap();
+            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000_u64)).unwrap();
+
         let InstrumentAny::BinaryOption(binary) = instrument else {
             panic!("Expected BinaryOption");
         };
+
         let info = binary.info.as_ref().expect("info should be Some");
 
         assert_eq!(info.get_str("description"), expected);
         assert_eq!(info.contains_key("description"), expected.is_some());
         assert_eq!(info.get_str("resolution_source"), None);
+    }
+
+    #[rstest]
+    fn test_instrument_info_preserves_json_map_order() {
+        let market = load_gamma_market("gamma_market_crypto_twap.json");
+        let mut def = parse_gamma_market(&market).unwrap().remove(0);
+        let event = Arc::new(Value::String(market.raw));
+        def.gamma_event = Some(Arc::clone(&event));
+        def.event_id = Some(Ustr::from("event-123"));
+        let info = build_info(&def);
+        let mut expected = serde_json::Map::new();
+
+        for key in [
+            "market_version",
+            "gamma_market",
+            "gamma_event",
+            "event_id",
+            "token_id",
+            "condition_id",
+            "market_id",
+            "question_id",
+            "market_slug",
+            "description",
+            "event_start_time",
+            "end_date",
+            "neg_risk",
+            "resolution_source",
+            "crypto_market_config",
+            "min_order_size",
+            "fee_schedule",
+            "game_id",
+        ] {
+            if let Some(value) = info.get(key) {
+                expected.insert(key.to_string(), value.clone());
+            }
+        }
+
+        assert_eq!(
+            info.borrowed_entries()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            serde_json::to_string(&info).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+        assert!(std::ptr::eq(
+            info.get("gamma_event").unwrap(),
+            event.as_ref()
+        ));
     }
 
     #[rstest]
@@ -828,10 +1190,12 @@ mod tests {
         let defs = parse_gamma_market(&market).unwrap();
         assert_eq!(defs[0].end_date.as_deref(), Some("2026-08-22T16:05:00Z"));
         let instrument =
-            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000u64)).unwrap();
+            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000_u64)).unwrap();
+
         let InstrumentAny::BinaryOption(binary) = instrument else {
             panic!("Expected BinaryOption");
         };
+
         let info = binary.info.as_ref().expect("info should be Some");
 
         assert_eq!(info.get_str("end_date"), Some("2026-08-22T16:05:00Z"));
@@ -858,10 +1222,12 @@ mod tests {
         let defs = parse_gamma_market(&market).unwrap();
 
         let instrument =
-            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000u64)).unwrap();
+            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000_u64)).unwrap();
+
         let InstrumentAny::BinaryOption(binary) = instrument else {
             panic!("Expected BinaryOption");
         };
+
         let info = binary.info.as_ref().expect("info should be Some");
 
         assert_eq!(info.get_bool("neg_risk"), None);
@@ -883,11 +1249,13 @@ mod tests {
         // state in `resolution_metadata`. Closure is stamped on the live Gamma path instead.
         for def in [&defs[0], &closed_defs[0]] {
             let instrument =
-                create_instrument_from_def(def, UnixNanos::from(1_000_000_000u64)).unwrap();
+                create_instrument_from_def(def, UnixNanos::from(1_000_000_000_u64)).unwrap();
+
             let binary = match &instrument {
                 InstrumentAny::BinaryOption(binary) => binary,
                 other => panic!("Expected BinaryOption, was {other:?}"),
             };
+
             let info = binary.info.as_ref().expect("info should be present");
 
             assert_eq!(info.get_bool("closed"), None);
@@ -898,10 +1266,9 @@ mod tests {
     fn test_create_instrument_info_params_includes_game_id_and_fee_schedule() {
         let market = load_gamma_market("gamma_market_sports_market_money_line.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -909,14 +1276,20 @@ mod tests {
 
         let info = binary.info.as_ref().expect("info should be Some");
         assert_eq!(info.get_str("game_id"), Some("1427074"));
-        assert!(info.get("fee_schedule").is_some());
+        let schedule = info.get("fee_schedule").unwrap();
+        let fields = schedule.as_object().unwrap();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(schedule["rate"], "0.03");
+        assert_eq!(schedule["exponent"], "1");
+        assert_eq!(schedule["takerOnly"], true);
+        assert_eq!(schedule["rebateRate"], "0.25");
     }
 
     #[rstest]
     fn test_instruments_from_defs_batch() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instruments = instruments_from_defs(&defs, ts_init);
 
@@ -929,7 +1302,7 @@ mod tests {
         let valid_defs = parse_gamma_market(&market).unwrap();
         market.order_price_min_tick_size = Some(UNSUPPORTED_TICK_SIZE.parse().unwrap());
         let invalid_defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let expected = create_instrument_from_def(&valid_defs[1], ts_init).unwrap();
         let defs = [invalid_defs[0].clone(), valid_defs[1].clone()];
 
@@ -972,10 +1345,9 @@ mod tests {
         let mut market = load_gamma_market("gamma_market.json");
         market.order_price_min_tick_size = Some(tick_size.parse().unwrap());
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -1009,7 +1381,7 @@ mod tests {
         let mut market = load_gamma_market("gamma_market.json");
         market.order_price_min_tick_size = Some(dec!(0.01));
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
         let tick = instrument.price_increment();
@@ -1034,13 +1406,13 @@ mod tests {
     fn test_rebuild_instrument_with_tick_size() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         // The active tick changes independently of canonical price precision
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
         assert_eq!(instrument.price_precision(), POLYMARKET_PRICE_PRECISION);
 
-        let ts_event = UnixNanos::from(2_000_000_000u64);
+        let ts_event = UnixNanos::from(2_000_000_000_u64);
         let rebuilt =
             rebuild_instrument_with_tick_size(&instrument, "0.001", ts_event, ts_event).unwrap();
 
@@ -1067,7 +1439,7 @@ mod tests {
     ) {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
         let instrument =
             rebuild_instrument_with_tick_size(&instrument, old_tick, ts_init, ts_init).unwrap();
@@ -1094,7 +1466,7 @@ mod tests {
     fn test_rebuild_instrument_with_tick_size_rejects_unsupported_tick_precision() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
         let error =
             rebuild_instrument_with_tick_size(&instrument, UNSUPPORTED_TICK_SIZE, ts_init, ts_init)
@@ -1112,10 +1484,10 @@ mod tests {
     fn test_rebuild_instrument_preserves_fields() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-        let ts_event = UnixNanos::from(2_000_000_000u64);
+        let ts_event = UnixNanos::from(2_000_000_000_u64);
         let rebuilt =
             rebuild_instrument_with_tick_size(&instrument, "0.01", ts_event, ts_event).unwrap();
 
@@ -1127,11 +1499,85 @@ mod tests {
             InstrumentAny::BinaryOption(b) => b,
             _ => panic!(),
         };
+
         let new_bo = match &rebuilt {
             InstrumentAny::BinaryOption(b) => b,
             _ => panic!(),
         };
+
         assert_eq!(new_bo.outcome, orig_bo.outcome);
         assert_eq!(new_bo.currency, orig_bo.currency);
+    }
+
+    #[rstest]
+    #[case("gamma_market_fee_crypto.json", dec!(0.20))]
+    #[case("gamma_market_fee_sports.json", dec!(0.15))]
+    #[case("gamma_market_fee_politics.json", dec!(0.25))]
+    #[case("gamma_market_fee_free.json", Decimal::ZERO)]
+    #[case("gamma_market_fee_unclassifiable.json", Decimal::ZERO)]
+    #[case("gamma_market_fee_zero_rate.json", dec!(0.20))]
+    #[case("gamma_market_fee_conflict.json", Decimal::ZERO)]
+    #[case("gamma_market_fee_priority.json", dec!(0.25))]
+    fn test_resolve_maker_rebate_rate(#[case] filename: &str, #[case] expected: Decimal) {
+        let market = load_gamma_market(filename);
+
+        assert_eq!(resolve_maker_rebate_rate(&market), expected);
+    }
+
+    #[rstest]
+    fn test_enrich_market_fee_schedule_overwrites_rebate_and_keeps_rate() {
+        let mut market = load_gamma_market("gamma_market_fee_crypto.json");
+        let original_rate = market.fee_schedule.as_ref().unwrap().rate;
+
+        enrich_market_fee_schedule(&mut market);
+
+        let schedule = market.fee_schedule.as_ref().unwrap();
+        assert_eq!(schedule.rate, original_rate);
+        assert_eq!(schedule.rebate_rate, dec!(0.20));
+        assert_eq!(schedule.exponent, Decimal::ONE);
+        assert!(schedule.taker_only);
+    }
+
+    #[rstest]
+    #[case(Decimal::ZERO)]
+    #[case(dec!(0.0123))]
+    fn test_enrich_market_fee_schedule_preserves_zero_fee_values(#[case] rate: Decimal) {
+        let mut market = load_gamma_market("gamma_market_fee_zero_rate.json");
+        market.fee_type = Some("zero_fees".to_string());
+        let schedule = market.fee_schedule.as_mut().unwrap();
+        schedule.exponent = dec!(2);
+        schedule.rate = rate;
+        schedule.taker_only = false;
+        let original_schedule = market.fee_schedule.clone().unwrap();
+
+        enrich_market_fee_schedule(&mut market);
+
+        assert_eq!(market.fee_schedule, Some(original_schedule));
+    }
+
+    #[rstest]
+    fn test_enrich_market_fee_schedule_creates_schedule_for_fee_enabled() {
+        let mut market = load_gamma_market("gamma_market_fee_crypto.json");
+        market.fee_schedule = None;
+
+        enrich_market_fee_schedule(&mut market);
+
+        let schedule = market.fee_schedule.as_ref().unwrap();
+        assert_eq!(schedule.rate, Decimal::ZERO);
+        assert_eq!(schedule.rebate_rate, dec!(0.20));
+        assert_eq!(schedule.exponent, Decimal::ONE);
+        assert!(schedule.taker_only);
+    }
+
+    #[rstest]
+    #[case("gamma_market_fee_free.json")]
+    #[case("gamma_market_fee_unclassifiable.json")]
+    fn test_enrich_market_fee_schedule_keeps_zero_without_inventing(#[case] filename: &str) {
+        let mut market = load_gamma_market(filename);
+        market.fee_schedule = None;
+
+        enrich_market_fee_schedule(&mut market);
+
+        assert!(market.fee_schedule.is_none());
     }
 }

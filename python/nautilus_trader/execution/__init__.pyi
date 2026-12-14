@@ -2,6 +2,7 @@
 # ruff: noqa: E501
 
 import decimal
+import enum
 import typing
 
 from nautilus_trader import model
@@ -15,11 +16,13 @@ __all__ = [
     "FeeModel",
     "FillModel",
     "FixedFeeModel",
+    "LatencyModel",
     "LimitOrderPartialFillModel",
     "MakerTakerFeeModel",
     "MarketHoursFillModel",
     "OneTickSlippageFillModel",
     "OrderEmulatorConfig",
+    "OrderPriorityResetPolicy",
     "PerContractFeeModel",
     "ProbabilisticFillModel",
     "ProbabilityPriceFeeModel",
@@ -33,17 +36,22 @@ __all__ = [
 
 @typing.final
 class BestPriceFillModel:
-    def __init__(
-        self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
-    ) -> None: ...
+    def __new__(
+        cls,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
+    ) -> BestPriceFillModel: ...
 
 @typing.final
 class CappedOptionFeeModel(FeeModel):
     def __new__(
         cls,
-        maker_rate: decimal.Decimal | None = None,
-        taker_rate: decimal.Decimal | None = None,
+        maker_rate: decimal.Decimal,
+        taker_rate: decimal.Decimal,
         cap_rate: decimal.Decimal | None = None,
+        overrides: typing.Mapping[model.InstrumentId, tuple[decimal.Decimal, decimal.Decimal]]
+        | None = None,
     ) -> typing.Self: ...
     def get_commission(
         self,
@@ -63,19 +71,22 @@ class CappedOptionFeeModel(FeeModel):
 
 @typing.final
 class CompetitionAwareFillModel:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         prob_fill_on_limit: float = 1.0,
         prob_slippage: float = 0.0,
         random_seed: int | None = None,
         liquidity_factor: float = 0.3,
-    ) -> None: ...
+    ) -> CompetitionAwareFillModel: ...
 
 @typing.final
 class DefaultFillModel:
-    def __init__(
-        self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
-    ) -> None: ...
+    def __new__(
+        cls,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
+    ) -> DefaultFillModel: ...
 
 @typing.final
 class ExecutionEngineConfig:
@@ -150,7 +161,7 @@ class FeeModel:
     ) -> model.Money: ...
 
 class FillModel:
-    def __init__(self) -> None: ...
+    def __new__(cls, *_args: typing.Any, **_kwargs: typing.Any) -> typing.Self: ...
     def is_limit_filled(self) -> bool: ...
     def is_slipped(self) -> bool: ...
     def fill_limit_inside_spread(self) -> bool: ...
@@ -158,8 +169,8 @@ class FillModel:
         self,
         _instrument: typing.Any,
         _order: typing.Any,
-        _best_bid: model.Price,
-        _best_ask: model.Price,
+        _best_bid: model.Price | None,
+        _best_ask: model.Price | None,
     ) -> model.OrderBook | None: ...
 
 @typing.final
@@ -178,15 +189,30 @@ class FixedFeeModel(FeeModel):
         instrument: typing.Any,
     ) -> model.Money: ...
 
+class LatencyModel:
+    def __new__(cls, *_args: typing.Any, **_kwargs: typing.Any) -> typing.Self: ...
+    def get_insert_latency(self, _command: typing.Any, _ts_now: int) -> int: ...
+    def get_update_latency(self, _command: typing.Any, _ts_now: int) -> int: ...
+    def get_delete_latency(self, _command: typing.Any, _ts_now: int) -> int: ...
+
 @typing.final
 class LimitOrderPartialFillModel:
-    def __init__(
-        self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
-    ) -> None: ...
+    def __new__(
+        cls,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
+    ) -> LimitOrderPartialFillModel: ...
 
 @typing.final
 class MakerTakerFeeModel(FeeModel):
-    def __new__(cls) -> typing.Self: ...
+    def __new__(
+        cls,
+        maker_rate: decimal.Decimal,
+        taker_rate: decimal.Decimal,
+        overrides: typing.Mapping[model.InstrumentId, tuple[decimal.Decimal, decimal.Decimal]]
+        | None = None,
+    ) -> typing.Self: ...
     def get_commission(
         self,
         order: typing.Any,
@@ -197,21 +223,27 @@ class MakerTakerFeeModel(FeeModel):
 
 @typing.final
 class MarketHoursFillModel:
-    def __init__(
-        self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
-    ) -> None: ...
+    def __new__(
+        cls,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
+    ) -> MarketHoursFillModel: ...
 
 @typing.final
 class OneTickSlippageFillModel:
-    def __init__(
-        self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
-    ) -> None: ...
+    def __new__(
+        cls,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
+    ) -> OneTickSlippageFillModel: ...
 
 @typing.final
 class OrderEmulatorConfig:
-    def __init__(self, debug: bool | None = None) -> None: ...
     @property
     def debug(self) -> bool: ...
+    def __new__(cls, debug: bool | None = None) -> OrderEmulatorConfig: ...
 
 @typing.final
 class PerContractFeeModel(FeeModel):
@@ -226,13 +258,22 @@ class PerContractFeeModel(FeeModel):
 
 @typing.final
 class ProbabilisticFillModel:
-    def __init__(
-        self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
-    ) -> None: ...
+    def __new__(
+        cls,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
+    ) -> ProbabilisticFillModel: ...
 
 @typing.final
 class ProbabilityPriceFeeModel(FeeModel):
-    def __new__(cls) -> typing.Self: ...
+    def __new__(
+        cls,
+        maker_rate: decimal.Decimal,
+        taker_rate: decimal.Decimal,
+        overrides: typing.Mapping[model.InstrumentId, tuple[decimal.Decimal, decimal.Decimal]]
+        | None = None,
+    ) -> typing.Self: ...
     def get_commission(
         self,
         order: typing.Any,
@@ -243,30 +284,40 @@ class ProbabilityPriceFeeModel(FeeModel):
 
 @typing.final
 class SizeAwareFillModel:
-    def __init__(
-        self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
-    ) -> None: ...
+    def __new__(
+        cls,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
+    ) -> SizeAwareFillModel: ...
 
 @typing.final
 class StaticLatencyModel:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         base_latency_nanos: int = 0,
         insert_latency_nanos: int = 0,
         update_latency_nanos: int = 0,
         cancel_latency_nanos: int = 0,
-    ) -> None: ...
+    ) -> StaticLatencyModel: ...
 
 @typing.final
 class ThreeTierFillModel:
-    def __init__(
-        self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
-    ) -> None: ...
+    def __new__(
+        cls,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
+    ) -> ThreeTierFillModel: ...
 
 @typing.final
 class TieredNotionalOptionFeeModel(FeeModel):
     def __new__(
-        cls, maker_rate: decimal.Decimal | None = None, taker_rate: decimal.Decimal | None = None
+        cls,
+        maker_rate: decimal.Decimal,
+        taker_rate: decimal.Decimal,
+        overrides: typing.Mapping[model.InstrumentId, tuple[decimal.Decimal, decimal.Decimal]]
+        | None = None,
     ) -> typing.Self: ...
     def get_commission(
         self,
@@ -278,12 +329,26 @@ class TieredNotionalOptionFeeModel(FeeModel):
 
 @typing.final
 class TwoTierFillModel:
-    def __init__(
-        self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
-    ) -> None: ...
+    def __new__(
+        cls,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
+    ) -> TwoTierFillModel: ...
 
 @typing.final
 class VolumeSensitiveFillModel:
-    def __init__(
-        self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
-    ) -> None: ...
+    def __new__(
+        cls,
+        prob_fill_on_limit: float = 1.0,
+        prob_slippage: float = 0.0,
+        random_seed: int | None = None,
+    ) -> VolumeSensitiveFillModel: ...
+
+@typing.final
+class OrderPriorityResetPolicy(enum.Enum):
+    PRICE_CHANGE = ...
+    PRICE_OR_QUANTITY_INCREASE = ...
+    ANY_MODIFY = ...
+
+    def __hash__(self) -> int: ...
