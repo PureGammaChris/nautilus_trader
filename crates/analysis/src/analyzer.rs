@@ -601,6 +601,7 @@ impl PortfolioAnalyzer {
 
         let mut currency = None;
         let mut equity_by_account: AHashMap<AccountId, DailyCloses> = AHashMap::new();
+        let mut openings: AHashMap<AccountId, (&PortfolioSnapshot, f64)> = AHashMap::new();
 
         for snapshot in snapshots {
             if !expected_accounts.contains(&snapshot.account_id) {
@@ -636,20 +637,45 @@ impl PortfolioAnalyzer {
                 }
             })?;
 
-            let daily_equity = equity_by_account.entry(snapshot.account_id).or_default();
-            let day_start = Self::snapshot_day_start(snapshot, daily_equity.is_empty());
+            // Defer the earliest usable event per account until we know whether its
+            // registration anchors a partial day. Equal timestamps keep input order.
+            let account_id = snapshot.account_id;
+            let value = equity.as_f64();
+            let Some(first) = openings.get_mut(&account_id) else {
+                openings.insert(account_id, (snapshot, value));
+                continue;
+            };
 
-            // Keep the latest event, preserving input order for ties
+            let daily_equity = equity_by_account.entry(account_id).or_default();
+
+            if snapshot.ts_event < first.0.ts_event {
+                // A displaced opening predates every other close, including ties
+                let (old, old_value) = std::mem::replace(first, (snapshot, value));
+                daily_equity
+                    .entry(Self::snapshot_day_start(old, false))
+                    .or_insert((old.ts_event, old_value));
+                continue;
+            }
+
+            let day_start = Self::snapshot_day_start(snapshot, false);
             if daily_equity
                 .get(&day_start)
                 .is_none_or(|(ts_event, _)| snapshot.ts_event >= *ts_event)
             {
-                daily_equity.insert(day_start, (snapshot.ts_event, equity.as_f64()));
+                daily_equity.insert(day_start, (snapshot.ts_event, value));
             }
         }
 
-        if equity_by_account.len() != expected_accounts.len() {
+        if openings.len() != expected_accounts.len() {
             return Ok(None);
+        }
+
+        for (account_id, (first, value)) in openings {
+            equity_by_account
+                .entry(account_id)
+                .or_default()
+                .entry(Self::snapshot_day_start(first, true))
+                .or_insert((first.ts_event, value));
         }
 
         let daily_equity = Self::aggregate_daily_equity(&expected_accounts, &equity_by_account);
@@ -1711,6 +1737,75 @@ mod tests {
             expected,
             epsilon = 1e-12
         ));
+    }
+
+    #[rstest]
+    #[case::opening_received_last(1, 2, false, true)]
+    #[case::late_registration_received_first(2, 1, true, false)]
+    #[case::tied_registration_first(1, 1, true, true)]
+    #[case::tied_mark_first(1, 1, false, false)]
+    fn test_snapshot_returns_use_event_order_for_registration(
+        #[case] registration_offset: u64,
+        #[case] mark_offset: u64,
+        #[case] registration_first: bool,
+        #[case] has_return: bool,
+    ) {
+        let account_id = AccountId::new("SIM-001");
+        let day = NANOSECONDS_IN_DAY;
+        let mut registration = create_portfolio_snapshot(
+            account_id,
+            Decimal::from(100),
+            Currency::USD(),
+            day + registration_offset,
+        );
+        registration.is_registration = true;
+        let mark = create_portfolio_snapshot(
+            account_id,
+            Decimal::from(125),
+            Currency::USD(),
+            day + mark_offset,
+        );
+        let snapshots = if registration_first {
+            [&registration, &mark]
+        } else {
+            [&mark, &registration]
+        };
+
+        let returns =
+            PortfolioAnalyzer::calculate_snapshot_returns(&[account_id], snapshots).unwrap();
+
+        let expected = has_return.then(|| Returns::from([(UnixNanos::from(day), 0.25)]));
+        assert_eq!(returns, expected);
+    }
+
+    #[rstest]
+    fn test_delayed_openings_preserve_later_tied_closes_per_account() {
+        let a = AccountId::new("SIM-001");
+        let b = AccountId::new("SIM-002");
+        let day = NANOSECONDS_IN_DAY;
+        let snapshots = [
+            (a, 110, 2, true),
+            (a, 160, 2, false),
+            (b, 90, 3, false),
+            (a, 100, 1, true),
+            (b, 100, 1, true),
+        ]
+        .map(|(account, equity, offset, registration)| {
+            let mut snapshot = create_portfolio_snapshot(
+                account,
+                Decimal::from(equity),
+                Currency::USD(),
+                day + offset,
+            );
+            snapshot.is_registration = registration;
+            snapshot
+        });
+
+        let returns = PortfolioAnalyzer::calculate_snapshot_returns(&[a, b], &snapshots)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(returns, Returns::from([(UnixNanos::from(day), 0.25)]));
     }
 
     #[rstest]

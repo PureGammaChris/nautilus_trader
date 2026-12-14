@@ -294,10 +294,11 @@ irm https://astral.sh/uv/install.ps1 | iex
 
 ### 5. Clone and sync dependencies
 
-Clone the source with `git`, then sync its dependencies from the project root:
+Clone the fork, then sync its dependencies from the project root. To build a review branch,
+replace `develop` with that branch's name.
 
 ```bash
-git clone --branch develop --depth 1 https://github.com/nautechsystems/nautilus_trader
+git clone --branch develop --depth 1 https://github.com/PureGammaChris/nautilus_trader.git
 cd nautilus_trader
 make sync
 ```
@@ -369,6 +370,21 @@ The script connects to Lighter Testnet and starts streaming market data; stop it
 For direct commands and test targets, see the [Python package README][python-readme].
 
 [python-readme]: https://github.com/nautechsystems/nautilus_trader/blob/develop/python/README.md
+
+### Install a locally built wheel
+
+For a wheel containing this fork's changes, select the desired revision and run
+`make build-wheel` from the repository root. The build writes the wheel to `dist/`.
+The PyPI and Nautech Systems indexes listed above distribute upstream builds.
+
+In a fresh checkout with one wheel in `dist/`, install and import it in a separate virtual
+environment. For example, on Linux or macOS:
+
+```bash
+uv venv --python python/.venv/bin/python .wheel-test
+uv pip install --python .wheel-test/bin/python dist/nautilus_trader-*.whl
+.wheel-test/bin/python -c "import nautilus_trader; print(nautilus_trader.__version__)"
+```
 
 ## From GitHub release
 
