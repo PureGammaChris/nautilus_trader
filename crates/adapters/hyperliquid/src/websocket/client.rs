@@ -55,7 +55,7 @@ use nautilus_network::{
     mode::ConnectionMode,
     websocket::{
         AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler,
+        channel_epoch_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -136,9 +136,10 @@ pub(super) enum AssetContextDataType {
 pub struct HyperliquidWebSocketClient {
     url: ConnectionUrl,
     connection_mode: Arc<ArcSwap<AtomicU8>>,
+    connection_epoch: Arc<ArcSwap<AtomicU64>>,
     signal: Arc<AtomicBool>,
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
-    out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>>,
+    out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(NautilusWsMessage, Option<u64>)>>,
     auth_tracker: AuthTracker,
     subscriptions: SubscriptionState,
     book_feed: HyperliquidBookFeed,
@@ -172,6 +173,7 @@ impl Clone for HyperliquidWebSocketClient {
         Self {
             url: self.url.clone(),
             connection_mode: Arc::clone(&self.connection_mode),
+            connection_epoch: Arc::clone(&self.connection_epoch),
             signal: Arc::clone(&self.signal),
             cmd_tx: Arc::clone(&self.cmd_tx),
             out_rx: None,
@@ -249,6 +251,7 @@ impl HyperliquidWebSocketClient {
         Self {
             url: url.into(),
             connection_mode,
+            connection_epoch: Arc::new(ArcSwap::from_pointee(AtomicU64::new(0))),
             signal: Arc::new(AtomicBool::new(false)),
             auth_tracker: AuthTracker::new(),
             subscriptions: SubscriptionState::new(':'),
@@ -328,7 +331,7 @@ impl HyperliquidWebSocketClient {
         // entries must not gate the venue subscribe for re-subscriptions
         self.book_streams.clear();
 
-        let (message_handler, raw_rx) = channel_message_handler();
+        let (message_handler, raw_rx) = channel_epoch_message_handler();
         let headers = create_standard_nautilus_headers();
 
         let cfg = WebSocketConfig {
@@ -354,9 +357,9 @@ impl HyperliquidWebSocketClient {
             max_frame_size_bytes: None,
         };
         let connection_rate_keys: Arc<[Ustr]> = Arc::from([self.rate_limits.connection_key()]);
-        let client_result = WebSocketClient::builder()
+        let client_result = WebSocketClient::epoch_builder()
             .config(cfg)
-            .message_handler(message_handler)
+            .epoch_handler(message_handler)
             .rate_limiter(Arc::clone(&self.rate_limits.messages))
             .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
             .connection_rate_keys(connection_rate_keys)
@@ -383,10 +386,11 @@ impl HyperliquidWebSocketClient {
 
         // Create channels for handler communication
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
-        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<NautilusWsMessage>();
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
 
         self.out_rx = Some(out_rx);
         let connection_mode = client.connection_mode_atomic();
+        let connection_epoch = client.connection_epoch_atomic();
         let (initialized_tx, initialized_rx) = tokio::sync::oneshot::channel();
 
         if let Err(e) = cmd_tx.send(HandlerCommand::SetClient {
@@ -439,7 +443,6 @@ impl HyperliquidWebSocketClient {
         let account_id = self.account_id;
         let subscriptions = self.subscriptions.clone();
         let book_streams = self.book_streams.clone();
-        let cmd_tx_for_reconnect = cmd_tx.clone();
         let cloid_cache = Arc::clone(&self.cloid_cache);
         let post_router = Arc::clone(&self.post_router);
         let rate_limits = Arc::clone(&self.rate_limits);
@@ -460,7 +463,7 @@ impl HyperliquidWebSocketClient {
                 client_id,
             );
 
-            let resubscribe_all = || {
+            let resubscribe_all = async |handler: &mut FeedHandler| {
                 let topics = subscriptions.all_topics();
                 if topics.is_empty() {
                     log::debug!("No active subscriptions to restore after reconnection");
@@ -473,37 +476,35 @@ impl HyperliquidWebSocketClient {
                 );
 
                 for topic in topics {
-                    match subscription_from_topic(&topic) {
-                        Ok(mut subscription) => {
-                            // Topic text cannot carry book precision options;
-                            // replay the shape the stream was opened with
-                            if let SubscriptionRequest::L2Book {
-                                coin,
-                                n_sig_figs,
-                                mantissa,
-                            }
-                            | SubscriptionRequest::L2 {
-                                coin,
-                                n_sig_figs,
-                                mantissa,
-                            } = &mut subscription
-                                && let Some(options) = book_streams.options(coin)
-                            {
-                                *n_sig_figs = options.n_sig_figs;
-                                *mantissa = options.mantissa;
-                            }
+                    let subscription = subscription_from_topic(&topic).inspect_err(|e| {
+                        log::error!(
+                            "Failed to reconstruct subscription from topic: topic={topic}, {e}"
+                        );
+                    });
 
-                            if let Err(e) = cmd_tx_for_reconnect.send(HandlerCommand::Subscribe {
-                                subscriptions: vec![subscription],
-                            }) {
-                                log::error!("Failed to send resubscribe command: {e}");
-                            }
-                        }
-                        Err(e) => {
-                            log::error!(
-                                "Failed to reconstruct subscription from topic: topic={topic}, {e}"
-                            );
-                        }
+                    let Ok(mut subscription) = subscription else {
+                        continue;
+                    };
+
+                    // Topic text omits the book's precision options
+                    if let SubscriptionRequest::L2Book {
+                        coin,
+                        n_sig_figs,
+                        mantissa,
+                    }
+                    | SubscriptionRequest::L2 {
+                        coin,
+                        n_sig_figs,
+                        mantissa,
+                    } = &mut subscription
+                        && let Some(options) = book_streams.options(coin)
+                    {
+                        *n_sig_figs = options.n_sig_figs;
+                        *mantissa = options.mantissa;
+                    }
+
+                    if !handler.replay_subscription(subscription).await {
+                        break;
                     }
                 }
             };
@@ -511,14 +512,13 @@ impl HyperliquidWebSocketClient {
             loop {
                 match handler.next().await {
                     Some(NautilusWsMessage::Reconnected) => {
-                        log::info!("WebSocket reconnected");
                         let pending_unsubscribe = subscriptions.pending_unsubscribe_topics();
                         rate_limits.release_subscriptions(
                             client_id,
                             pending_unsubscribe.iter().map(String::as_str),
                         );
                         subscriptions.reset_after_reconnect();
-                        resubscribe_all();
+                        log::info!("WebSocket reconnected");
 
                         if handler.send(NautilusWsMessage::Reconnected).is_err() {
                             if handler.is_stopped() {
@@ -528,6 +528,9 @@ impl HyperliquidWebSocketClient {
                             }
                             break;
                         }
+
+                        resubscribe_all(&mut handler).await;
+                        handler.complete_replay();
                     }
                     Some(msg) => {
                         if handler.send(msg).is_err() {
@@ -561,6 +564,7 @@ impl HyperliquidWebSocketClient {
         self.wait_for_initialization(initialized_rx, connection_mode)
             .await?;
 
+        self.connection_epoch.store(connection_epoch);
         log::debug!("Hyperliquid WebSocket connected: {}", self.url.origin());
 
         Ok(())
@@ -1398,6 +1402,12 @@ impl HyperliquidWebSocketClient {
     pub fn is_active(&self) -> bool {
         let mode = self.connection_mode.load();
         mode.load(Ordering::Relaxed) == ConnectionMode::Active as u8
+    }
+
+    pub(crate) fn active_connection_epoch(&self) -> Option<u64> {
+        let mode = self.connection_mode.load();
+        (mode.load(Ordering::Acquire) == ConnectionMode::Active as u8)
+            .then(|| self.connection_epoch.load().load(Ordering::Acquire))
     }
 
     /// Returns the URL of this WebSocket client.
@@ -2644,12 +2654,17 @@ impl HyperliquidWebSocketClient {
         command: impl FnOnce(SubscriptionRequest) -> HandlerCommand,
     ) -> anyhow::Result<()> {
         let key = crate::websocket::handler::subscription_to_key(&subscription);
+
+        // Queued first, so a release cannot free the slot once it is found reserved
+        self.rate_limits.queue_subscription(self.client_id, &key);
         let reserved = self
             .rate_limits
             .reserve_subscription(self.client_id, &subscription)
+            .inspect_err(|_| self.rate_limits.dequeue_subscription(self.client_id, &key))
             .map_err(anyhow::Error::msg)?;
 
         if let Err(e) = cmd_tx.send(command(subscription)) {
+            self.rate_limits.dequeue_subscription(self.client_id, &key);
             if reserved {
                 self.rate_limits.release_subscription(self.client_id, &key);
             }
@@ -2674,11 +2689,19 @@ impl HyperliquidWebSocketClient {
     ///
     /// Returns `None` if the handler has disconnected or the receiver was already taken.
     pub async fn next_event(&mut self) -> Option<NautilusWsMessage> {
-        if let Some(ref mut rx) = self.out_rx {
-            rx.recv().await
-        } else {
-            None
-        }
+        self.next_event_with_reconnect_epoch()
+            .await
+            .map(|(message, _)| message)
+    }
+
+    pub(crate) async fn next_event_with_reconnect_epoch(
+        &mut self,
+    ) -> Option<(NautilusWsMessage, Option<u64>)> {
+        self.out_rx.as_mut()?.recv().await
+    }
+
+    pub(crate) fn queued_events(&self) -> usize {
+        self.out_rx.as_ref().map_or(0, |receiver| receiver.len())
     }
 
     fn release_limit_reservations(&self) {
@@ -3002,7 +3025,7 @@ pub(crate) mod tests {
     use futures_util::StreamExt;
     use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
     use nautilus_model::{identifiers::ClientId, instruments::stubs::crypto_perpetual_ethusdt};
-    use nautilus_network::mode::ReconnectRequestOutcome;
+    use nautilus_network::{mode::ReconnectRequestOutcome, ratelimiter::quota::Quota};
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
     use ustr::Ustr;
@@ -3421,6 +3444,173 @@ pub(crate) mod tests {
                 }
             })
         );
+    }
+
+    #[tokio::test]
+    async fn reconnect_replays_before_queued_commands() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Some(format!("ws://{}", listener.local_addr().unwrap()));
+        let env = HyperliquidEnvironment::Testnet;
+
+        let mut client =
+            HyperliquidWebSocketClient::new(url, env, None, TransportBackend::default(), None);
+        let old = crypto_perpetual_ethusdt();
+        let mut new = old.clone();
+        (new.id, new.raw_symbol) = ("BTCUSDT.HYPERLIQUID".into(), "BTC".into());
+        let mut early = old.clone();
+        (early.id, early.raw_symbol) = ("SOLUSDT.HYPERLIQUID".into(), "SOL".into());
+        let (old_id, new_id, early_id) = (old.id, new.id, early.id);
+        client.cache_instruments(
+            [old, new, early]
+                .map(InstrumentAny::CryptoPerpetual)
+                .to_vec(),
+        );
+
+        let accept = async || {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(socket).await.unwrap()
+        };
+
+        let ((), mut socket) = tokio::join!(async { client.connect().await.unwrap() }, accept());
+        client.subscribe_trades(old_id).await.unwrap();
+        client.subscribe_mark_prices(old_id).await.unwrap();
+        client.subscribe_book(old_id).await.unwrap();
+        client.subscribe_quotes(old_id).await.unwrap();
+        assert_eq!(socket.by_ref().take(4).count().await, 4);
+
+        // A slow quota leaves replay partway through when its socket drops
+        let route = Arc::clone(&client.rate_limits);
+        let client_id = client.client_id;
+        let quota = Quota::with_period(Duration::from_secs(5)).unwrap();
+        route.messages.add_quota_for_key(route.message_key(), quota);
+        assert!(client.request_reconnect());
+
+        // This write misses its socket, so it completes once a whole replay has gone out
+        let (cancel, gate) = (CancellationToken::new(), SnapshotGate::default());
+        gate.lock().close();
+        let ws_client = client.clone();
+        let replace = || ws_client.resubscribe_book_gated(old_id, cancel.clone(), gate.clone());
+        let mut replayed = Box::pin(replace());
+        assert!(futures_util::poll!(replayed.as_mut()).is_pending());
+        socket = accept().await;
+        socket.next().await.unwrap().unwrap();
+        assert!(matches!(
+            client.next_event_with_reconnect_epoch().await,
+            Some((NautilusWsMessage::Reconnected, Some(1)))
+        ));
+        assert!(client.request_reconnect());
+
+        // No socket comes up before the next `accept`, so none of these may wait for one
+        assert!(futures_util::FutureExt::now_or_never(replace()).is_none());
+        client.unsubscribe_trades(old_id).await.unwrap();
+        client.unsubscribe_mark_prices(old_id).await.unwrap();
+        let settled = || async { client.subscriptions.pending_unsubscribe_topics().len() == 2 };
+        nautilus_common::testing::wait_until_async(settled, Duration::from_secs(5)).await;
+
+        assert_eq!(client.queued_events(), 0);
+
+        // Both first subscriptions mark their intent before the replacement socket is observed
+        client.subscribe_trades(early_id).await.unwrap();
+        let early_gate = SnapshotGate::default();
+        early_gate.lock().close();
+        let early_book = ws_client.subscribe_book_gated(
+            early_id,
+            None,
+            None,
+            cancel.clone(),
+            early_gate.clone(),
+        );
+        let mut early_written = Box::pin(early_book);
+        assert!(futures_util::poll!(early_written.as_mut()).is_pending());
+        let admitted = || async {
+            let topics = client.subscriptions.pending_subscribe_topics();
+            topics.iter().any(|topic| topic == "trades:SOL")
+                && topics.iter().any(|topic| topic == "l2Book:SOL")
+        };
+        nautilus_common::testing::wait_until_async(admitted, Duration::from_secs(5)).await;
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let slow = Quota::with_period(Duration::from_secs(2)).unwrap();
+        route.messages.add_quota_for_key(route.message_key(), slow);
+        socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        let notice = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.next_event_with_reconnect_epoch(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            notice,
+            Some((NautilusWsMessage::Reconnected, Some(2)))
+        ));
+        assert!(early_gate.lock().is_closed());
+
+        // The first frame marks replay entry and consumes the token for the remaining topics
+        let first = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            first.as_str(),
+            r#"{"method":"subscribe","subscription":{"type":"bbo","coin":"ETHUSDT"}}"#
+        );
+        assert!(early_gate.lock().is_closed());
+
+        assert!(futures_util::FutureExt::now_or_never(replace()).is_none());
+        client.unsubscribe_book(old_id).await.unwrap();
+        client.subscribe_trades(old_id).await.unwrap();
+        client.subscribe_trades(new_id).await.unwrap();
+        let new_gate = SnapshotGate::default();
+        new_gate.lock().close();
+        let book =
+            ws_client.subscribe_book_gated(new_id, None, None, cancel.clone(), new_gate.clone());
+        let mut written = Box::pin(book);
+        assert!(futures_util::poll!(written.as_mut()).is_pending());
+        assert!(futures_util::poll!(replayed.as_mut()).is_pending());
+        assert_eq!(client.queued_events(), 0);
+
+        // A release must leave a slot alone while a subscribe for it is queued
+        let frees_slot = |topic| {
+            route.release_subscription(client_id, topic);
+            let subscription = subscription_from_topic(topic).unwrap();
+            route.reserve_subscription(client_id, &subscription) == Ok(true)
+        };
+
+        assert!(!frees_slot("trades:ETHUSDT"));
+
+        let fast = Quota::with_period(Duration::from_millis(1)).unwrap();
+        route.messages.add_quota_for_key(route.message_key(), fast);
+
+        replayed.await.unwrap();
+        assert!(!gate.lock().is_closed());
+
+        early_written.await.unwrap();
+        written.await.unwrap();
+        assert!(!early_gate.lock().is_closed());
+        assert!(!new_gate.lock().is_closed());
+        assert_eq!(client.queued_events(), 0);
+        assert!(frees_slot("trades:ETHUSDT"));
+        assert!(frees_slot("l2Book:BTC"));
+
+        // Any repeated subscribe is already queued ahead of this one
+        client.subscribe_quotes(new_id).await.unwrap();
+        let frames: Vec<_> = socket
+            .map(|frame| frame.unwrap().into_text().unwrap().to_string())
+            .take_while(|frame| std::future::ready(!frame.contains("bbo")))
+            .collect()
+            .await;
+
+        let expected = [
+            r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
+            r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"SOL"}}"#,
+            r#"{"method":"subscribe","subscription":{"type":"trades","coin":"SOL"}}"#,
+            r#"{"method":"unsubscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
+            r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
+            r#"{"method":"unsubscribe","subscription":{"type":"l2Book","coin":"ETHUSDT"}}"#,
+            r#"{"method":"subscribe","subscription":{"type":"trades","coin":"ETHUSDT"}}"#,
+            r#"{"method":"subscribe","subscription":{"type":"trades","coin":"BTC"}}"#,
+            r#"{"method":"subscribe","subscription":{"type":"l2Book","coin":"BTC"}}"#,
+        ];
+
+        assert_eq!(frames, expected);
     }
 
     #[tokio::test]

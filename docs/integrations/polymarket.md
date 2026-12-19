@@ -188,6 +188,17 @@ The command grants approvals only. It does not revoke approvals for contracts th
 Treat revocation as a separate on-chain operation. Before submitting it, confirm that no remaining redemption
 or settlement flow needs the legacy approval.
 
+For Polymarket Protocol V2 markets, grant the maximum pUSD allowance to `ExchangeV3`
+and approve it as a `PositionManager` operator:
+
+```bash
+cargo run -p nautilus-polymarket --features allowances --bin polymarket-set-allowances -- --v2-pusd-max
+```
+
+The [December 29, 2026 maintenance window](https://docs.polymarket.com/changelog/predictions)
+ends support for partial pUSD allowances. The maximum approval authorizes the exchange to spend
+pUSD without an allowance cap. Use this option only from the EOA that holds the funds.
+
 ### Setting smart-wallet allowances
 
 Do not use the command without arguments for a smart-wallet funder: it approves the EOA's assets.
@@ -197,8 +208,10 @@ Use Polymarket's [wallet and authentication flow](https://docs.polymarket.com/tr
 to submit the approvals from the account wallet. Deposit Wallet approvals use an ordered `WALLET`
 batch authorized by the signer and submitted through the Relayer.
 
-V2 trading requires an `ExchangeV3` pUSD allowance covering BUY spend plus fees and `PositionManager`
-operator permission for SELL. CTF approvals do not grant V2 permissions.
+V2 trading requires an `ExchangeV3` pUSD allowance for BUY spend and fees and `PositionManager`
+operator permission for SELL. For a Deposit Wallet, verify the full `uint256` maximum in the
+`ExchangeV3` entry of the [CLOB allowance map](#refreshing-and-verifying-allowances).
+CTF approvals do not grant V2 permissions.
 
 :::warning
 The Relayer requires unlimited ExchangeV3 approvals and rejects the adapter's bounded ExchangeV3
@@ -210,7 +223,8 @@ if the client is recreated. Follow [submission recovery](#recover-an-unknown-sub
 restarting; a restart does not cancel a signed batch.
 :::
 
-The allowance command accepts an explicit pUSD limit:
+The allowance command can set a fixed EOA limit until the
+[December 29, 2026 maintenance window](https://docs.polymarket.com/changelog/predictions):
 
 ```bash
 cargo run -p nautilus-polymarket --features allowances --bin polymarket-set-allowances -- --v2-pusd-limit 5
@@ -829,6 +843,18 @@ Implemented data hooks accept compatible instrument lists for subscribe and unsu
 - Uncached IDs enter the debounced Gamma loader.
 - The WebSocket pool sends per token; list delivery does not reduce venue messages.
 
+### Data request completion
+
+The following cases produce a [failed completion](../concepts/actors.md#historical-completion)
+with the original request ID:
+
+- An error in `request_instrument`, `request_instruments`, `request_book_snapshot`, or
+  `request_trades`.
+- Cancellation of one of those requests or a [manual resolution request](#manual-resolution-requests)
+  during graceful shutdown.
+
+The client rejects these requests once shutdown starts and accepts them again after reconnecting.
+
 ## Orders capability
 
 Polymarket supports the order types and instructions below.
@@ -1048,8 +1074,8 @@ orders per request (`BATCH_ORDER_LIMIT`). Larger lists are split into sequential
   based on Nautilus `time_in_force`.
 - `reduce_only` orders, quote-sized SELL orders, and `post_only` with market TIF (`IOC` or `FOK`)
   are denied before submission.
-- A single eligible order falls through to `POST /order` so it keeps the single-order retry semantics. The
-  batch path deliberately disables retry because the venue does not expose an idempotency key.
+- A single eligible order uses `POST /order` with retries. Batch requests have no venue idempotency key,
+  so the adapter sends them once.
 - If the batch response omits a leg, that order stays submitted for reconciliation. The adapter
   registers the signed order's expected hash so later WebSocket events and cancels still resolve to
   the local order. An omitted response cannot prove that the venue rejected the order.
@@ -1203,23 +1229,30 @@ normalized reason sets `OrderRejected.due_post_only=true`. Other post-only error
 
 #### Retry classification
 
-Retry-managed single-order submit and cancel requests retry HTTP 425, 429, and 5xx responses with the
-configured backoff. After retries are exhausted, submit classification is:
+Retry-managed requests (single-order submits and cancels, cancel-market requests, and batch-cancel
+chunks) use the configured backoff for retryable responses. When a 425 or 429 response carries a numeric
+`Retry-After`, the retry waits at least that delay. If that wait does not fit in the remaining
+180-second retry budget, the retries stop with that response.
 
 | HTTP status                          | Retried | Submit result       | Notes                                                                                                                                |
 | ------------------------------------ | ------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | 425                                  | Yes     | Remains `Submitted` | Too Early does not prove rejection.                                                                                                  |
 | 429 with CLOB signer-limiter headers | Yes     | `OrderRejected`     | Requires `Poly-RateLimit-Remaining`, `Poly-RateLimit-Reset`, or `Poly-RateLimit-Tier`. An earlier unknown attempt stays `Submitted`. |
 | 429 without those headers            | Yes     | Remains `Submitted` | Cloudflare or another hop may have seen the request.                                                                                 |
-| 5xx                                  | Yes     | Remains `Submitted` | The command may already have been applied.                                                                                           |
+| 503 post-only refusal                | No      | `OrderRejected`     | Applies to `SubmitOrder` IOC limits. Earlier unknown attempts or unresolved venue evidence trigger reconciliation.                   |
+| Other 5xx                            | Yes     | Remains `Submitted` | The command may already have been applied.                                                                                           |
 | 400, 401, 403, 404                   | No      | `OrderRejected`     | Non-retryable client or API error.                                                                                                   |
+
+The post-only refusal must say `post-only mode: only post-only orders and cancels are allowed` in
+plain text or in JSON `error` or `errorMsg`. JSON can also include the `post_only_mode` code and a
+retry delay. See Polymarket's [restricted trading modes](https://docs.polymarket.com/trading/matching-engine).
 
 A malformed successful submit response also remains unknown and enters reconciliation instead of
 becoming a terminal rejection.
 
 Cancel classification uses the same evidence classes. A non-retryable client or API error after the
 cancel is sent, or a local failure that proves the cancel was never transmitted, emits
-`OrderCancelRejected`. HTTP 425, headerless 429, and 5xx leave the cancel in flight.
+`OrderCancelRejected`. HTTP 425, 429 without signer-limiter headers, and 5xx leave the cancel in flight.
 
 #### Unknown-outcome reconciliation
 
@@ -1437,9 +1470,9 @@ succeed or fail.
 ### Taker fill prices
 
 When a taker trade includes a complete `maker_orders` collection, the adapter combines the
-executions into one taker fill with the original trade ID. It derives the fill price from the
-quantity-weighted average of the executions rather than applying the top-level trade price to
-the whole quantity. The same calculation applies to REST fill reports and user WebSocket fills.
+executions into one taker fill using its [trade ID](#trade-id-derivation). It derives the fill price
+from the quantity-weighted average of the executions. The same calculation applies to REST fill
+reports and user WebSocket fills.
 
 Same-token matches use the maker price directly. For complementary outcomes in the same binary
 market, a maker price `p` corresponds to a taker price of `1 - p`: BUY No can match BUY Yes through
@@ -1579,24 +1612,25 @@ while disconnected, so after a reconnect the adapter reads from REST:
   `FAILED` voids it. Reports touching these trades fail until the read returns.
 - **Trades matched while disconnected**: the adapter reads each open order it submitted or restored from the
   cache, and each order whose submit was in flight and succeeds after the reconnect. It reads the order and
-  the account's trades in its market. It applies each unseen trade exactly once with the REST values. It
-  leaves the order status to the WebSocket and reconciliation. Orders adopted from the venue are not read.
-  Their fills arrive through reconciliation.
+  the account's trades in its market. It applies each unseen trade exactly once with the REST values.
+  The WebSocket and reconciliation drive order status. Fills on orders adopted from the venue
+  arrive through reconciliation.
 
 The adapter reads at most 10 orders per resolution pass, retrying each with backoff capped at 30
 seconds. Reports touching an order fail until none of its trades is provisional and confirmed trades
 cover the venue's matched quantity. Reading stops after 10 minutes without that evidence, which also
 lifts the report gate.
 
-On connect, the adapter rebuilds applied fills and voids from the cached order events, so a replayed
-trade does not produce a second fill. Those rebuilt fills are not read again.
+On connect, the adapter reconstructs applied fills and voids from cached order events. The restored
+application state lets the adapter recognize a replayed fill and prevent a duplicate.
 
 #### Unbound fills
 
-Maker fills reconstructed from reconciliation reports can lack the original venue trade ID: their
-composite leg IDs are not reversible. The adapter retains their observed application state as unbound
-legs until a validated user WebSocket trade update or targeted terminal REST result matches the leg IDs.
-A missing venue trade ID alone does not fault or disconnect the client.
+Maker fills and NEX taker fills reconstructed from reports can carry only
+[composite leg IDs](#trade-id-derivation). An accepted NEX taker fill report supplies the venue
+trade ID for its leg, including a matching fill restored from cache. Otherwise, the adapter keeps
+an applied fill unbound until a validated user WebSocket trade update or targeted terminal REST
+result matches its leg ID. A missing venue trade ID alone does not fault or disconnect the client.
 
 Retaining an unbound leg does not establish venue settlement or authorize another fill or void. The
 normal settlement and fault rules apply when venue evidence arrives.
@@ -1647,14 +1681,19 @@ count toward this limit.
 
 ### Trade ID derivation
 
-Polymarket does not publish a trade ID on `last_trade_price` market-data events.
-The adapter derives a deterministic `TradeId` from the asset ID, side, price,
-size, and timestamp via the Rust `determine_trade_id` function using FNV-1a.
+Public `last_trade_price` events carry no venue trade ID. The adapter hashes the asset ID, side,
+price, size, and venue timestamp, then appends a zero-based occurrence number for that hash.
+For a repeated hash, the same data client assigns suffixes `-0`, `-1`, and so on, including when
+the venue resends a message. Each data client keeps one counter per observed hash across WebSocket
+reconnects and clears them when it disconnects. Gateways that observe the same occurrences for a
+hash assign the same IDs. Playing back stored ticks preserves their assigned IDs.
 
 Execution fills use the same IDs in REST reconciliation and the user WebSocket, so fills deduplicate
 across sources and replays:
 
-- **Taker fills**: Use the venue's trade `id`.
+- **Taker fills**: A NEX trade ID with 64 hex digits and a `0x` prefix uses a composite of the
+  trade ID and the taker venue order ID. Other venue trade IDs must fit within 36 characters and
+  keep their original value.
 - **Maker fills**: Combine the venue trade ID with the maker venue order ID, because one trade can
   fill several of the user's resting orders.
 
@@ -2195,12 +2234,9 @@ Duplicate delivery, failed settlement, and delayed REST snapshots require differ
 
 #### Duplicate fills
 
-The adapter tracks each venue trade ID and emits each of the account's fills at most once, so a
-replayed trade message does not emit again. Individual execution fills use the venue trade ID for
-takers and a composite of trade ID and maker order ID for makers. REST and WebSocket use the same
-fill identifiers, so replaying the same fill does not add its quantity again. See [trade ID
-derivation](#trade-id-derivation) and [fill recovery and
-deduplication](#fill-recovery-and-deduplication).
+The adapter tracks each venue trade ID and emits each fill at most once. REST and WebSocket use
+the same [fill identifiers](#trade-id-derivation), so replaying a fill does not add its quantity again.
+See [fill recovery and deduplication](#fill-recovery-and-deduplication).
 
 #### Failed settlement
 
@@ -2256,13 +2292,14 @@ microshares of drift between the registered and filled quantities. Every fill ke
 Truncation is fixed in absolute share terms, so for underfill the adapter uses
 `DUST_SNAP_THRESHOLD_DEC = 0.01` shares. A shortfall at or above that threshold remains a real partial fill.
 
-| Direction | Source                                         | Adapter behavior                             |
-| --------- | ---------------------------------------------- | -------------------------------------------- |
-| Overfill  | BUY filled below its limit, or quote drift     | Raise the BUY order quantity to the fill     |
-| Underfill | Signed or venue quantity truncation (`< 0.01`) | Normalize atomic FOK; cancel a FAK remainder |
+| Direction | Source                                         | Adapter behavior                                      |
+| --------- | ---------------------------------------------- | ----------------------------------------------------- |
+| Overfill  | BUY filled below its limit, or quote drift     | Raise the BUY order quantity to the fill              |
+| Underfill | Signed or venue quantity truncation (`< 0.01`) | Lower order quantity to the fill on terminal evidence |
 
 A hard-faulted trade that touches the order withholds that normalization and the FAK remainder
-cancellation. See [Settlement faults](#settlement-faults).
+cancellation inferred from settlement confirmation or a REST underfill.
+See [Settlement faults](#settlement-faults).
 
 See [BUY overfills](#buy-overfills) for how a BUY can receive more shares than it signed.
 
@@ -2343,22 +2380,26 @@ venue commission, when `generate_missing_orders` is enabled.
 ### Terminal order handling
 
 [Terminal quantity normalization](#terminal-quantity-normalization) starts from a `MATCHED` order
-update for resting orders, or directly from the confirming taker trade for atomic FOK orders. It
-emits only a reconciliation `OrderUpdated` that lowers the order quantity to the cumulative venue fill.
-Positions, balances, and commissions stay unchanged.
+update for resting orders, a NEX taker `PLACEMENT` with status `MATCHED`, or a confirming legacy
+FOK trade. The reconciliation `OrderUpdated` lowers the order quantity to the cumulative venue
+fill. Positions, balances, and commissions stay unchanged.
 
-IOC maps to venue FAK. Once a taker trade confirms, every positive difference between the
-submitted share quantity and the cumulative filled quantity is an unfilled remainder which the venue
-has killed. The adapter therefore emits `OrderCanceled` after the real fills instead of normalizing
-quantity or leaving the order partially filled. REST reports apply the same rule when a `MATCHED`
-FAK has `size_matched < original_size`; REST reports both fields in shares.
+IOC maps to venue FAK. The source of the cancellation depends on the evidence.
+
+- **NEX user feed**. A `CANCELLATION` with status `MATCHED` closes the unfilled remainder. Later
+  fills still apply without a second cancellation for a tracked order. A NEX trade confirmation
+  alone cannot close the order because another trade for that order can still arrive.
+- **Legacy user feed**. A confirmed taker trade can close a FAK remainder. See
+  [trade ID derivation](#trade-id-derivation) for the distinction between NEX and legacy trade IDs.
+- **REST**. The adapter infers `Canceled` for a `MATCHED` FAK with `size_matched < original_size`.
+  Both fields are in shares.
 
 When a confirmed trade arrives before the submit response, the same handling runs after buffered
 fills drain. A buffered `Canceled`, `Expired`, or `Rejected` report takes precedence.
 
-A hard-faulted trade that touches the order withholds this handling, including after buffered fills drain.
-Healthy confirmation emits the update or the cancellation once. A later drain or the same evidence does not
-emit it again. See [Settlement faults](#settlement-faults).
+A hard-faulted trade that touches the order withholds terminal quantity normalization and
+cancellation inferred from confirmation or a REST underfill. An explicit venue cancellation still
+applies. See [Settlement faults](#settlement-faults).
 
 ### Commissions and tracking scope
 
@@ -2381,9 +2422,9 @@ The unit of `original_size` on a user-channel `order` message depends on the ord
   externally-managed resting order.
 - **SELL**: Shares. A SELL signs shares as its maker amount and needs no conversion.
 
-The venue reports a filled `FAK` or `FOK` order through `trade` messages, without an `order`
-message. This includes a partial `FAK` fill and a match after a venue delay. A `FOK` BUY that the
-venue accepts and then kills unfilled produces a `CANCELLATION` `order` message.
+NEX publishes an `order` message for every accepted order, including `FAK` and `FOK` orders
+that never rest. If a delayed NEX FOK cannot fill when released, the order message is
+`CANCELLATION` with status `CANCELED`. Legacy fills can arrive through `trade` messages alone.
 
 Locally submitted quote-sized limit BUYs use the share quantity derived during signing as their
 authoritative fill-tracker quantity.
@@ -2584,18 +2625,20 @@ snapshots and `price_change` entries can carry a publisher UUID `epoch` and an i
 Mirrored outcomes share the market counter. The adapter tracks a separate cursor for each asset.
 
 - An accepted sequenced snapshot sets the cursor. After a cached, unsequenced subscription snapshot,
-  the adapter adopts the first sequenced update. If the adapter already knows the publisher, a
-  change of epoch still requires recovery.
+  the adapter drops sequenced updates older than that snapshot before it adopts a cursor. The first
+  accepted sequenced update sets the cursor. If the adapter already knows the publisher, a change
+  of epoch still requires recovery.
 - The book path drops updates at or below the cursor and snapshots with a lower `seq` in the same epoch.
 - The adapter tracks superseded publisher epochs for each asset until reconnect or unsubscribe.
   It drops individual updates and snapshots from those publishers. Cached snapshots and tick
   reseeds retain the publisher history. A publisher change clears the superseded publisher's
   recovery evidence and retains the publication, tick, and unknown-publisher timestamp bounds.
 - A gap, an `epoch` change on an incremental update, or a missing `seq` on a frame with an `epoch`
-  gates the affected book. A new sequenced update older than the timestamp mark also gates the
-  book, including when it is the first update after a cached snapshot. After cursor adoption,
-  an unsequenced update requires recovery. If a new level fails validation or application, the
-  adapter gates the book before publishing any part of that batch.
+  gates the affected book. A sequenced update older than the timestamp mark also gates the book
+  unless the accepted unsequenced snapshot already covers it. This can include the first update
+  after a cached snapshot when newer recovery evidence sets the timestamp mark. After cursor
+  adoption, an unsequenced update requires recovery. If a new level fails validation or application,
+  the adapter gates the book before publishing any part of that batch.
 - After a sequenced update is withheld, a snapshot can establish freshness with a newer timestamp,
   a sequence that covers the withheld position in its epoch, or a verified hash that matches the
   withheld update. The last published book and any CLOB tick confirmation still bound the timestamp.
@@ -3175,8 +3218,9 @@ not retry a quarantined trade.
 
 #### Terminal quantity normalization
 
-For a tracked resting order, the adapter lowers the order quantity to its actual fills when the
-`MATCHED` update and settlement evidence agree:
+For a tracked resting order or a tracked NEX taker order, the adapter lowers the order quantity to
+its actual fills when the `MATCHED` order update and settlement evidence agree. A NEX taker
+requires a `PLACEMENT` update.
 
 - With a populated `associate_trades` list, every listed trade must confirm.
 - With an absent, null, or empty list, confirmed maker or taker fills for that venue order ID must
@@ -3250,10 +3294,10 @@ the current tier's burst.
 or indebted bucket's wait. The adapter logs `Poly-RateLimit-Warning` responses with the endpoint,
 token cost, tier, remaining balance, and reset time.
 
-A `429 Too Many Requests` response with `Retry-After` blocks the applicable bucket for at least that
-delay before retry. Without `Retry-After`, the retry manager uses its configured exponential
-backoff. Submit classification of 425 and 429 is in
-[Definitive and ambiguous outcomes](#definitive-and-ambiguous-outcomes).
+A trading response with a numeric `Retry-After` blocks later requests in the applicable bucket for at
+least that delay. Without `Retry-After`, the retry manager uses its configured exponential backoff.
+[Retry classification](#retry-classification) covers retry delays and the submit and cancel results
+for 425 and 429.
 
 ### Selected IP-based REST limits
 
@@ -3382,9 +3426,9 @@ Class/struct: `PolymarketExecutionClientConfig`.
 | `base_url_gamma`                                    | `None`                | Override the Gamma endpoint used to load wallet instruments during connect.                                           |
 | `proxy_url`                                         | `None`                | HTTP or HTTPS proxy for every execution transport.                                                                    |
 | `http_timeout_secs`                                 | `60`                  | HTTP timeout in seconds.                                                                                              |
-| `max_retries`                                       | `3`                   | Retries for single-order submit/cancel requests and for each batch-cancel chunk.                                      |
+| `max_retries`                                       | `3`                   | Retries for single-order submit/cancel requests, cancel-market requests, and each batch-cancel chunk.                 |
 | `retry_delay_initial_ms`                            | `1,000`               | Initial retry delay in milliseconds.                                                                                  |
-| `retry_delay_max_ms`                                | `10,000`              | Maximum retry delay in milliseconds.                                                                                  |
+| `retry_delay_max_ms`                                | `10,000`              | Maximum backoff delay in milliseconds. A longer `Retry-After` still applies.                                          |
 | `heartbeat_enabled`                                 | `false`               | Send an authenticated order-safety heartbeat immediately after execution readiness and every five seconds thereafter. |
 | `transport_backend`                                 | `Sockudo`             | WebSocket transport implementation.                                                                                   |
 | `instrument_config`                                 | `None`                | Same `PolymarketInstrumentProviderConfig` as the data client. Unmapped records use its `load_ids`.                    |

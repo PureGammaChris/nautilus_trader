@@ -37,12 +37,12 @@ For the full step-by-step trace, see
 
 ### Basic example
 
-Within a strategy, access the shared `Cache` through `self.cache`:
+Within a strategy, access the shared `Cache` through `self.cache`. Index 0 holds the latest cached bar.
+During [warmup replay](actors.md#live-bars-during-bar-requests), the cache can already contain newer
+bars. Use the `bar` argument for the event that triggered `on_bar`.
 
 ```python
 def on_bar(self, bar: Bar) -> None:
-
-    # Read recent bars; index 0 is the same bar after a successful cache write
     last_bar = self.cache.bar(self.bar_type, index=0)
     previous_bar = self.cache.bar(self.bar_type, index=1)
     third_last_bar = self.cache.bar(self.bar_type, index=2)
@@ -176,6 +176,10 @@ the best-effort persistence policy, so their persistence failures are logged wit
 - Startup does not restore bounded market-data histories or the running process.
 - A backing does not provide a complete event archive or synchronize nodes. Each node owns its
   in-memory cache, even when nodes share a database namespace.
+- Redis stores an instrument or account event together with the currencies it references, so losing a
+  currency's own write does not prevent the record from being restored. With the `defi` feature, a
+  currency whose code contains `@`, as a token's code does, is stored only by a write that checks a
+  token's contract: the currency's own write, or an instrument write whose token marker names it.
 - With the `defi` feature, Redis and Postgres restore full token currency definitions before dependent
   instruments. Instrument writes wait for persistent conflict checks, including legacy updates. Integrity
   conflicts fail recovery. See [token currency recovery](../integrations/blockchain.md#token-currency-identity-and-recovery)
@@ -272,11 +276,16 @@ cascades to its betting metadata, orders, positions, order and position events, 
   bars, Greeks, and yield curves; neither built-in backing persists order books or funding rates.
 
 Use one writer per Redis cache namespace. A purge can discard an event appended by another writer.
-The writer skips events that match the last stored ID. Grant account writers `LRANGE` access for
-this check, even when `purge_from_database=False`. The cache ignores existing duplicate IDs on
-reload and removes them on the next persisted purge. A purge replaces the list in a single
-transaction. If an account uses a currency that the process has yet to register, a purge also
-needs `SCAN` and `MGET` access to the stored currency definitions.
+The writer skips events that match the last stored ID, and stores each event in one transaction with
+the currencies the event references. Even when `purge_from_database=False`, grant account writers
+`LRANGE` access for the ID check, and `MULTI`, `EXEC` and `SET` access for the transaction, with
+write access to the `<trader_key>:currencies:*` keys. `SET NX` needs that access even when the
+currency is already stored. The cache ignores existing duplicate IDs on reload and removes them on
+the next persisted purge. A purge replaces the list in a single transaction. If an account uses a
+currency that the process has yet to register, a purge also needs `SCAN` and `MGET` access to the
+stored currency definitions. Instrument writers need the same write access to the currency keys.
+Each instrument is stored in its own transaction with the currencies it references, so a refused
+currency write fails only that instrument.
 
 Keep `purge_from_database=False` until all readers of the Redis cache run NautilusTrader 2.0.0
 or later. If the setting is already enabled, disable it before a rolling upgrade. This pauses
@@ -527,16 +536,17 @@ bar_types = self.cache.bar_types(
 #### Simple example
 
 ```python
-from nautilus_trader.model import Bar, BarType
+from nautilus_trader.model import Bar, BarType, InstrumentId
 from nautilus_trader.trading import Strategy
 
 
 class MarketDataStrategy(Strategy):
     def on_start(self) -> None:
-
-        # Subscribe to 1-minute bars
+        self.instrument_id = InstrumentId.from_str("ETHUSDT-PERP.BINANCE")
         self.bar_type = BarType.from_str(f"{self.instrument_id}-1-MINUTE-LAST-EXTERNAL")
         self.subscribe_bars(self.bar_type)
+        self.subscribe_quotes(self.instrument_id)
+        self.subscribe_trades(self.instrument_id)
 
     def on_bar(self, bar: Bar) -> None:
         bars = (self.cache.bars(self.bar_type) or [])[:3]

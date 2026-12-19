@@ -93,10 +93,28 @@ Capability matrices describe adapter support. *Not supported by Lighter* identif
 | Dated futures     | -         | -       | *Not supported by Lighter*.                               |
 | Options           | -         | -       | *Not currently implemented*; venue API available.         |
 
-Lighter provides a [binary options API](https://apidocs.lighter.xyz/docs/binary-options-trading-and-fees).
-The adapter does not discover or map binary-options instruments; its binary-options trading and
-settlement support remain unverified. Shared transaction formats and 64-bit market IDs do not
-establish support. The adapter also skips unfamiliar market types in venue metadata.
+### Binary options
+
+Lighter Core binary options support opt-in event discovery and `BinaryOption` instrument mapping:
+
+- **Configuration**: Set `binary_options` with `LighterBinaryOptionsConfig` on `LighterDataClientConfig`
+  or `LighterExecutionClientConfig` (disabled by default; rejected on Robinhood Chain). See
+  [Binary options discovery options](#binary-options-discovery-options).
+- **Discovery and mapping**: Discovery paginates `GET /api/v1/events`, filters operator identity
+  separately from the event creator, and maps eligible discrete (`0`) and continuous (`1`) books with a
+  `1 USDC` full payout into YES-priced Nautilus `BinaryOption` instruments.
+- **Refresh and recovery**: Listing refreshes pick up new and rolling windows, while recovery lookups
+  fetch inactive or settled instruments on data-client `request_instrument` calls and for execution
+  account history.
+- **Low-level APIs**: `LighterRawHttpClient::get_events` and `LighterHttpClient::request_events` expose
+  venue event payloads, REST and WebSocket models decode binary options account positions, and
+  `LighterBinaryOptionMarketStatsFrame` decodes binary options market statistics from JSON.
+- **Live trading and data limits**: Binary-options-specific live feeds, order validation, position
+  reporting, and settlement lifecycle events are not implemented and remain unverified. Startup
+  mass-status reconciliation omits binary option orders and fills, and scoped position reports reject
+  binary option IDs, until position and settlement reconciliation are implemented. Generic book and
+  trade subscriptions and generic order dispatch accept registered IDs without binary-options-specific
+  handling. `orderBooks` and `orderBookDetails` skip `binary_options` and unfamiliar market types.
 
 ## Limitations
 
@@ -120,18 +138,21 @@ Lighter uses 64-bit `market_index` values. Existing markets keep their range-par
 [Robinhood's later upgrade](https://t.me/lighter_api_updates/184), new spot and perpetual markets take the
 next free index at or above `4095`.
 
-Product type comes only from `market_type`. The adapter loads `GET /api/v1/orderBookDetails` and maps
-venue symbols to Nautilus `InstrumentId` values.
+Product type comes only from `market_type`. Spot and perpetual markets load from
+`GET /api/v1/orderBookDetails`. Opt-in Lighter Core binary options load from `GET /api/v1/events`,
+formatting each `InstrumentId` from the trimmed, uppercased venue symbol, `market_id`, `-BO`, and the
+configured venue (`.LIGHTER` by default) while preserving the original venue symbol in `raw_symbol`.
 
-| Deployment product  | Nautilus symbol format                  | Example                            | Notes                    |
-| ------------------- | --------------------------------------- | ---------------------------------- | ------------------------ |
-| Lighter perpetual   | `{BASE}-PERP.LIGHTER`                   | `BTC-PERP.LIGHTER`                 | Raw venue symbol `BTC`.  |
-| Lighter spot        | `{BASE}/{QUOTE}-SPOT.LIGHTER`           | `ETH/USDC-SPOT.LIGHTER`            | Raw symbol `ETH/USDC`.   |
-| Robinhood perpetual | `{BASE}-PERP.LIGHTER_ROBINHOOD`         | `SNDK-PERP.LIGHTER_ROBINHOOD`      | Raw venue symbol `SNDK`. |
-| Robinhood spot      | `{BASE}/{QUOTE}-SPOT.LIGHTER_ROBINHOOD` | `SNDK/USDG-SPOT.LIGHTER_ROBINHOOD` | Raw symbol `SNDK/USDG`.  |
+| Deployment product    | Nautilus symbol format                  | Example                                      | Notes                                                                                   |
+| --------------------- | --------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Lighter perpetual     | `{BASE}-PERP.LIGHTER`                   | `BTC-PERP.LIGHTER`                           | Raw venue symbol `BTC`.                                                                 |
+| Lighter spot          | `{BASE}/{QUOTE}-SPOT.LIGHTER`           | `ETH/USDC-SPOT.LIGHTER`                      | Raw symbol `ETH/USDC`.                                                                  |
+| Lighter binary option | `{SYMBOL}-{MARKET_ID}-BO.LIGHTER`       | `ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER` | Opt-in on Core; raw symbol preserved; `market_id` disambiguates non-unique venue names. |
+| Robinhood perpetual   | `{BASE}-PERP.LIGHTER_ROBINHOOD`         | `SNDK-PERP.LIGHTER_ROBINHOOD`                | Raw venue symbol `SNDK`.                                                                |
+| Robinhood spot        | `{BASE}/{QUOTE}-SPOT.LIGHTER_ROBINHOOD` | `SNDK/USDG-SPOT.LIGHTER_ROBINHOOD`           | Raw symbol `SNDK/USDG`.                                                                 |
 
-The suffix separates spot and perpetual listings; outbound requests strip it and use the cached
-`market_index`. Spot symbols retain the venue pair.
+Suffixes separate perpetual (`-PERP`), spot (`-SPOT`), and binary option (`-{MARKET_ID}-BO`) listings;
+outbound requests strip them and use the cached `market_index`. Spot symbols retain the venue pair.
 
 ## Deployments and environments
 
@@ -342,7 +363,7 @@ if it is wrong. The Python binding does not prompt; review the active environmen
 
 | Data type            | Sub.         | Snapshot | Hist. | Nautilus type       | Notes                                                 |
 | -------------------- | ------------ | -------- | ----- | ------------------- | ----------------------------------------------------- |
-| Instrument metadata  | Cache replay | ✓        | -     | `InstrumentAny`     | Loaded from `orderBookDetails`.                       |
+| Instrument metadata  | Cache replay | ✓        | -     | `InstrumentAny`     | Loaded from `orderBookDetails` and opt-in `events`.   |
 | Order book deltas    | ✓            | ✓        | -     | `OrderBookDeltas`   | `L2_MBP`; history *Not supported by Lighter*.         |
 | Order book depth     | ✓            | -        | -     | `OrderBookDepth`    | Live top-10; REST *Not currently implemented*.        |
 | Order book snapshots | -            | ✓        | -     | `OrderBook`         | REST snapshot; aggregates up to 250 orders per side.  |
@@ -1160,16 +1181,24 @@ before signing.
   to request exclusion of that order's fills on the corresponding side. The client forwards the IDs
   and returns the venue's trades. Lighter Core mainnet tests returned the same trades with or without
   the IDs, including with aggregation.
-- **Active and inactive orders.** `market_type` accepts `all`, `perp`, or `spot`.
+- **Active and inactive orders.** `market_type` accepts `all`, `perp`, or `spot`. Lighter Core mainnet
+  also accepts `bo` through `LighterOrderMarketType::BinaryOptions`.
 - **Accounts.** Pass `next_cursor` as `cursor` in the next `LighterAccountQuery`. `active_only` hides
   market rows with saved leverage and margin settings and no open position. `LighterAccountDetail`
-  exposes only account identity and status, independent of the filter. [Accounts API](https://docs.lighter.xyz/api/account/account)
+  exposes account identity, status, and optional binary options positions. [Accounts API](https://docs.lighter.xyz/api/account/account)
 
 Authenticated inactive-order and fill pagination rejects repeated cursors and stops after 1,000 pages.
 Fill reconciliation is repeatable across calls and suppresses fills already emitted by WebSocket.
 
 Historical reports bind mapped client indexes only to matching venue order IDs, preventing reused
 indexes from merging unrelated lifecycles.
+
+Bulk order reports, mass status, and order reports emitted by `QueryOrder` or WebSocket omit
+[unactivated children](#child-activation-and-sizing) without a matching local order binding when
+Lighter reports a parent ID and a status of `canceled` or `canceled-child`. Both the order quantity
+and the filled quantity must be zero. `GenerateOrderStatusReport` can return a plain `canceled`
+child. Live targeted reconciliation applies that response only if the requested order is still
+in the cache.
 
 #### Report completeness
 
@@ -1205,6 +1234,31 @@ provide [all available account trade history](https://t.me/lighter_api_updates/1
 `start_timestamp` and `end_timestamp`. The adapter does not read the `export` endpoint.
 
 #### Startup position checks
+
+When `reconciliation_instrument_ids` names specific instruments, Lighter limits startup order
+queries to those instruments and filters account-wide trade history and position snapshots to
+match. An empty list includes all instruments.
+
+When an external order's WebSocket status arrives before its trades, Lighter keeps the order details
+and applies the trades before the status. A status can advance the cumulative filled quantity once
+native trades account for that quantity.
+
+Startup mass status can include queued WebSocket trades when matching order reports and the venue
+position confirm their effect. Other queued trades stay on the live stream, and mass status marks
+the reports incomplete. It retains unrelated REST orders and fills. It can also reuse an earlier
+snapshot when the venue evidence establishes the position before the queued trades.
+
+The adapter waits briefly when a new REST-only fill lacks matching order or position evidence.
+It also waits for missing trades when a REST `Filled` report describes an external order accepted
+within covered trade history or when a new `PartiallyFilled` report advances a cached working
+order. If a queued trade matches a canceled or expired order, the adapter waits for native fills
+to account for the order's cumulative filled quantity. The adapter checks an older external order's
+trade history for missing fills outside the lookback when the order reaches `Filled` during startup
+or a queued trade matches a `PartiallyFilled` report.
+Mass-status collection fails if the evidence is still incomplete when the wait expires.
+
+Without queued trade evidence, an older order that remains partially filled or ends canceled can
+still be underfilled when earlier trades fall outside the lookback.
 
 Opening a position at strategy startup can briefly warn `cached=0, venue=N` if `account_all_positions`
 arrives milliseconds before its fill is processed. Applying the fill resolves the mismatch without
@@ -1265,8 +1319,10 @@ as flat only with current coverage. Unmapped or malformed rows leave mass status
 Incremental `update/account_all_positions` frames replace nonzero positions, flatten explicit zeros,
 and retain omitted markets. Empty updates retain all positions.
 
-Snapshots and updates retain binary-options positions (`bo_positions`) as JSON. Nautilus perpetual
-position reports use the `positions` map.
+Snapshots and updates decode `bo_positions` separately from the `positions` map used for perpetual
+position reports. An omitted field yields `None`, and a valid empty map yields `Positions` with
+no entries. If the collection is null or any entry fails to decode, `Malformed` retains the entire
+JSON field. In a single-market `account_market` frame, a null `bo_position` decodes as `Positions(None)`.
 
 | Feature                 | Perpetuals | Spot | Notes                                                       |
 | ----------------------- | ---------- | ---- | ----------------------------------------------------------- |
@@ -1609,6 +1665,8 @@ notices are ignored. Normal subscription replay, [nonce recovery](#nonce-recover
 [account stream readiness](#account-stream-readiness) apply.
 
 The old stream stops before its replacement is ready. Fresh snapshots restore stream state.
+An external order status that increases the filled quantity waits for matching trades.
+A trade missed during reconnect can leave the cached order underfilled or open.
 Set `open_check_interval_secs` to enable
 [periodic open-order checks](../concepts/execution/reconciliation.md#order-consistency-checks) and recover
 terminal order updates missed during the gap. In open-only mode, the checks skip missing orders whose
@@ -1698,23 +1756,24 @@ and the data client check field presence, including environment fallback; they d
 
 ### Data client configuration options
 
-| Option                             | Default   | Description                                                     |
-| ---------------------------------- | --------- | --------------------------------------------------------------- |
-| `environment`                      | `Mainnet` | `LighterEnvironment::Mainnet` or `Testnet`.                     |
-| `deployment`                       | `Lighter` | `LighterDeployment::Lighter` or `Robinhood`.                    |
-| `venue`                            | `None`    | Optional Nautilus venue override; defaults from `deployment`.   |
-| `account_index`                    | `None`    | Accepted for compatibility; public data calls ignore it.        |
-| `api_key_index`                    | `None`    | Accepted for compatibility; public data calls ignore it.        |
-| `private_key`                      | `None`    | Accepted for compatibility; public data calls ignore it.        |
-| `base_url_http`                    | `None`    | Optional REST URL override.                                     |
-| `base_url_ws`                      | `None`    | Optional WebSocket URL override.                                |
-| `proxy_url`                        | `None`    | Optional proxy URL for HTTP and WebSocket.                      |
-| `http_timeout_secs`                | `60`      | HTTP request timeout in seconds.                                |
-| `ws_timeout_secs`                  | `30`      | WebSocket connection and reconnection timeout.                  |
-| `update_instruments_interval_mins` | `60`      | Interval (minutes) between metadata refreshes. `0` disables it. |
-| `book_snapshot_timeout_secs`       | `10`      | Initial, reconnect, and recovery snapshot wait.                 |
-| `rest_quota_per_min`               | `None`    | REST quota override; unset or 0 keeps 60 req/min.               |
-| `transport_backend`                | Default   | WebSocket transport backend.                                    |
+| Option                             | Default   | Description                                                                            |
+| ---------------------------------- | --------- | -------------------------------------------------------------------------------------- |
+| `environment`                      | `Mainnet` | `LighterEnvironment::Mainnet` or `Testnet`.                                            |
+| `deployment`                       | `Lighter` | `LighterDeployment::Lighter` or `Robinhood`.                                           |
+| `venue`                            | `None`    | Optional Nautilus venue override; defaults from `deployment`.                          |
+| `account_index`                    | `None`    | Accepted for compatibility; public data calls ignore it.                               |
+| `api_key_index`                    | `None`    | Accepted for compatibility; public data calls ignore it.                               |
+| `private_key`                      | `None`    | Accepted for compatibility; public data calls ignore it.                               |
+| `base_url_http`                    | `None`    | Optional REST URL override.                                                            |
+| `base_url_ws`                      | `None`    | Optional WebSocket URL override.                                                       |
+| `proxy_url`                        | `None`    | Optional proxy URL for HTTP and WebSocket.                                             |
+| `http_timeout_secs`                | `60`      | HTTP request timeout in seconds.                                                       |
+| `ws_timeout_secs`                  | `30`      | WebSocket connection and reconnection timeout.                                         |
+| `update_instruments_interval_mins` | `60`      | Interval (minutes) between metadata refreshes. `0` disables it.                        |
+| `book_snapshot_timeout_secs`       | `10`      | Initial, reconnect, and recovery snapshot wait.                                        |
+| `rest_quota_per_min`               | `None`    | REST quota override; unset or 0 keeps 60 req/min.                                      |
+| `transport_backend`                | Default   | WebSocket transport backend.                                                           |
+| `binary_options`                   | `None`    | Opt-in `LighterBinaryOptionsConfig` for Lighter Core discovery; rejected on Robinhood. |
 
 ### Execution client configuration options
 
@@ -1738,6 +1797,33 @@ and the data client check field presence, including environment fallback; they d
 | `transport_backend`             | Default             | WebSocket transport backend.                                                                                                                        |
 | `use_gtd`                       | `true`              | Use venue-native GTD; false requires strategy `manage_gtd_expiry`. See [GTD policy](#gtd-policy).                                                   |
 | `scheduled_cancel_timeout_secs` | `None`              | Automatic account-wide cancellation timeout in seconds; `None` leaves the venue schedule untouched. See [cancellation](#account-wide-cancellation). |
+| `binary_options`                | `None`              | Opt-in `LighterBinaryOptionsConfig` for Lighter Core discovery and history recovery; rejected on Robinhood.                                         |
+
+### Binary options discovery options
+
+Configure `LighterBinaryOptionsConfig` on `LighterDataClientConfig` or `LighterExecutionClientConfig`
+to discover binary options on Lighter Core. Leaving `binary_options` unset makes no requests to
+`/api/v1/events`.
+
+| Option                   | Default      | Description                                                                            |
+| ------------------------ | ------------ | -------------------------------------------------------------------------------------- |
+| `creator_account_index`  | `None`       | Optional event creator account index sent to `GET /api/v1/events`.                     |
+| `operator_account_index` | `None`       | Optional book operator account index filtered client-side separately from creator.     |
+| `market_deployer`        | `None`       | Optional book `market_deployer` label filtered client-side.                            |
+| `tag`                    | `None`       | Optional event series or category tag sent to `GET /api/v1/events`.                    |
+| `event_kind`             | `None`       | Optional `LighterEventKind::OneOff` or `Recurrent` filter.                             |
+| `event_ids`              | `[]`         | Optional positive event IDs to look up; mutually exclusive with `market_ids`.          |
+| `market_ids`             | `[]`         | Optional positive market IDs to look up; mutually exclusive with `event_ids`.          |
+| `active`                 | `Some(true)` | Active-event filter for discovery; set `None` to include inactive and settled markets. |
+
+Validation requires unique IDs in `[1, i64::MAX]` for `event_ids` and `market_ids`, account indices in
+`[0, i64::MAX]`, and non-blank `tag` and `market_deployer` values when set.
+
+Recovery lookups (data-client `request_instrument` and batched execution account history recovery) query
+directly by `market_ids` without `active` or other discovery filters so settled, expired, or out-of-filter
+instruments remain recoverable. `LighterHttpClient::request_instrument` continues querying
+`orderBookDetails`. Include markets with unfilled open orders in `LighterBinaryOptionsConfig` so the
+execution client loads and publishes them during `connect` before execution queries and live dispatch.
 
 ### Configuration example
 
@@ -1774,8 +1860,9 @@ let robinhood_exec_config = LighterExecutionClientConfig::builder()
 These execution configs use their deployment and environment's [credential variables](#api-credentials).
 Explicit credential fields override them.
 
-Set `LiveExecutionEngineConfig.reconciliation_instrument_ids` to scope reconciliation and
-`reconciliation_lookback_mins` to bound inactive-order and fill replay.
+Set `LiveExecutionEngineConfig.reconciliation_instrument_ids` to
+[scope reconciliation](#startup-position-checks) and `reconciliation_lookback_mins` to bound
+inactive-order and fill replay.
 
 ## Official documentation
 

@@ -450,7 +450,7 @@ Hyperliquid can report a reduce-only order as `filled` with nothing remaining on
 smaller than the order. During startup mass status or a single-order `orderStatus` lookup, the adapter
 clamps such an order to its total fills. Thus, it closes `Filled` at a quantity smaller than the submitted
 size. The clamp applies only when the `userFills` history is complete and under its 2,000-record limit.
-Otherwise the adapter keeps the venue's quantity, and reconciliation can infer the missing fill.
+Otherwise the adapter keeps the venue's quantity, and the order remains unresolved.
 
 For this clamp, a single-order lookup fetches `userFills` only for a reduce-only order reported `Filled`.
 `QueryOrder` and `GenerateOrderStatusReport` also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
@@ -472,10 +472,18 @@ cached perpetual instruments:
   reporting the order as missing. The `GenerateOrderStatusReport` command does the same when its `orderStatus`
   fallback finds no order.
 
-#### Inferred-fill commissions
+#### Fill reconciliation
 
-Inferred `OrderFilled` events have `commission=None`; the adapter does not estimate their fees.
-Quantity and price still reconcile, but realized PnL for these fills excludes trading fees.
+Order reconciliation does not infer executions from order status. Missing fills and dependent status
+transitions wait for venue fills. If fill history is unavailable or incomplete, the order can stay open
+locally after the venue closes it.
+
+For orders the adapter does not track (external orders, quote-denominated orders, and most orders
+reloaded after a restart), a cancellation reported before its fills is discarded, not held. A partially
+filled IOC order can therefore stay `PartiallyFilled` after all its fills arrive, until reconciliation
+processes another report of the cancellation. Open-order checks, `QueryOrder`, and startup reconciliation
+request that report. Open-order checks are off by default; set
+`LiveExecutionEngineConfig.open_check_interval_secs` to enable them.
 
 ### Differences from standard perpetuals
 
@@ -1218,7 +1226,9 @@ the entry alone and holds the TP/SL children locally until the entry's first fil
 
 - **Before the first fill**: The children stay `INITIALIZED` and have no venue order, so venue
   open orders and status reports do not include them.
-- **First entry fill**: The adapter submits the children in one batch.
+- **First entry fill**: The adapter submits the children in one batch. If the entry's terminal
+  order update confirms a fill, the adapter submits the children when the entry closes, even if
+  the fill report arrives later.
 - **Entry closed without a fill**: A canceled, rejected, or expired entry emits `OrderCanceled`
   for each held child.
 - **Cancel of a held child**: The adapter emits `OrderCanceled` without a venue request.
@@ -1323,9 +1333,13 @@ The adapter preserves this venue rejection as `OrderRejected`. It does not synth
 cancels only the unfilled remainder.
 
 For tracked orders, a terminal rejection after a partial fill closes the unfilled remainder
-with `OrderCanceled`. If the status reports fills that have not arrived, the adapter waits
-for those fills before closing the order. Unique fills received after closure still reconcile
-with their venue quantities and commissions.
+with `OrderCanceled`. If a cancellation or rejection reports fills that have not arrived, the
+adapter waits five seconds for those fills before closing the order. It processes WebSocket
+updates already queued at the deadline before closing the order. The wait extends while the
+WebSocket is disconnected and while reconnect recovery replays missed fills.
+If the follow-up order history request fails, the adapter still tries to recover fills for
+orders waiting to close. The timeout can close the order if recovery returns an error.
+Unique fills received after closure still reconcile with their venue quantities and commissions.
 :::
 
 ### Execution instructions
@@ -1849,7 +1863,7 @@ returns valid commissions.
 
 Other fill-history failures fall back to the status alone. Examples include unavailable history,
 incomplete coverage, and rows for any order that the adapter cannot decode, resolve to an instrument,
-or convert to a report. Any inferred fill has no commission (see [Inferred-fill commissions](#inferred-fill-commissions)).
+or convert to a report. The order then waits for venue fills (see [Fill reconciliation](#fill-reconciliation)).
 
 ### Fees
 
@@ -1869,9 +1883,12 @@ Existing HTTP timeouts, retries, and rate-limit waits apply.
 ## Connection management
 
 WebSocket disconnects trigger automatic reconnect with exponential backoff from 250 ms to 5 seconds.
-Reconnect queues all active subscriptions and then forwards `Reconnected`. Order books rebuild from
-snapshots; each waits up to `book_snapshot_timeout_secs` before [recovery](#order-book-recovery) starts.
+The client forwards `Reconnected` before replaying active subscriptions. Order books rebuild from
+snapshots. Each waits up to `book_snapshot_timeout_secs` before [recovery](#order-book-recovery) starts.
 No manual intervention is required.
+
+An unsubscribe still queued at reconnect can run after replay. If replay includes an expired
+outcome, the venue can close the replacement socket before the unsubscribe takes effect.
 
 A heartbeat ping is sent every 30 seconds to keep the connection alive (Hyperliquid closes
 idle connections after 60 seconds). The shared transport treats 90 seconds without any inbound
